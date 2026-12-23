@@ -1,0 +1,105 @@
+name: Publish Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.10)"
+        required: true
+        type: string
+      ci_run_id:
+        description: "Green Android CI workflow run ID"
+        required: true
+        type: string
+      artifact_name:
+        description: "Artifact name uploaded by Android CI"
+        required: false
+        default: "prisme-concord-arm64-debug"
+        type: string
+      apk_filename:
+        description: "Published APK asset filename (optional; defaults to prisme-concord-<tag>-arm64-debug.apk)"
+        required: false
+        default: ""
+        type: string
+      expected_sha256:
+        description: "Optional expected SHA-256 checksum of the APK"
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: "Publish draft release as latest after uploading assets"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download CI APK, verify checksum & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          APK_FILENAME: ${{ inputs.apk_filename }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || {
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          }
+          [[ "$CI_RUN_ID" =~ ^[0-9]+$ ]] || {
+            echo "Invalid CI run ID: $CI_RUN_ID" >&2
+            exit 1
+          }
+
+          if [ -z "$APK_FILENAME" ]; then
+            APK_FILENAME="prisme-concord-${TAG}-arm64-debug.apk"
+          fi
+          [[ "$APK_FILENAME" =~ ^[A-Za-z0-9._-]+\.apk$ ]] || {
+            echo "Invalid APK filename: $APK_FILENAME" >&2
+            exit 1
+          }
+
+          rm -rf release_assets && mkdir -p release_assets
+          gh run download "$CI_RUN_ID" -n "$ARTIFACT_NAME" -D release_assets
+
+          SRC_APK="$(find release_assets -maxdepth 2 -name '*.apk' -type f | head -n 1)"
+          test -s "$SRC_APK" || {
+            echo "No APK found in downloaded artifact $ARTIFACT_NAME" >&2
+            exit 1
+          }
+
+          mv "$SRC_APK" "release_assets/$APK_FILENAME"
+          (
+            cd release_assets
+            sha256sum "$APK_FILENAME" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          ACTUAL_SHA256="$(awk '{print $1}' release_assets/SHA256SUMS.txt)"
+          if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "SHA-256 mismatch: expected=$EXPECTED_SHA256 actual=$ACTUAL_SHA256" >&2
+            exit 1
+          fi
+
+          gh release upload "$TAG" \
+            "release_assets/$APK_FILENAME" \
+            "release_assets/SHA256SUMS.txt" \
+            --clobber
+
+          if [ "$PUBLISH" = "true" ]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
+
+          gh release view "$TAG" --json tagName,url,isDraft,isLatest,assets
