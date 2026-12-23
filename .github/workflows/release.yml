@@ -102,4 +102,4 @@ jobs:
             gh release edit "$TAG" --draft=false --latest
           fi
 
-          gh release view "$TAG" --json tagName,url,isDraft,isLatest,assets
+          gh release view "$TAG" --json tagName,url,isDraft,publishedAt,assets
