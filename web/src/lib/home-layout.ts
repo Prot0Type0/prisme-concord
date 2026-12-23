@@ -164,3 +164,131 @@ export function setWidgetVisible(
   }
   return layout.map((w) => (w.id === id ? { ...w, visible } : w))
 }
+
+export interface GridSlotRect {
+  id: HomeWidgetId
+  col: 0 | 1
+  span: 1 | 2
+  row: number
+}
+
+/**
+ * Pure 2-column row-flow grid slot solver mirroring CSS `grid-cols-2` (`grid-auto-flow: row`),
+ * inspired by FlClash's `dashboardFlowLayout`.
+ */
+export function computeHomeGridSlots(visible: readonly HomeWidgetConfig[]): GridSlotRect[] {
+  const slots: GridSlotRect[] = []
+  let row = 0
+  let col: 0 | 1 = 0
+
+  for (const widget of visible) {
+    if (!widget.visible) continue
+    const span: 1 | 2 = widget.size === 'full' ? 2 : 1
+    if (span === 2) {
+      if (col !== 0) {
+        row += 1
+        col = 0
+      }
+      slots.push({ id: widget.id, col: 0, span: 2, row })
+      row += 1
+      col = 0
+    } else {
+      slots.push({ id: widget.id, col, span: 1, row })
+      if (col === 0) {
+        col = 1
+      } else {
+        col = 0
+        row += 1
+      }
+    }
+  }
+
+  return slots
+}
+
+/**
+ * Resolves the best drop target card using true area Intersection-over-Union (IoU) and
+ * smaller-rect overlap fraction so dragging across grid gaps has zero dead-zones and
+ * mismatched half/full card sizes resolve cleanly without jitter.
+ */
+export function findBestDropTargetByOverlap(
+  draggedId: HomeWidgetId,
+  floatingRect: { left: number; top: number; width: number; height: number },
+  candidateRects: ReadonlyMap<
+    HomeWidgetId,
+    { left: number; top: number; width: number; height: number }
+  >,
+  minOverlapRatio = 0.22
+): HomeWidgetId | null {
+  if (
+    !Number.isFinite(floatingRect.left) ||
+    !Number.isFinite(floatingRect.top) ||
+    floatingRect.width <= 0 ||
+    floatingRect.height <= 0
+  ) {
+    return null
+  }
+
+  const fLeft = floatingRect.left
+  const fTop = floatingRect.top
+  const fRight = fLeft + floatingRect.width
+  const fBottom = fTop + floatingRect.height
+  const fArea = floatingRect.width * floatingRect.height
+  const fCx = fLeft + floatingRect.width * 0.5
+  const fCy = fTop + floatingRect.height * 0.5
+
+  let bestId: HomeWidgetId | null = null
+  let bestScore = -1
+  let bestInterArea = -1
+  let bestDistSq = Infinity
+
+  for (const [id, rect] of candidateRects.entries()) {
+    if (id === draggedId) continue
+    if (
+      !Number.isFinite(rect.left) ||
+      !Number.isFinite(rect.top) ||
+      rect.width <= 0 ||
+      rect.height <= 0
+    ) {
+      continue
+    }
+
+    const cLeft = rect.left
+    const cTop = rect.top
+    const cRight = cLeft + rect.width
+    const cBottom = cTop + rect.height
+
+    const ix = Math.max(0, Math.min(fRight, cRight) - Math.max(fLeft, cLeft))
+    if (ix <= 0) continue
+    const iy = Math.max(0, Math.min(fBottom, cBottom) - Math.max(fTop, cTop))
+    if (iy <= 0) continue
+
+    const interArea = ix * iy
+    const cArea = rect.width * rect.height
+    const minArea = Math.min(fArea, cArea)
+    const coverRatio = minArea > 0 ? interArea / minArea : 0
+    if (coverRatio < minOverlapRatio) continue
+
+    const unionArea = fArea + cArea - interArea
+    const iou = unionArea > 0 ? interArea / unionArea : 0
+    const score = iou * 0.6 + coverRatio * 0.4
+
+    const cCx = cLeft + rect.width * 0.5
+    const cCy = cTop + rect.height * 0.5
+    const distSq = (fCx - cCx) * (fCx - cCx) + (fCy - cCy) * (fCy - cCy)
+
+    if (
+      score > bestScore + 1e-6 ||
+      (Math.abs(score - bestScore) <= 1e-6 &&
+        (interArea > bestInterArea + 1e-6 ||
+          (Math.abs(interArea - bestInterArea) <= 1e-6 && distSq < bestDistSq)))
+    ) {
+      bestId = id
+      bestScore = score
+      bestInterArea = interArea
+      bestDistSq = distSq
+    }
+  }
+
+  return bestId
+}

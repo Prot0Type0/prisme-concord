@@ -8,7 +8,7 @@
 
 # Prisme Concord
 
-**基于纯 Rust [Concord](https://github.com/concord-net/concord) 内核、独立 `:vpn` 进程隔离与折叠屏优先 WebGL2 液态玻璃界面的开源独立 Android 代理客户端。**
+**基于纯 Rust [Concord](https://github.com/concord-net/concord) 内核、独立 `:vpn` 进程隔离与折叠屏优先 WebGL2 液态玻璃界面的开源 Android 代理客户端。**
 
 [English](./README.md) · **简体中文** · [日本語](./README.ja.md)
 
@@ -17,6 +17,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--or--later-7EB4E8?style=flat-square)](./LICENSE)
 [![Core: Concord Rust](https://img.shields.io/badge/Core-Concord%20(Rust)-D6AE78?style=flat-square)](https://github.com/concord-net/concord)
 [![Android API 26+](https://img.shields.io/badge/Android-8.0%2B%20%7C%2016%20KB%20%E5%AF%B9%E9%BD%90-52B788?style=flat-square)](./docs/ARCHITECTURE.md)
+[![i18n](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-EN%20%C2%B7%20%E7%AE%80%E4%B8%AD%20%C2%B7%20%E6%97%A5%E6%9C%AC%E8%AA%9E-9B8AFB?style=flat-square)](./web/src/lib/i18n.tsx)
 
 </div>
 
@@ -24,47 +25,46 @@
 
 ## 为什么选择 Prisme Concord？
 
-大多数 Android 代理客户端要么采用单进程架构、退到后台仍长期驻留沉重的 UI/运行时内存，要么基于传统 Go 内核带来较高的常驻占用与 GC 波动。**Prisme Concord** 将 Concord 的纯 Rust 嵌入式内核与 Android 多进程隔离、实时光学液态玻璃交互及开放扩展生态结合在一起：
+大多数 Android 代理客户端要么采用单进程架构、退到后台仍长期驻留沉重的 UI 内存，要么基于传统 GC 运行时带来较高的内存占用与波动。**Prisme Concord** 将网络转发彻底隔离在纯 Rust 独立 `:vpn` 进程中，同时为手机与折叠屏打造了 120Hz 高帧率、真正可交互的 WebGL2 液态玻璃体验。
 
-| 对比维度 | Prisme Concord | 常见单进程代理客户端 |
+### 内存与性能工程亮点
+
+| 核心维度 | Prisme Concord（`v0.4.0`） | 实际体验收益 |
 | :--- | :--- | :--- |
-| **后台 `:vpn` 内存占用** | **常驻约 55–63 MB PSS**（`:vpn` 进程内 `0 KB` 图形 / `0` WebView） | 常见 110–180+ MB（UI 与 Go 运行时常驻） |
-| **进程隔离与通信安全** | 独立 `dev.prisme.concord:vpn` + 应用私有 `FILESYSTEM` Unix Socket（双向 `SO_PEERCRED` UID 校验） | 单进程耦合或暴露本地 HTTP 控制端口 |
-| **Tailscale / Headscale 组网** | **按需 `dlopen()` 加载**（`libconcord_tsnet.so`），关闭时 **0 B 内存占用** | 常驻链接或需切换独立 VPN 应用 |
-| **折叠屏与移动端交互** | WebGL2 实时折射液态玻璃、60fps FLIP 磁吸 Bento 首页、外屏 `<720px` 与展开内屏 `>=720px` 双态适配 | 静态传统列表或桌面端直接移植 |
-| **个性化与 AI 扩展** | 开放 `.zip` 扩展包规范 `v1.1`（零 SDK 柔体网格 Live2D）+ 可选 BYOK AI 伙伴（默认关闭） | 封闭主题或无扩展体系 |
+| **独立 `:vpn` 后台进程** | Galaxy Z Fold 7 实测稳态 **约 45–63 MB PSS**（`0 KB` 图形 · `0` WebView） | 滑掉主界面即可 100% 释放 WebView 内存，底层隧道依然轻量稳跑。 |
+| **空闲 `:vpn` 自动释放（`v0.4.0`）** | 切入后台 `onStop()` 时自动解绑 `ACTION_BIND_IPC` | VPN 未开启时 `:vpn` 进程可干净退出、不白占内存；已连隧道不受影响。 |
+| **按需 Tailscale 组网** | 仅开启时动态 `dlopen()` 加载 `libconcord_tsnet.so`（关闭时 **0 B**） | 原生内置 Tailscale / Headscale，不用时不花一字节常驻内存。 |
+| **Live2D 与显存休眠（`v0.4.0`）** | 纹理尺寸上限钳制（`≤1280px` / 省电 `≤1024px`）、逐层流式上传即刻 `bitmap.close()`、切走标签或退后台 `1.5s` 自动显存休眠 | 杜绝浏览节点/设置或切后台时的 GPU 显存堆积，切回无感瞬醒。 |
+| **UI 内存与图标预算（`v0.4.0`）** | `512 KiB` 字节级 `72×72` WebP 图标 LRU 缓存、`onTrimMemory()` 联动清理、规则/应用列表按需懒加载与分页、Chrome 全 6 页运行 JS 堆仅 **`9.5–15.2 MB`** | 600+ 应用分流列表与数千条路由规则依然流畅不卡顿、不暴涨内存。 |
+| **120Hz 顺滑交互** | Keep-Alive 标签缓存（回切仅 `9.8–15.2ms`，Fold 7 帧时中位数 `8ms`）、GPU 合成方向切换动效、可打断 WAAPI 弹簧 FLIP 磁贴编排 | Tab 切换零重挂闪烁，拖拽和缩放磁贴如原生桌面般跟手。 |
+| **Android 15+ 16 KB 页对齐** | 全部 3 个原生 `.so` 库均通过 16 KB ELF `PT_LOAD` 与 `zipalign -P 16` CI 校验 | 原生适配新一代 Android 15/16 `arm64-v8a` 旗舰设备。 |
 
 ---
 
 ## 核心特性
 
-### 1. 纯 Rust 内核与强隔离 `:vpn` 架构
-- **真正的多进程隔离**：`PrismeVpnService` 与快捷磁贴 `PrismeTileService` 严格运行于 `android:process=":vpn"`。滑掉 UI 进程后 WebView 内存彻底释放，仅保留轻量原生 Rust 隧道进程（约 55–63 MB PSS），并支持 `core.releaseMemory()` 与 `memoryWatchdog` 自动内存回收。
-- **进程内 JSON-RPC 2.0**：通过 C11 JNI 回调桥（`concord_open_callback` / `concord_send`）直接通信，不暴露本地 HTTP 控制端口。
-- **加固的 Android `VpnService` 路由**：支持分应用黑/白名单代理（勾选时锁定列表顺序不跳顶、自动排除自身防回环）、IPv4/IPv6 局域网绕过（涵盖 `fc00::/7` 与 API 26–32 的 66-CIDR 补集）、`protect(fd)`、UID/包名归属识别、系统快捷设置磁贴，以及息屏自动暂停的轻量通知栏实时网速监控。
-- **原生适配 Android 15+ 16 KB 页大小**：`libconcord.so`、`libconcord_tsnet.so` 与 `libprisme_jni.so` 均满足 16 KB ELF `PT_LOAD` 对齐并通过 `zipalign -P 16` CI 校验。
+### 1. 真正的三层级 WebGL2 液态玻璃与 120Hz 顺滑动效
+- **光学折射 + 真 GPU 毛玻璃**：融合真实 WebGL2 折射控件（`<GlassLens>`、`<GlassActionButton>`、`<GlassSelect>`、`<GlassTabs>`、`<GlassInput>`）与三层级毛玻璃材质（`.bento-panel` / `.bento-tile` / `.prisme-chrome`），包含双边镜面高光描边、微棱镜色散环与指尖按压追光效果。
+- **悬浮液态胶囊底栏 & 折叠屏侧栏**：手机外屏（`<720px`）采用悬浮磨砂胶囊底栏配真实 WebGL2 `<GlassLens>` 滑动透镜；展开内屏与平板（`>=720px`）自动切为优雅的左侧垂直导轨。
+- **实时光学调校与轻量省电模式**：自由实时调节 **壁纸可见度**（`0–100%`）、**卡片玻璃不透明度**（`18–92%`）、**玻璃模糊度**（`0–12px`）、**页面切换动效**（`滑动` / `淡入`）与 **轻量省电模式**，支持一键 **恢复默认外观**。
+- **借鉴 FlClash 的 Bento 磁贴编排**：进入编辑模式 0px 高度抖动，骑边悬浮角标（拖拽抓手、`×` 隐藏、右下角 `1/2 ↔ 2/2` 拖拽缩放）零遮挡卡片信息，支持面积重叠 IoU 换位、140ms 防抖滞回、弹簧 FLIP 顺滑避让与清晰的 **添加磁贴** 面板。
 
-### 2. 折叠屏优先的 WebGL2 液态玻璃界面
-- **香槟珍珠 / 黑曜棱镜双主题**：默认提供纯净中性的杂志级浅/深双主题，采用 WebGL2 实时光学折射控件（`bilalgursen/liquid-glass`）、疾速玻璃动效（`setGlassTempo('quick')`）、防误触滚动滑轨，内置 **简体中文 / English / 日本語** 完整三语切换（508 键 100% 对齐）。
-- **60fps 磁吸 Bento 可编排首页**：
-  - 编辑模式下自动屏蔽卡片内部误触（`inert`），支持整卡任意位置长按拖拽、拖近屏幕上下边缘自动滚屏、右下角 `1/2 ↔ 2/2` 半宽/全宽缩放，以及无卡死 `window` 级指针状态复位。
-  - 点击半宽 **出口与解锁** 卡片可直接展开 13 项流媒体与 AI 解锁详情玻璃弹窗。
-- **高密度节点与配置管理**：紧凑策略组卡片、延迟排序、收藏常用节点、可折叠的配置兼容性告警，以及基于 GitHub Releases 的安全更新检查。
+### 2. 顺手直觉的节点、订阅与分应用体验
+- **高效节点页**：嵌套策略组卡片实时展示解析后的当前出口（`→ 节点名`）并支持一键钻入与面包屑返回；新增 **定位当前节点**、FlClash 同款延迟色阶（`<250ms` 翠绿 / `250–600ms` 琥珀 / `>600ms` 橘红）、实时 `已完成/总数` 批量测速进度、持久化 **隐藏超时节点**，以及首页一键切换 **更快备用节点**。
+- **完整订阅信息**：自动解析 `Subscription-Userinfo` 流量进度条与到期倒计时、`Profile-Update-Interval` 及 RFC 5987 文件名，支持 **全部更新** 与 **复制订阅链接**。
+- **快捷分应用代理**：黑/白名单模式（勾选时锁定列表顺序不跳顶、自动排除自身），支持 **全选当前 / 反选当前 / 复制包名 / 粘贴导入** 一键批量操作。
+- **Concord 实验室**：默认展示 **活跃连接流**（支持暂停、排序与玻璃连接详情弹窗）、懒加载分页 **路由规则**、实时 **日志与 DNS**、**模块管理**（Surge `.sgmodule` / Loon / QX / Stash）、HTTPS **MITM** 与 Root CA 导出、**QuickJS** 脚本、**13 项流媒体/AI 解锁探测**，以及按需 **Tailscale / Headscale** 组网。
 
-### 3. Concord 原生协议、按需 Tailscale 与实验室
-- **丰富现代协议支持**：兼容 Clash YAML 配置，支持 VLESS/REALITY、Hysteria2、TUIC、AnyTLS、NaiveProxy、WireGuard / AmneziaWG，以及声明式 `config.compose` 配置覆写。
-- **内置按需 Tailscale / Headscale 组网**：仅在开启时动态 `dlopen()` 加载 `libconcord_tsnet.so`（关闭时 **0 B** 运行时开销），Auth Key 独立存放于 `0600` 只写私有文件，且在开启「绕过局域网」时依然精准保留 Tailscale CGNAT（`100.64.0.0/10`）与 IPv6（`fd7a:115c:a1e0::/48`）路由。
-- **Concord 实验室**：支持 Surge `.sgmodule` / Loon / QX / Stash 模块、HTTPS MITM 与 Root CA 公钥证书导出、QuickJS 脚本、实时日志与 DNS 监控、13 项流媒体/AI 解锁探测。
+### 3. 零 API Key 离线可用的智能伙伴
+- **免密钥开箱即用**：在设置或首页一键开启伙伴功能，无需任何 API 密钥、**零外部网络请求**。内置 15 条离线斜杠指令（`/diag` 7 项网络健康体检、`/fastest` 全量节点测速排名与切换建议、`/mode`、`/vpn`、`/test`、`/probe`、`/memory`、`/tailscale`、`/traffic`、`/dns`、`/geodb`、`/tips`、`/pack`、`/help`）与中/英/日自然语言意图识别。
+- **平滑扩展至本地大模型 / BYOK 云端**：填入本机回环地址（`http://127.0.0.1` / `http://localhost`，如 Ollama / `llama.cpp`）免 Key 直连本地 LLM，或按需配置 **OpenAI 兼容 / DeepSeek / Google Gemini**（原生适配思考/推理模型），聊天页顶部一键在 `本地离线` 与 `LLM` 模式间切换。
+- **严格隐私隔离与二次确认**：本地离线对话绝不发往云端模型；API 密钥独立存放在 `0600` 只写 `noBackupFilesDir`；云端请求由 Kotlin 原生层经 Concord 本地代理转发（VPN 开启时 Fail-Closed 防泄漏）；所有修改 App 状态的动作都必须经完整 JSON 预览卡片手动确认后才会执行。
+- **开放扩展主题包规范（`v1.1`）**：支持导入外部 `.zip` 壁纸与零 SDK 柔体网格 Live2D 扩展包（[`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md)），严格拦截 Zip-Slip 与软链接。仓库内不包含任何私密素材。
 
-### 4. 开放扩展主题包规范（`v1.1`）与零 SDK 柔体 Live2D
-- 支持导入外部 `.zip` 壁纸与伙伴主题包（详见 [`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md)），覆盖桌面 / 折叠屏 / 手机日夜多比例壁纸与零 SDK 的 WebGL2 柔体网格 Live2D 舞台（`soft-mesh-v1`）。
-- 支持全身联动 2.5D 陀螺仪视差（带自动回正）、流光呼吸氛围舞台、跟随浅/深色主题自动换装、构图缩放/垂直位移微调、状态共情气泡及收藏节点快捷切换栏。
-- 严格拦截 Zip-Slip、软链接与解压炸弹；**仓库内不包含任何私密立绘或个人素材**。
-
-### 5. 可选 BYOK AI 伙伴（默认关闭）
-- **默认零联网**：默认关闭（`aiEnabled = false`）；开启后在底部导航栏出现专属 **伙伴对话** 页面（`<720px` 外屏采用 122px 紧凑横排立绘条，输入聚焦自动隐藏释放近 90% 聊天空间；`>=720px` 展开内屏为 38% / 62% 双栏对话空间）。
-- **多通道与思考模型原生适配**：支持 **OpenAI 兼容**（支持 OpenRouter / SiliconFlow 等 `vendor/model` 单斜杠模型 ID）、**DeepSeek** 与 **Google Gemini**——针对思考/推论模型（Gemini 思考系、DeepSeek Reasoner、`o*`、`gpt-5+`）默认不限制输出 token 预算并省略不兼容的 `temperature`，自动过滤 Gemini `thought` 内部思考段，HTTP `120s` / IPC `130s` 超时对齐，并支持原生自动拉取可用模型列表（`listAiModelsAsync`）。
-- **隐私与动作二次确认**：API 密钥仅保存在 `noBackupFilesDir/ai_companion_key.secret`（`0600` 只写、绝不导出或打印日志）；请求在 Kotlin 原生层经由 Concord 本地混合代理转发（不放宽 WebView CSP）；诊断上下文自动脱敏剔除 YAML、凭证与真实服务器 IP；所有修改 App 状态的建议均需用户在完整 JSON 预览卡片上手动确认后才会执行。
+### 4. 纯 Rust 内核与深度安全加固
+- **现代协议全覆盖**：兼容 Clash YAML，支持 VLESS/REALITY、Hysteria2、TUIC、AnyTLS、NaiveProxy、WireGuard / AmneziaWG 与声明式 `config.compose` 覆写。
+- **离线内置 GeoDB**：APK 内置 DEFLATE 压缩的 `geoip.metadb`、`GeoSite.dat` 与 `ASN.mmdb`，首次连接离线原子解压并校验 SHA-256，不卡在线下载。
+- **纵深安全边界**：应用私有 `FILESYSTEM` Unix Socket 双向 `SO_PEERCRED` UID 校验、`0600` 密钥禁止云备份与换机迁移、VPN 开启时 Fail-Closed 防 DNS 泄漏代理，以及精准保留 Fake-IP 与 Tailscale 网段的 IPv4/IPv6 局域网绕过。
 
 ---
 
@@ -74,9 +74,11 @@
 flowchart LR
   subgraph UI["UI 进程 (dev.prisme.concord)"]
     WV["WebView · React + WebGL2 液态玻璃"]
-    L2D["柔体网格 WebGL2 Live2D 舞台"]
-    BR["PrismeConcordBridge"]
+    L2D["柔体网格 WebGL2 Live2D（显存自动休眠）"]
+    LC["离线伙伴引擎（15 条内置指令）"]
+    BR["PrismeConcordBridge & 512 KiB WebP 图标 LRU"]
     WV --- L2D
+    WV --- LC
     WV <--> BR
   end
 
@@ -87,15 +89,15 @@ flowchart LR
     JNI["C11 JNI 桥接层 (libprisme_jni.so)"]
     CORE["纯 Rust Concord 内核 (libconcord.so)"]
     TS["按需 Tailscale (libconcord_tsnet.so · dlopen)"]
-    AI["原生 BYOK AiCompanionClient (0600 密钥)"]
+    AI["原生 BYOK / 本地 LLM 客户端 (0600 密钥)"]
     TUN["Android TUN 虚拟网卡"]
 
     SVC <--> JNI
     JNI <--> CORE
-    CORE -. "开启时按需 dlopen" .-> TS
+    CORE -. "开启时按需 dlopen（关闭 0 B）" .-> TS
     CORE <--> TUN
     SVC <--> AI
-    AI -. "127.0.0.1:mixedPort" .-> CORE
+    AI -. "127.0.0.1:mixedPort (Fail-Closed)" .-> CORE
   end
 
   BR <--> IPC
@@ -106,43 +108,47 @@ flowchart LR
 
 ## 快速开始
 
-### 方式一：直接安装预编译 APK
-1. 前往 [GitHub Releases](https://github.com/Prot0Type0/prisme-concord/releases/latest) 下载最新的 `prisme-concord-v*-arm64-debug.apk` 与 `SHA256SUMS.txt`。
-2. 核对 SHA-256 后在 Android 8.0+（`arm64-v8a`）设备安装。
-   - 若通过 ADB 安装至三星双开（Dual Messenger）或多用户设备，请加上 `--user 0` 避免在次用户空间产生双份图标：
+### 直接安装正式签名 APK（推荐）
+1. 前往 [GitHub Releases](https://github.com/Prot0Type0/prisme-concord/releases/latest) 下载最新的 **`prisme-concord-v*-arm64-release.apk`** 与 `SHA256SUMS.txt`。
+2. 核对 SHA-256 后在 Android 8.0+（`arm64-v8a`）设备直接安装。
+   - 自 `v0.3.0+` 起使用永久发布密钥签名，新版本可直接覆盖升级、无需卸载重装。
+   - 若通过 ADB 安装至三星双开（Dual Messenger）或多用户设备，请加上 `--user 0` 避免产生双份图标：
      ```bash
-     adb install -r --user 0 prisme-concord-v0.2.8-arm64-debug.apk
+     adb install -r --user 0 prisme-concord-v0.4.0-arm64-release.apk
      ```
-3. 在 **配置** 页导入 Clash 兼容 YAML 配置文件，首次点击 **连接 VPN** 授予系统权限即可使用。
+3. 打开 **配置** 页导入 Clash / Concord YAML 订阅链接或本地文件，首次点击 **连接 VPN** 授予系统权限即可畅用。
 
-### 方式二：从源码构建
+---
 
-#### 环境要求
-- Rust `1.100.0`（与 `third_party/concord` MSRV 对齐）并安装 `aarch64-linux-android` 目标（`rustup target add aarch64-linux-android`）
-- Go `1.27.3`（与 `third_party/concord/crates/tsnet/go/go.mod` 版本锁定一致；如不需要 Tailscale 可传 `-SkipTsnet` / `--skip-tsnet`）
-- Android SDK（API 35）、Android NDK `28.2.13676358`、CMake `3.22+` / `3.31+`、JDK 17
-- Node.js `22+`（`npm`）、Python `3.10+`（仅使用标准库）与 `perl`
+<details>
+<summary><strong>从源码构建与自动化测试（开发者）</strong></summary>
 
-#### 1. 克隆仓库及子模块
+### 环境要求
+- Rust `1.100.0`（与 `third_party/concord` MSRV 对齐）+ `aarch64-linux-android` 目标（`rustup target add aarch64-linux-android`）
+- Go `1.27.3`（锁定于 `third_party/concord/crates/tsnet/go/go.mod`；不需要 Tailscale 可传 `-SkipTsnet` / `--skip-tsnet`）
+- Android SDK（API 35）、Android NDK `28.2.13676358`、CMake `3.22+` / `3.31+`、JDK 17+
+- Node.js `22+`（`npm`）、Python `3.10+`（仅标准库）与 `perl`
+
+### 1. 克隆仓库及子模块
 ```bash
 git clone --recursive https://github.com/Prot0Type0/prisme-concord.git
 cd prisme-concord
 ```
 
-#### 2. 编译 `libconcord.so` 与 `libconcord_tsnet.so`（`arm64-v8a`）
-```powershell
-# Windows (PowerShell)
-./scripts/build-concord-android.ps1
-# 可选参数：-SkipTsnet 或 -OnlyTsnet
-```
+### 2. 编译 `libconcord.so` 与 `libconcord_tsnet.so`（`arm64-v8a`）
 ```bash
 # Linux / macOS
 ./scripts/build-concord-android.sh
 # 可选参数：--skip-tsnet 或 --only-tsnet
 ```
+```powershell
+# Windows (PowerShell)
+./scripts/build-concord-android.ps1
+# 可选参数：-SkipTsnet 或 -OnlyTsnet
+```
 
-#### 3. 构建前端并同步至 `android/app/src/main/assets/www/`
-> **注意：** `android/app/src/main/assets/www/` 已被 `.gitignore` 忽略，且 Gradle 不会自动触发前端构建。在全新克隆下务必先执行此步再打包 APK。
+### 3. 构建前端并同步至 `android/app/src/main/assets/www/`
+> `android/app/src/main/assets/www/` 已被 `.gitignore` 忽略，且 Gradle 不会自动触发前端构建，打包 APK 前请先同步。
 
 ```bash
 # Linux / macOS
@@ -158,14 +164,12 @@ New-Item -ItemType Directory -Path android\app\src\main\assets\www -Force | Out-
 Copy-Item web\dist\* android\app\src\main\assets\www\ -Recurse -Force
 ```
 
-#### 4. 拉取离线 GeoDB 资源至 `android/app/src/main/assets/geodb/`
-> **注意：** `android/app/src/main/assets/geodb/` 已被 `.gitignore` 忽略。执行 `fetch-geodb.py` 会将 `geoip.metadb`、`GeoSite.dat` 与 `ASN.mmdb` 打包进 APK（DEFLATE 压缩），避免首次连接 VPN 时阻塞等待在线下载。
-
+### 4. 拉取离线 GeoDB 资源至 `android/app/src/main/assets/geodb/`
 ```bash
 python3 scripts/fetch-geodb.py
 ```
 
-#### 5. 构建 Debug APK 并校验 16 KB 页对齐
+### 5. 构建 APK 并校验 16 KB 页对齐
 ```bash
 cd android
 ./gradlew testDebugUnitTest assembleDebug
@@ -174,23 +178,22 @@ cd android
 "$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
 ```
 
----
-
-## 自动化测试与契约校验
-
+### 自动化测试与契约校验
 ```bash
-# 扩展包 CLI 单元测试与安全校验（Zip-Slip、软链接、Schema、旧版 Rig 升级）
+# 扩展包 CLI 单元测试与安全校验
 python3 scripts/test_pack_cli.py
 
-# 上游 Concord JSON-RPC 2.0 Schema 漂移检查（third_party/concord/schema/api.json）
+# 上游 Concord JSON-RPC 2.0 Schema 漂移检查（80 项上游方法）
 python3 scripts/check_rpc_schema.py
 
-# Web 前端类型检查与单元测试
+# Web 前端类型检查与单元测试（9 套件 / 67 用例）
 (cd web && npx tsc --noEmit && npm test)
 
-# Android JVM 单元测试
+# Android JVM 单元测试（12 套件 / 82 用例）
 (cd android && ./gradlew testDebugUnitTest)
 ```
+
+</details>
 
 ---
 

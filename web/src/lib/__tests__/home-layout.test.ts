@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  computeHomeGridSlots,
   DEFAULT_HOME_LAYOUT,
+  findBestDropTargetByOverlap,
   moveVisibleWidget,
   normalizeHomeLayout,
   reorderWidget,
@@ -8,6 +10,7 @@ import {
   setWidgetVisible,
   toggleWidgetSize,
   type HomeWidgetConfig,
+  type HomeWidgetId,
 } from '../home-layout'
 
 describe('home-layout', () => {
@@ -92,5 +95,87 @@ describe('home-layout', () => {
     expect(layout.find((w) => w.id === 'companion')?.size).toBe('half')
     layout = setWidgetSize(layout, 'companion', 'full')
     expect(layout.find((w) => w.id === 'companion')?.size).toBe('full')
+  })
+
+  it('computes 2-column row-flow grid slots accurately across half, full, and hidden widgets', () => {
+    const defaultSlots = computeHomeGridSlots(DEFAULT_HOME_LAYOUT)
+    expect(defaultSlots).toEqual([
+      { id: 'vpn', col: 0, span: 2, row: 0 },
+      { id: 'throughput', col: 0, span: 1, row: 1 },
+      { id: 'probe', col: 1, span: 1, row: 1 },
+      { id: 'companion', col: 0, span: 2, row: 2 },
+      { id: 'telemetry', col: 0, span: 2, row: 3 },
+    ])
+
+    const orphanMixed: HomeWidgetConfig[] = [
+      { id: 'throughput', size: 'half', visible: true },
+      { id: 'probe', size: 'half', visible: false },
+      { id: 'companion', size: 'full', visible: true },
+      { id: 'telemetry', size: 'half', visible: true },
+      { id: 'vpn', size: 'half', visible: true },
+    ]
+    expect(computeHomeGridSlots(orphanMixed)).toEqual([
+      { id: 'throughput', col: 0, span: 1, row: 0 },
+      { id: 'companion', col: 0, span: 2, row: 1 },
+      { id: 'telemetry', col: 0, span: 1, row: 2 },
+      { id: 'vpn', col: 1, span: 1, row: 2 },
+    ])
+  })
+
+  it('resolves drop targets by area IoU/overlap without grid-gap dead-zones or self-matches', () => {
+    const candidates = new Map<
+      HomeWidgetId,
+      { left: number; top: number; width: number; height: number }
+    >([
+      ['vpn', { left: 0, top: 0, width: 340, height: 180 }],
+      ['throughput', { left: 0, top: 196, width: 162, height: 120 }],
+      ['probe', { left: 178, top: 196, width: 162, height: 120 }],
+      ['companion', { left: 0, top: 332, width: 340, height: 240 }],
+    ])
+
+    // Dragging throughput right across the 16px center gap onto probe resolves probe cleanly
+    const overProbe = findBestDropTargetByOverlap(
+      'throughput',
+      { left: 140, top: 196, width: 162, height: 120 },
+      candidates
+    )
+    expect(overProbe).toBe('probe')
+
+    // Dragging a small half-width card fully inside a large full-width card still matches cleanly
+    const insideCompanion = findBestDropTargetByOverlap(
+      'throughput',
+      { left: 90, top: 380, width: 162, height: 120 },
+      candidates
+    )
+    expect(insideCompanion).toBe('companion')
+
+    // Dragging a full-width card across throughput (100% cover, smaller IoU) and companion (80% cover, higher IoU) prefers companion
+    const mostlyCompanion = findBestDropTargetByOverlap(
+      'vpn',
+      { left: 0, top: 310, width: 340, height: 240 },
+      candidates
+    )
+    expect(mostlyCompanion).toBe('companion')
+
+    // Barely grazing a card below threshold returns null (no accidental swap)
+    const slightGraze = findBestDropTargetByOverlap(
+      'vpn',
+      { left: 0, top: 10, width: 340, height: 196 },
+      candidates
+    )
+    expect(slightGraze).toBeNull()
+
+    // Never matches draggedId itself even when 100% overlapping its own rect
+    const selfOnly = findBestDropTargetByOverlap(
+      'vpn',
+      { left: 0, top: 0, width: 340, height: 180 },
+      candidates
+    )
+    expect(selfOnly).toBeNull()
+
+    // Zero-area or invalid floating rect returns null safely
+    expect(
+      findBestDropTargetByOverlap('vpn', { left: 0, top: 0, width: 0, height: 100 }, candidates)
+    ).toBeNull()
   })
 })

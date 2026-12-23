@@ -32,16 +32,23 @@ internal object VpnIpcProtocol {
     }
 
     @Throws(IOException::class)
-    fun writeFrame(out: DataOutputStream, writeLock: Any, utf8Json: String) {
-        val bytes = utf8Json.toByteArray(Charsets.UTF_8)
-        if (bytes.size > MAX_FRAME_BYTES) {
-            throw IOException("IPC frame exceeds 20 MiB limit (${bytes.size} bytes)")
+    fun writeFrameBytes(out: DataOutputStream, writeLock: Any, utf8Bytes: ByteArray) {
+        if (utf8Bytes.isEmpty()) {
+            throw IOException("IPC frame must not be empty")
+        }
+        if (utf8Bytes.size > MAX_FRAME_BYTES) {
+            throw IOException("IPC frame exceeds 20 MiB limit (${utf8Bytes.size} bytes)")
         }
         synchronized(writeLock) {
-            out.writeInt(bytes.size)
-            out.write(bytes)
+            out.writeInt(utf8Bytes.size)
+            out.write(utf8Bytes)
             out.flush()
         }
+    }
+
+    @Throws(IOException::class)
+    fun writeFrame(out: DataOutputStream, writeLock: Any, utf8Json: String) {
+        writeFrameBytes(out, writeLock, utf8Json.toByteArray(Charsets.UTF_8))
     }
 
     @Throws(IOException::class)

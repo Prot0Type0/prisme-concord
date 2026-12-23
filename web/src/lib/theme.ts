@@ -62,6 +62,7 @@ export const DEFAULT_OPTICAL_PREFS: OpticalPreferences = {
   glassBlur: 3,
   backdropIntensity: 82,
   reducedEffects: false,
+  tabTransition: 'slide',
 }
 
 export function sanitizeOpticalPrefs(
@@ -90,6 +91,10 @@ export function sanitizeOpticalPrefs(
       : base.backdropIntensity
   const reducedEffects =
     typeof raw?.reducedEffects === 'boolean' ? raw.reducedEffects : base.reducedEffects
+  const tabTransition =
+    raw?.tabTransition === 'slide' || raw?.tabTransition === 'fade'
+      ? raw.tabTransition
+      : base.tabTransition ?? 'slide'
   return {
     themeMode,
     accentId,
@@ -97,6 +102,7 @@ export function sanitizeOpticalPrefs(
     glassBlur,
     backdropIntensity,
     reducedEffects,
+    tabTransition,
   }
 }
 
@@ -199,13 +205,27 @@ export function applyThemeToDocument(
   if (root.style.colorScheme !== nextTheme) root.style.colorScheme = nextTheme
 
   const preset = ACCENT_PRESETS.find((a) => a.id === prefs.accentId) ?? ACCENT_PRESETS[0]
-  const accentHex = isValidHexColor(overrideAccentHex)
-    ? overrideAccentHex.trim()
+  const hasOverride = isValidHexColor(overrideAccentHex)
+  const accentHex = hasOverride
+    ? overrideAccentHex!.trim()
     : isDark
       ? preset.darkHex
       : preset.lightHex
 
-  const softAccent = isDark ? preset.softDark : preset.softLight
+  let softAccent = isDark ? preset.softDark : preset.softLight
+  if (hasOverride) {
+    const clean = accentHex.slice(1)
+    const full =
+      clean.length === 3
+        ? `${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
+        : clean
+    const r = parseInt(full.slice(0, 2), 16)
+    const g = parseInt(full.slice(2, 4), 16)
+    const b = parseInt(full.slice(4, 6), 16)
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      softAccent = `rgba(${r}, ${g}, ${b}, ${isDark ? 0.18 : 0.14})`
+    }
+  }
   const glassSurface = isDark ? '#0B0E14' : '#EFE8DC'
   if (root.style.getPropertyValue('--prisme-accent') !== accentHex) {
     root.style.setProperty('--prisme-accent', accentHex)

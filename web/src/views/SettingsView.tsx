@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   ChevronRight,
+  Copy,
   Cpu,
   Database,
   Download,
@@ -16,6 +17,7 @@ import {
   Loader2,
   Palette,
   RefreshCw,
+  RotateCcw,
   Shield,
   Sparkles,
   SunMoon,
@@ -40,9 +42,15 @@ import { GlassToggle } from '@/components/GlassToggle'
 import { ScrollSafeSlider } from '@/components/ScrollSafeSlider'
 import { concordRpc, isPublicHttpUrl, validateAiBaseUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
+import { GLASS_TAB_HIGHLIGHT, HERO_OPTICS, MODAL_OPTICS } from '@/lib/glass-optics'
 import { useI18n, type LanguagePreference, type ResolvedLocale } from '@/lib/i18n'
 import { notifyError, notifySuccess } from '@/lib/notify'
-import { ACCENT_PRESETS, applyLiteMode, applyOpticalSurfaceVars } from '@/lib/theme'
+import {
+  ACCENT_PRESETS,
+  DEFAULT_OPTICAL_PREFS,
+  applyLiteMode,
+  applyOpticalSurfaceVars,
+} from '@/lib/theme'
 import type {
   AiProvider,
   AppMetaInfo,
@@ -52,15 +60,45 @@ import type {
   LogLevel,
   OpticalPreferences,
   ProcessMemoryInfo,
+  TabTransitionStyle,
   ThemeMode,
   UpdateCheckResult,
   VpnSettings,
+  VpnState,
 } from '@/lib/types'
 
 export type SettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
 type MaintenanceKey = 'dns' | 'fakeIp' | 'geo'
 type MaintenanceState = 'idle' | 'busy' | 'done'
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall back to execCommand when WebView clipboard API rejects.
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return ok
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
 
 /**
  * View-local plain-language helper copy for expert maintenance actions. Kept here (not in the
@@ -112,6 +150,8 @@ function isValidDelayTestUrl(raw: string): boolean {
 interface SettingsViewProps {
   /** Keep-alive visibility; leaving the tab auto-commits validated AI text drafts. */
   isActive?: boolean
+  vpnState?: VpnState
+  bypassDirty?: boolean
   initialCategory?: SettingsCategory
   categorySignal?: { category: SettingsCategory; seq: number }
   coreResetKey?: number
@@ -128,6 +168,9 @@ interface SettingsViewProps {
   onUpdatePrefs: (patch: Partial<OpticalPreferences>) => void
   onUpdateVpnSettings: (patch: Partial<VpnSettings>) => boolean | Promise<boolean> | void
   onRefreshVpnSettings: () => void
+  onRestartVpn?: () => Promise<void>
+  onResetAppearance?: () => void
+  onBuildDiagnosticsSummary?: () => string
   onOpenAiChat?: () => void
   onOpenProfiles?: () => void
   onClearDnsCache: () => Promise<void>
@@ -156,6 +199,8 @@ const DELAY_URL_PRESETS = [
 
 export const SettingsView = memo(function SettingsView({
   isActive = true,
+  vpnState,
+  bypassDirty = false,
   initialCategory = 'general',
   categorySignal,
   coreResetKey = 0,
@@ -172,6 +217,9 @@ export const SettingsView = memo(function SettingsView({
   onUpdatePrefs,
   onUpdateVpnSettings,
   onRefreshVpnSettings,
+  onRestartVpn,
+  onResetAppearance,
+  onBuildDiagnosticsSummary,
   onOpenAiChat,
   onOpenProfiles,
   onClearDnsCache,
@@ -200,6 +248,7 @@ export const SettingsView = memo(function SettingsView({
       setCategory(categorySignal.category)
     }
   }, [categorySignal])
+  const [restartingVpn, setRestartingVpn] = useState(false)
   const [pressureLevel, setPressureLevel] = useState<'0' | '1' | '2' | '3'>('0')
   const pressureSeqRef = useRef(0)
   const pressureResetSeqRef = useRef(0)
@@ -309,6 +358,7 @@ export const SettingsView = memo(function SettingsView({
     draftAiKey.trim().length > 0
 
   const shouldSkipAiBlurCommit = (e: React.FocusEvent): boolean => {
+    if (typeof document !== 'undefined' && document.hidden) return true
     const next = e.relatedTarget as HTMLElement | null
     if (!next || !aiCardRef.current?.contains(next)) return false
     return Boolean(
@@ -336,6 +386,18 @@ export const SettingsView = memo(function SettingsView({
       return false
     }
     return true
+  }
+
+  const handleRestartVpnFromBanner = async () => {
+    if (!onRestartVpn || restartingVpn) return
+    setRestartingVpn(true)
+    try {
+      await onRestartVpn()
+    } catch {
+      // Error toast is already surfaced by App.handleRestartVpn; banner remains visible on failure.
+    } finally {
+      if (mountedRef.current) setRestartingVpn(false)
+    }
   }
 
   const saveAiKeyCore = useCallback(
@@ -438,6 +500,7 @@ export const SettingsView = memo(function SettingsView({
   }
 
   const commitMixedPortDraft = () => {
+    if (typeof document !== 'undefined' && document.hidden) return
     if (pendingVpnPatchRef.current.mixedPort !== undefined) {
       delete pendingVpnPatchRef.current.mixedPort
       if (vpnDebounceRef.current !== null && Object.keys(pendingVpnPatchRef.current).length === 0) {
@@ -645,13 +708,23 @@ export const SettingsView = memo(function SettingsView({
         ? trimmedTestUrl
         : 'custom'
 
+  if (!isActive) {
+    return (
+      <div
+        data-settings-view=""
+        className="min-h-[200px]"
+        aria-hidden="true"
+      />
+    )
+  }
+
   return (
     <div
       data-settings-view=""
       data-render-count={renderCountRef.current}
       className="flex flex-col gap-4"
     >
-      {/* Single-row category header (horizontal scroll, no wrap on 390px) */}
+      {/* Single-row WebGL2 GlassTabs category header (fits comfortably on 360px phones & foldables) */}
       <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
         <div className="flex items-center justify-between gap-3">
           <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">
@@ -668,32 +741,30 @@ export const SettingsView = memo(function SettingsView({
           </span>
         </div>
 
-        <div
-          data-settings-tabs=""
-          role="group"
-          aria-label={t('settings.title')}
-          className="prisme-scroll-tabs -mx-5 gap-2 px-5 py-0.5"
-        >
-          {categories.map((cat) => {
-            const Icon = cat.icon
-            const active = category === cat.id
-            return (
-              <button
-                key={cat.id}
-                type="button"
-                data-settings-tab={cat.id}
-                aria-pressed={active}
-                onClick={(e) => {
-                  e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
-                  handleSelectCategory(cat.id)
-                }}
-                className="prisme-chip !min-h-[44px] shrink-0 !px-4"
-              >
-                <Icon className="size-3.5 shrink-0" />
-                <span>{cat.label}</span>
-              </button>
-            )
-          })}
+        <div data-settings-tabs="" className="w-full py-0.5">
+          <GlassTabs<SettingsCategory>
+            key={isDark ? 'd' : 'l'}
+            aria-label={t('settings.title')}
+            size="sm"
+            highlightClassName={GLASS_TAB_HIGHLIGHT}
+            className="!flex w-full [&_[role='radio']]:min-h-[36px] [&_[role='radio']]:min-w-0 [&_[role='radio']]:flex-1 [&_[role='radio']]:!px-1 [&_[role='radio']]:!text-[11px] min-[430px]:[&_[role='radio']]:min-h-[38px] min-[430px]:[&_[role='radio']]:!px-2.5 min-[430px]:[&_[role='radio']]:!text-[13px]"
+            value={category}
+            onValueChange={(next) => {
+              if (next) handleSelectCategory(next)
+            }}
+            options={categories.map((cat) => {
+              const Icon = cat.icon
+              return {
+                value: cat.id,
+                label: (
+                  <span data-settings-tab={cat.id} className="inline-flex min-w-0 items-center justify-center gap-1.5">
+                    <Icon className="hidden size-3.5 shrink-0 min-[430px]:inline-block" />
+                    <span className="truncate">{cat.label}</span>
+                  </span>
+                ),
+              }
+            })}
+          />
         </div>
       </section>
 
@@ -826,6 +897,7 @@ export const SettingsView = memo(function SettingsView({
                   }
                 }}
                 onBlur={() => {
+                  if (typeof document !== 'undefined' && document.hidden) return
                   const trimmed = draftTestUrl.trim()
                   delete pendingVpnPatchRef.current.testUrl
                   if (!isValidDelayTestUrl(trimmed)) {
@@ -893,7 +965,7 @@ export const SettingsView = memo(function SettingsView({
                   {t('settings.ai.sub')}
                 </p>
               </div>
-              {vpnSettings.aiHasApiKey && (
+              {vpnSettings.aiHasApiKey ? (
                 <span
                   data-ai-key-badge="saved"
                   className="inline-flex w-fit shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
@@ -901,7 +973,15 @@ export const SettingsView = memo(function SettingsView({
                   <KeyRound className="size-3" />
                   <span>{t('settings.ai.apiKeySaved')}</span>
                 </span>
-              )}
+              ) : vpnSettings.aiEnabled ? (
+                <span
+                  data-ai-local-ready-badge=""
+                  className="inline-flex w-fit shrink-0 items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                >
+                  <Check className="size-3" />
+                  <span>{t('settings.ai.localReadyBadge')}</span>
+                </span>
+              ) : null}
             </div>
 
             <div className="bento-subpanel rounded-[var(--r-tile)] p-4">
@@ -919,6 +999,16 @@ export const SettingsView = memo(function SettingsView({
                 data-ai-settings-body=""
                 className="grid grid-cols-1 gap-4 border-t border-[var(--prisme-border)] pt-4 min-[720px]:grid-cols-2"
               >
+                {!vpnSettings.aiHasApiKey && (
+                  <p
+                    data-ai-local-ready-hint=""
+                    className="flex items-start gap-2 rounded-[var(--r-tile)] border border-emerald-500/20 bg-emerald-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-emerald-800 [word-break:auto-phrase] min-[720px]:col-span-2 dark:text-emerald-300"
+                  >
+                    <Sparkles className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{t('settings.ai.localReadyHint')}</span>
+                  </p>
+                )}
+
                 <div className="flex flex-col gap-3">
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium">{t('settings.ai.provider')}</span>
@@ -926,6 +1016,7 @@ export const SettingsView = memo(function SettingsView({
                       <GlassTabs<AiProvider>
                         aria-label={t('settings.ai.provider')}
                         size="md"
+                        highlightClassName={GLASS_TAB_HIGHLIGHT}
                         value={vpnSettings.aiProvider}
                         onValueChange={(v) => {
                           if (!v || v === vpnSettings.aiProvider) return
@@ -1271,16 +1362,55 @@ export const SettingsView = memo(function SettingsView({
       {/* Category 2: VPN & Network */}
       {category === 'vpn' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
+          {bypassDirty && (vpnState === 'CONNECTED' || vpnState === 'STARTING') && (
+            <div
+              role="status"
+              data-settings-tun-reconnect=""
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs min-[720px]:col-span-2"
+            >
+              <span className="flex min-w-[200px] flex-1 items-center gap-2 font-medium text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="size-4 shrink-0" />
+                <span>{t('settings.vpn.reconnectRequired')}</span>
+              </span>
+              {onRestartVpn && (
+                <GlassPillButton
+                  size="sm"
+                  tone="warning"
+                  data-settings-tun-reconnect-btn=""
+                  disabled={restartingVpn}
+                  icon={<RotateCcw className={`size-3.5 ${restartingVpn ? 'animate-spin' : ''}`} />}
+                  onClick={() => void handleRestartVpnFromBanner()}
+                >
+                  {t('settings.vpn.reconnectNow')}
+                </GlassPillButton>
+              )}
+            </div>
+          )}
+
           <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
             <div className="flex flex-col gap-2">
-              <h2 className="flex items-center gap-2 text-base font-semibold">
-                <Shield className="size-4" style={{ color: accentHex }} />
-                {t('settings.vpn.routingTitle')}
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-base font-semibold">
+                  <Shield className="size-4" style={{ color: accentHex }} />
+                  {t('settings.vpn.routingTitle')}
+                </h2>
+                {onOpenProfiles && (
+                  <button
+                    type="button"
+                    data-settings-manage-profiles=""
+                    onClick={onOpenProfiles}
+                    className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-subpanel)] px-3 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                  >
+                    <span>{t('settings.vpn.editInProfiles')}</span>
+                    <ChevronRight className="size-3.5 shrink-0" />
+                  </button>
+                )}
+              </div>
               <div data-settings-bypass-mode="" className="w-fit max-w-full">
                 <GlassTabs<BypassMode>
                   aria-label={t('settings.vpn.routingTitle')}
                   size="md"
+                  highlightClassName={GLASS_TAB_HIGHLIGHT}
                   className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
                   value={vpnSettings.bypassMode}
                   onValueChange={(v) => {
@@ -1663,7 +1793,7 @@ export const SettingsView = memo(function SettingsView({
               </p>
             </div>
 
-            <div>
+            <div className="flex flex-wrap items-center gap-2.5">
               <GlassActionButton
                 size="lg"
                 material="tinted"
@@ -1675,6 +1805,25 @@ export const SettingsView = memo(function SettingsView({
               >
                 {t('settings.core.releaseMem')}
               </GlassActionButton>
+
+              {onBuildDiagnosticsSummary && (
+                <GlassPillButton
+                  size="lg"
+                  data-settings-copy-diagnostics=""
+                  icon={<Copy className="size-4" />}
+                  onClick={async () => {
+                    const summary = onBuildDiagnosticsSummary()
+                    const ok = await copyTextToClipboard(summary)
+                    if (ok) {
+                      notifySuccess(t('settings.core.diagnosticsCopied'))
+                    } else {
+                      notifyError(t('errors.clipboardUnavailable'))
+                    }
+                  }}
+                >
+                  {t('settings.core.copyDiagnostics')}
+                </GlassPillButton>
+              )}
             </div>
           </section>
         </div>
@@ -1699,6 +1848,7 @@ export const SettingsView = memo(function SettingsView({
                   <GlassTabs<ThemeMode>
                     aria-label={t('studio.appearanceMode')}
                     size="lg"
+                    highlightClassName={GLASS_TAB_HIGHLIGHT}
                     value={prefs.themeMode}
                     onValueChange={(next) => {
                       if (next) onUpdatePrefs({ themeMode: next })
@@ -1820,6 +1970,27 @@ export const SettingsView = memo(function SettingsView({
                     onUpdatePrefs({ reducedEffects: checked })
                   }}
                 />
+
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-[var(--prisme-ink-muted)]">
+                    {t('settings.appearance.tabMotion')}
+                  </span>
+                  <div data-settings-tab-motion="" className="w-fit max-w-full">
+                    <GlassTabs<TabTransitionStyle>
+                      aria-label={t('settings.appearance.tabMotion')}
+                      size="md"
+                      highlightClassName={GLASS_TAB_HIGHLIGHT}
+                      value={prefs.tabTransition ?? 'slide'}
+                      onValueChange={(next) => {
+                        if (next) onUpdatePrefs({ tabTransition: next })
+                      }}
+                      options={[
+                        { value: 'slide', label: t('settings.appearance.tabMotionSlide') },
+                        { value: 'fade', label: t('settings.appearance.tabMotionFade') },
+                      ]}
+                    />
+                  </div>
+                </div>
               </div>
 
               <div
@@ -1841,11 +2012,7 @@ export const SettingsView = memo(function SettingsView({
                 <GlassCard
                   tint={Math.max(0.18, Math.min(0.92, draftGlassTint / 100))}
                   blur={draftGlassBlur}
-                  optics={
-                    isDark
-                      ? { tintColor: '#121824', borderColor: '#ffffff', borderAlpha: 0.14 }
-                      : { tintColor: '#fffdf9', borderColor: '#2d241a', borderAlpha: 0.1 }
-                  }
+                  optics={HERO_OPTICS}
                   className="relative flex items-center justify-between gap-3 rounded-[var(--r-tile)] p-4"
                 >
                   <div>
@@ -1857,6 +2024,35 @@ export const SettingsView = memo(function SettingsView({
                   <Sparkles className="size-4 shrink-0" />
                 </GlassCard>
               </div>
+
+              {onResetAppearance && (
+                <div className="flex justify-end border-t border-[var(--prisme-border)] pt-3">
+                  <GlassPillButton
+                    size="md"
+                    data-settings-reset-appearance=""
+                    icon={<RotateCcw className="size-3.5" />}
+                    onClick={() => {
+                      if (prefsDebounceRef.current !== null) {
+                        window.clearTimeout(prefsDebounceRef.current)
+                        prefsDebounceRef.current = null
+                      }
+                      pendingPrefsPatchRef.current = {}
+                      setDraftGlassTint(DEFAULT_OPTICAL_PREFS.glassTint)
+                      setDraftBackdrop(DEFAULT_OPTICAL_PREFS.backdropIntensity)
+                      setDraftGlassBlur(DEFAULT_OPTICAL_PREFS.glassBlur)
+                      applyOpticalSurfaceVars(isDark, {
+                        glassTint: DEFAULT_OPTICAL_PREFS.glassTint,
+                        glassBlur: DEFAULT_OPTICAL_PREFS.glassBlur,
+                        backdropIntensity: DEFAULT_OPTICAL_PREFS.backdropIntensity,
+                      })
+                      applyLiteMode(DEFAULT_OPTICAL_PREFS.reducedEffects)
+                      onResetAppearance()
+                    }}
+                  >
+                    {t('settings.appearance.reset')}
+                  </GlassPillButton>
+                </div>
+              )}
             </section>
           </div>
 
@@ -2028,7 +2224,7 @@ export const SettingsView = memo(function SettingsView({
           if (!open) setPendingDeletePack(null)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent optics={MODAL_OPTICS}>
           <GlassDialogTitle>
             {t('studio.removeTitle')} ({pendingDeletePack?.name ?? ''})
           </GlassDialogTitle>

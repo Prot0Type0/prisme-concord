@@ -7,7 +7,6 @@ import {
   Compass,
   Cpu,
   Database,
-  Eye,
   FolderPlus,
   Globe,
   Globe2,
@@ -15,6 +14,7 @@ import {
   HardDrive,
   Loader2,
   Network,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
@@ -24,6 +24,7 @@ import {
   Trash2,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import {
@@ -39,8 +40,15 @@ import { CompanionStage } from '@/components/CompanionStage'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { TrafficSparkline } from '@/components/TrafficSparkline'
 import { concordRpc } from '@/lib/concord-rpc'
-import { formatBytes, formatDuration } from '@/lib/format'
+import { formatBytes, formatDuration, getDelayTextClass } from '@/lib/format'
 import {
+  GLASS_SPRING_SETTLE_EASING,
+  GLASS_SPRING_SETTLE_FALLBACK,
+  GLASS_TAB_HIGHLIGHT,
+  MODAL_OPTICS,
+} from '@/lib/glass-optics'
+import {
+  findBestDropTargetByOverlap,
   moveVisibleWidget,
   reorderWidget,
   setWidgetSize,
@@ -67,6 +75,11 @@ import type {
 } from '@/lib/types'
 
 interface OverviewViewProps {
+  isActive?: boolean
+  appHidden?: boolean
+  suspendLive2d?: boolean
+  activeChainLabel?: string
+  onEnableLocalCompanion?: () => void
   vpn: VpnStatus
   vpnSyncedAtMs?: number
   general: GeneralState
@@ -164,12 +177,14 @@ export function useLiveTrafficFeed(enabled: boolean): TrafficFeedState {
 
 function LiveUptimeText({
   connected,
+  active = true,
   baseUptimeSec,
   syncedAtMs,
   prefix = '',
   className = '',
 }: {
   connected: boolean
+  active?: boolean
   baseUptimeSec: number
   syncedAtMs: number
   prefix?: string
@@ -178,7 +193,7 @@ function LiveUptimeText({
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
-    if (!connected) return
+    if (!connected || !active) return
     setNowMs(Date.now())
     const tick = () => {
       if (!document.hidden) setNowMs(Date.now())
@@ -192,7 +207,7 @@ function LiveUptimeText({
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVis)
     }
-  }, [connected, baseUptimeSec, syncedAtMs])
+  }, [connected, active, baseUptimeSec, syncedAtMs])
 
   if (!connected) return null
   const totalSec = Math.max(0, baseUptimeSec + Math.floor(Math.max(0, nowMs - syncedAtMs) / 1000))
@@ -257,11 +272,18 @@ function LiveThroughputSlot({
 
 function LiveCompanionStageSlot({
   fallbackTraffic,
+  isActive = true,
   ...stageProps
 }: Omit<Parameters<typeof CompanionStage>[0], 'traffic'> & { fallbackTraffic?: TrafficSample }) {
   const useExternal = fallbackTraffic !== undefined
-  const live = useLiveTrafficFeed(!useExternal)
-  return <CompanionStage {...stageProps} traffic={useExternal ? fallbackTraffic : live.current} />
+  const live = useLiveTrafficFeed(isActive && !useExternal)
+  return (
+    <CompanionStage
+      {...stageProps}
+      isActive={isActive}
+      traffic={useExternal ? fallbackTraffic : live.current}
+    />
+  )
 }
 
 function formatProbeStatusLabel(status: string, t: (key: MessageKey) => string): string {
@@ -285,13 +307,23 @@ function formatProbeStatusLabel(status: string, t: (key: MessageKey) => string):
   }
 }
 
-function heroLatencyClass(ms: number): string {
-  if (ms < 0) {
-    return 'rounded-full bg-rose-500/14 px-2 py-0.5 text-rose-700 dark:text-rose-300'
+function isReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function resolveSpringSettleEasing(): string {
+  if (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('animation-timing-function', GLASS_SPRING_SETTLE_EASING)
+  ) {
+    return GLASS_SPRING_SETTLE_EASING
   }
-  if (ms < 85) return 'text-emerald-700 dark:text-emerald-300'
-  if (ms < 180) return 'text-amber-700 dark:text-amber-300'
-  return 'text-rose-700 dark:text-rose-300'
+  return GLASS_SPRING_SETTLE_FALLBACK
 }
 
 const VPN_STATE_STYLE: Record<VpnStatus['state'], { dot: string; tone: string }> = {
@@ -300,6 +332,14 @@ const VPN_STATE_STYLE: Record<VpnStatus['state'], { dot: string; tone: string }>
   CONNECTED: { dot: 'bg-emerald-500', tone: 'text-emerald-700 dark:text-emerald-300' },
   STOPPING: { dot: 'bg-amber-500 animate-pulse', tone: 'text-amber-700 dark:text-amber-300' },
   ERROR: { dot: 'bg-rose-500', tone: 'text-rose-700 dark:text-rose-300' },
+}
+
+const WIDGET_ICONS: Record<HomeWidgetId, typeof Power> = {
+  vpn: Power,
+  throughput: Activity,
+  probe: Globe2,
+  companion: Compass,
+  telemetry: Cpu,
 }
 
 const CANONICAL_SERVICE_KEYS = [
@@ -336,6 +376,10 @@ const SERVICE_LABELS: Record<string, string> = {
 
 const EDGE_SCROLL_TOP_ZONE = 96
 const EDGE_SCROLL_BOTTOM_ZONE = 110
+const DWELL_MAKE_WAY_MS = 140
+const TOUCH_HOLD_DRAG_MS = 110
+const HIDE_EXIT_MS = 160
+const RESTORE_COOLDOWN_MS = 220
 
 function formatServiceName(raw: string): string {
   return SERVICE_LABELS[raw] ?? raw
@@ -344,6 +388,11 @@ function formatServiceName(raw: string): string {
 const parseIpSummary = parseOutboundIpSummary
 
 export const OverviewView = memo(function OverviewView({
+  isActive = true,
+  appHidden = false,
+  suspendLive2d = false,
+  activeChainLabel,
+  onEnableLocalCompanion,
   vpn,
   vpnSyncedAtMs,
   general,
@@ -388,6 +437,7 @@ export const OverviewView = memo(function OverviewView({
   onOpenAiChat,
 }: OverviewViewProps) {
   const { t } = useI18n()
+  const liveActive = isActive && !appHidden
   const [internalEditing, setInternalEditing] = useState(false)
   const editing = controlledEditing !== undefined ? controlledEditing : internalEditing
   const setEditing = (next: boolean) => {
@@ -408,6 +458,8 @@ export const OverviewView = memo(function OverviewView({
 
   // 60fps GPU magnetic FLIP drag state (0 React re-renders during pointermove, window-level listeners prevent WebView pointer-capture loss!)
   const [draggingId, setDraggingId] = useState<HomeWidgetId | null>(null)
+  const [restoreCoolingDown, setRestoreCoolingDown] = useState(false)
+  const mountedRef = useRef(true)
   const activeDragRef = useRef<{
     id: HomeWidgetId
     pointerId: number
@@ -415,17 +467,18 @@ export const OverviewView = memo(function OverviewView({
     startY: number
     lastX: number
     lastY: number
-    prevX: number
-    prevY: number
     dx: number
     dy: number
     dirty: boolean
     didReorder: boolean
+    aimedId: HomeWidgetId | null
+    liftAnim: Animation | null
     lastSwapAt: number
     lastSwapId: HomeWidgetId | null
     lastSwapPointerX: number
     lastSwapPointerY: number
   } | null>(null)
+  const makeWayTimerRef = useRef<number | null>(null)
   const pendingHoldRef = useRef<{
     id: HomeWidgetId
     pointerId: number
@@ -438,20 +491,31 @@ export const OverviewView = memo(function OverviewView({
   } | null>(null)
   const dragRafRef = useRef<number | null>(null)
   const dragListenersCleanupRef = useRef<(() => void) | null>(null)
+  const editingRef = useRef(editing)
+  editingRef.current = editing
+  const hidingWidgetsRef = useRef<Set<HomeWidgetId>>(new Set())
+  const hideTimersRef = useRef<Map<HomeWidgetId, number>>(new Map())
+  const hideAnimsRef = useRef<Map<HomeWidgetId, Animation>>(new Map())
+  const editSessionGenRef = useRef(0)
+  const restoreCooldownUntilRef = useRef(0)
+  const restoreCooldownTimerRef = useRef<number | null>(null)
+  const pendingScrollWidgetRef = useRef<HomeWidgetId | null>(null)
   const pendingFlipRef = useRef<{
     before: Map<HomeWidgetId, DOMRect>
     draggedId?: HomeWidgetId
+    settleDrop?: {
+      id: HomeWidgetId
+      visualLeft: number
+      visualTop: number
+    }
   } | null>(null)
 
-  // Direct bottom-right corner drag-resize state (mirrored in ref to avoid rapid-event races)
+  // Direct bottom-right corner drag-resize state (offset tracked in ref; React state updates ONLY when previewSize flips!)
   const [resizeState, setResizeState] = useState<{
     id: HomeWidgetId
     pointerId: number
-    startX: number
-    startY: number
     initialSize: HomeWidgetSize
     previewSize: HomeWidgetSize
-    moved: boolean
   } | null>(null)
   const resizeRef = useRef<{
     id: HomeWidgetId
@@ -536,9 +600,9 @@ export const OverviewView = memo(function OverviewView({
   const needsProfile =
     !activeProfileName && (profilesCount ?? 1) === 0 && !isConnected && !isBusy
   const hasPackVisual = packHasCompanionVisual(activePack)
-  const layoutSignature = visibleWidgets
+  const layoutSignature = `${editing ? 'edit' : 'view'}|${visibleWidgets
     .map((w) => `${w.id}:${resizeState?.id === w.id ? resizeState.previewSize : w.size}`)
-    .join('|')
+    .join('|')}`
 
   const widgetLabel = (id: HomeWidgetId): string => t(`overview.widget.${id}` as MessageKey)
 
@@ -550,9 +614,13 @@ export const OverviewView = memo(function OverviewView({
     const rects = new Map<HomeWidgetId, DOMRect>()
     for (const [wid, el] of cardRefs.current.entries()) {
       const r = el.getBoundingClientRect()
-      if (wid === draggedId && (dragDx !== 0 || dragDy !== 0)) {
-        // Record un-transformed slot position so FLIP rebase stays glued under the finger
-        rects.set(wid, new DOMRect(r.left - dragDx, r.top - dragDy, r.width, r.height))
+      if (wid === draggedId) {
+        // Scale-compensated un-transformed slot position eliminates 5-12px jump on every swap!
+        const unscaledW = el.offsetWidth || r.width
+        const unscaledH = el.offsetHeight || r.height
+        const left = r.left - dragDx + (r.width - unscaledW) / 2
+        const top = r.top - dragDy + (r.height - unscaledH) / 2
+        rects.set(wid, new DOMRect(left, top, unscaledW, unscaledH))
       } else {
         rects.set(wid, r)
       }
@@ -560,22 +628,55 @@ export const OverviewView = memo(function OverviewView({
     return rects
   }
 
+  const animateCardDropSettle = (el: HTMLDivElement, fromDx: number, fromDy: number) => {
+    const reduced = isReducedMotion()
+    if (typeof el.getAnimations === 'function') {
+      for (const anim of el.getAnimations()) anim.cancel()
+    }
+    if (reduced || typeof el.animate !== 'function') {
+      el.style.transform = ''
+      el.style.zIndex = ''
+      el.style.willChange = ''
+      return
+    }
+    el.style.transform = ''
+    el.style.zIndex = '30'
+    el.style.willChange = 'transform'
+    const easing = resolveSpringSettleEasing()
+    const anim = el.animate(
+      [
+        { transform: `translate3d(${fromDx}px, ${fromDy}px, 0) scale(1.03)` },
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+      ],
+      {
+        duration: 380,
+        easing,
+      }
+    )
+    const cleanup = () => {
+      el.style.transform = ''
+      el.style.zIndex = ''
+      el.style.willChange = ''
+    }
+    anim.onfinish = cleanup
+    anim.oncancel = cleanup
+  }
+
   // FLIP (First -> Last -> Invert -> Play) synchronous layout effect before paint
   useLayoutEffect(() => {
     const flip = pendingFlipRef.current
     if (!flip) return
     pendingFlipRef.current = null
-    const reduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const reduced = isReducedMotion()
 
     for (const [wid, el] of cardRefs.current.entries()) {
       const before = flip.before.get(wid)
-      if (!before) continue
 
       const drag = activeDragRef.current
-      if (wid === flip.draggedId && drag && drag.id === wid) {
-        // Rebase dragged card's pointer origin so it never jumps/teleports when its slot swaps!
+      if (wid === flip.draggedId && drag && drag.id === wid && before) {
+        // Rebase dragged card's pointer origin accurately using unscaled slot rect
+        drag.liftAnim?.cancel()
+        drag.liftAnim = null
         el.style.transform = ''
         const afterSlot = el.getBoundingClientRect()
         drag.startX += afterSlot.left - before.left
@@ -586,23 +687,96 @@ export const OverviewView = memo(function OverviewView({
         continue
       }
 
+      if (flip.settleDrop && wid === flip.settleDrop.id) {
+        if (typeof el.getAnimations === 'function') {
+          for (const anim of el.getAnimations()) anim.cancel()
+        }
+        el.style.transform = ''
+        const after = el.getBoundingClientRect()
+        const fromDx = flip.settleDrop.visualLeft - after.left
+        const fromDy = flip.settleDrop.visualTop - after.top
+        animateCardDropSettle(el, fromDx, fromDy)
+        continue
+      }
+
+      if (!before || before.width <= 0 || before.height <= 0) {
+        if (!reduced && typeof el.animate === 'function') {
+          const afterCheck = el.getBoundingClientRect()
+          if (afterCheck.width > 0 && afterCheck.height > 0) {
+            el.animate(
+              [
+                { opacity: 0.01, transform: 'translate3d(0, 8px, 0) scale(0.97)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              {
+                duration: 220,
+                easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+              }
+            )
+          }
+        }
+        continue
+      }
+
+      // Interruptible WAAPI retargeting: cancel active animations BEFORE reading final slot rect
+      if (typeof el.getAnimations === 'function') {
+        for (const anim of el.getAnimations()) anim.cancel()
+      }
       const after = el.getBoundingClientRect()
+      if (after.width <= 0 || after.height <= 0) continue
       const invX = before.left - after.left
       const invY = before.top - after.top
-      if (!reduced && (Math.abs(invX) > 1 || Math.abs(invY) > 1) && typeof el.animate === 'function') {
+      if (!reduced && (Math.abs(invX) > 0.5 || Math.abs(invY) > 0.5) && typeof el.animate === 'function') {
         el.animate(
           [
             { transform: `translate3d(${invX}px, ${invY}px, 0)` },
             { transform: 'translate3d(0, 0, 0)' },
           ],
           {
-            duration: 260,
-            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            duration: 280,
+            easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
           }
         )
       }
     }
   }, [layoutSignature])
+
+  // Smoothly scroll newly restored widget into view after layout settles
+  useEffect(() => {
+    const targetId = pendingScrollWidgetRef.current
+    if (!targetId) return
+    const el = cardRefs.current.get(targetId)
+    if (!el) return
+    pendingScrollWidgetRef.current = null
+    el.scrollIntoView({
+      behavior: isReducedMotion() ? 'auto' : 'smooth',
+      block: 'nearest',
+    })
+  }, [layoutSignature])
+
+  const clearMakeWayTimer = () => {
+    if (makeWayTimerRef.current !== null) {
+      window.clearTimeout(makeWayTimerRef.current)
+      makeWayTimerRef.current = null
+    }
+    if (activeDragRef.current) {
+      activeDragRef.current.aimedId = null
+    }
+  }
+
+  const clearHideTimers = () => {
+    editSessionGenRef.current += 1
+    for (const timerId of hideTimersRef.current.values()) {
+      window.clearTimeout(timerId)
+    }
+    hideTimersRef.current.clear()
+    for (const anim of hideAnimsRef.current.values()) {
+      anim.onfinish = null
+      anim.cancel()
+    }
+    hideAnimsRef.current.clear()
+    hidingWidgetsRef.current.clear()
+  }
 
   const cancelPendingHold = () => {
     const pending = pendingHoldRef.current
@@ -617,13 +791,13 @@ export const OverviewView = memo(function OverviewView({
     dragListenersCleanupRef.current = null
   }
 
-  const resetAllCardDragStyles = () => {
+  const resetAllCardDragStyles = (preserveAnimations = false) => {
     if (dragRafRef.current !== null) {
       cancelAnimationFrame(dragRafRef.current)
       dragRafRef.current = null
     }
     for (const el of cardRefs.current.values()) {
-      if (typeof el.getAnimations === 'function') {
+      if (!preserveAnimations && typeof el.getAnimations === 'function') {
         for (const anim of el.getAnimations()) anim.cancel()
       }
       el.style.transform = ''
@@ -640,108 +814,131 @@ export const OverviewView = memo(function OverviewView({
       setProbeDialogOpen(false)
       return
     }
+    const hadActiveDrag = activeDragRef.current !== null
     const didReorder = activeDragRef.current?.didReorder ?? false
+    clearMakeWayTimer()
+    clearHideTimers()
     cancelPendingHold()
     detachDragListeners()
-    activeDragRef.current = null
-    pendingFlipRef.current = null
+    if (activeDragRef.current) {
+      activeDragRef.current.liftAnim?.cancel()
+      activeDragRef.current = null
+    }
     resizeRef.current = null
     setDraggingId(null)
     setResizeState(null)
-    resetAllCardDragStyles()
+    // Preserve FLIP animations started synchronously by toggleEditMode(false) unless an active drag was aborted
+    resetAllCardDragStyles(!hadActiveDrag)
     if (didReorder) onCommitHomeLayout?.()
   }, [editing, onCommitHomeLayout])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       const didReorder = activeDragRef.current?.didReorder ?? false
+      clearMakeWayTimer()
+      clearHideTimers()
       cancelPendingHold()
       detachDragListeners()
+      if (restoreCooldownTimerRef.current !== null) {
+        window.clearTimeout(restoreCooldownTimerRef.current)
+        restoreCooldownTimerRef.current = null
+      }
+      activeDragRef.current?.liftAnim?.cancel()
       activeDragRef.current = null
       pendingFlipRef.current = null
-      resetAllCardDragStyles()
+      resetAllCardDragStyles(false)
       if (didReorder) onCommitHomeLayout?.()
     }
   }, [onCommitHomeLayout])
 
-  const evaluateMagneticTarget = (
+  const commitDragSwap = (
     drag: NonNullable<typeof activeDragRef.current>,
-    scrollDeltaY = 0
-  ): { hoveredId: HomeWidgetId | null; swapTargetId: HomeWidgetId | null } => {
-    const { id: excludeId, lastX: clientX, lastY: clientY, prevX, prevY, dx, dy } = drag
-    const draggedEl = cardRefs.current.get(excludeId)
-    let slotCenterX = clientX
-    let slotCenterY = clientY
-    let slotH = 180
-    if (draggedEl) {
-      const dr = draggedEl.getBoundingClientRect()
-      slotCenterX = dr.left - dx + dr.width * 0.5
-      slotCenterY = dr.top - dy + dr.height * 0.5
-      slotH = dr.height
+    targetId: HomeWidgetId
+  ) => {
+    drag.didReorder = true
+    drag.aimedId = null
+    drag.lastSwapAt = performance.now()
+    drag.lastSwapId = targetId
+    drag.lastSwapPointerX = drag.lastX
+    drag.lastSwapPointerY = drag.lastY
+    pendingFlipRef.current = {
+      before: captureAllCardRects(drag.id, drag.dx, drag.dy),
+      draggedId: drag.id,
+    }
+    try {
+      navigator.vibrate?.(10)
+    } catch {
+      // ignore unsupported vibration
+    }
+    // Defer localStorage write until drop for stutter-free 60fps dragging
+    onChangeHomeLayout((prev) => reorderWidget(prev, drag.id, targetId), { persist: false })
+  }
+
+  const evaluateOverlapTarget = (drag: NonNullable<typeof activeDragRef.current>) => {
+    const draggedEl = cardRefs.current.get(drag.id)
+    if (!draggedEl) return
+
+    const dr = draggedEl.getBoundingClientRect()
+    const floatingRect = {
+      left: dr.left,
+      top: dr.top,
+      width: dr.width,
+      height: dr.height,
     }
 
-    let hoveredId: HomeWidgetId | null = null
-    let hoveredRect: DOMRect | null = null
+    const candidateRects = new Map<
+      HomeWidgetId,
+      { left: number; top: number; width: number; height: number }
+    >()
     for (const [wid, el] of cardRefs.current.entries()) {
-      if (wid === excludeId) continue
+      if (wid === drag.id) continue
       const r = el.getBoundingClientRect()
-      if (
-        clientX >= r.left + 4 &&
-        clientX <= r.right - 4 &&
-        clientY >= r.top + 4 &&
-        clientY <= r.bottom - 4
-      ) {
-        hoveredId = wid
-        hoveredRect = r
-        break
+      if (r.width > 0 && r.height > 0) {
+        candidateRects.set(wid, { left: r.left, top: r.top, width: r.width, height: r.height })
       }
     }
+
+    const candidateId = findBestDropTargetByOverlap(drag.id, floatingRect, candidateRects, 0.22)
 
     // Highlight hovered drop target directly on DOM (0 React re-renders!)
     for (const [wid, el] of cardRefs.current.entries()) {
-      if (wid === hoveredId) el.dataset.dropTarget = 'true'
+      if (wid === candidateId) el.dataset.dropTarget = 'true'
       else delete el.dataset.dropTarget
     }
 
-    if (!hoveredId || !hoveredRect) return { hoveredId: null, swapTargetId: null }
-
-    const midX = hoveredRect.left + hoveredRect.width * 0.5
-    const midY = hoveredRect.top + hoveredRect.height * 0.5
-    const moveX = clientX - prevX
-    const moveY = clientY - prevY + scrollDeltaY
-    const differentRow = Math.abs(midY - slotCenterY) > Math.min(hoveredRect.height, slotH) * 0.35
-
-    // Directional centerline crossing eliminates ping-pong between full-width & half-width cards
-    let crossedMidpoint = false
-    if (differentRow) {
-      if (midY < slotCenterY) {
-        crossedMidpoint = clientY <= midY && moveY <= 4
-      } else {
-        crossedMidpoint = clientY >= midY && moveY >= -4
-      }
-    } else {
-      if (midX < slotCenterX) {
-        crossedMidpoint = clientX <= midX && moveX <= 4
-      } else {
-        crossedMidpoint = clientX >= midX && moveX >= -4
-      }
+    if (!candidateId) {
+      clearMakeWayTimer()
+      return
     }
-    if (!crossedMidpoint) return { hoveredId, swapTargetId: null }
 
+    // Resist immediate ping-pong back to the just-swapped neighbor until pointer moves meaningfully
     const now = performance.now()
-    if (hoveredId === drag.lastSwapId) {
+    if (candidateId === drag.lastSwapId) {
       const distSinceSwap = Math.hypot(
-        clientX - drag.lastSwapPointerX,
-        clientY - drag.lastSwapPointerY
+        drag.lastX - drag.lastSwapPointerX,
+        drag.lastY - drag.lastSwapPointerY
       )
-      if (distSinceSwap < 32 || now - drag.lastSwapAt < 240) {
-        return { hoveredId, swapTargetId: null }
+      if (distSinceSwap < 28 && now - drag.lastSwapAt < 320) {
+        clearMakeWayTimer()
+        return
       }
-    } else if (now - drag.lastSwapAt < 180) {
-      return { hoveredId, swapTargetId: null }
     }
 
-    return { hoveredId, swapTargetId: hoveredId }
+    if (candidateId === drag.aimedId) {
+      return
+    }
+
+    // 140ms dwell intent timer prevents chaotic cascading swaps when crossing rows
+    clearMakeWayTimer()
+    drag.aimedId = candidateId
+    makeWayTimerRef.current = window.setTimeout(() => {
+      makeWayTimerRef.current = null
+      const current = activeDragRef.current
+      if (!current || current !== drag || current.aimedId !== candidateId) return
+      commitDragSwap(current, candidateId)
+    }, DWELL_MAKE_WAY_MS)
   }
 
   const computeEdgeScrollStep = (clientY: number): number => {
@@ -768,11 +965,10 @@ export const OverviewView = memo(function OverviewView({
 
     // Smooth edge auto-scroll when dragging near top (<96px) or bottom (>innerHeight-110px) viewport edges
     const scrollStep = computeEdgeScrollStep(drag.lastY)
-    let actualScrollDeltaY = 0
     if (scrollStep !== 0) {
       const beforeScrollY = window.scrollY
       window.scrollBy(0, scrollStep)
-      actualScrollDeltaY = window.scrollY - beforeScrollY
+      const actualScrollDeltaY = window.scrollY - beforeScrollY
       if (actualScrollDeltaY !== 0) {
         drag.startY -= actualScrollDeltaY
         drag.lastSwapPointerY -= actualScrollDeltaY
@@ -787,31 +983,14 @@ export const OverviewView = memo(function OverviewView({
 
       const el = cardRefs.current.get(drag.id)
       if (el) {
+        if (drag.liftAnim) {
+          drag.liftAnim.cancel()
+          drag.liftAnim = null
+        }
         el.style.transform = `translate3d(${drag.dx}px, ${drag.dy}px, 0) scale(1.03)`
       }
 
-      const { swapTargetId } = evaluateMagneticTarget(drag, actualScrollDeltaY)
-      drag.prevX = drag.lastX
-      drag.prevY = drag.lastY
-
-      if (swapTargetId) {
-        drag.didReorder = true
-        drag.lastSwapAt = performance.now()
-        drag.lastSwapId = swapTargetId
-        drag.lastSwapPointerX = drag.lastX
-        drag.lastSwapPointerY = drag.lastY
-        pendingFlipRef.current = {
-          before: captureAllCardRects(drag.id, drag.dx, drag.dy),
-          draggedId: drag.id,
-        }
-        try {
-          navigator.vibrate?.(10)
-        } catch {
-          // ignore unsupported vibration
-        }
-        // Defer localStorage write until drop for stutter-free 60fps dragging
-        onChangeHomeLayout((prev) => reorderWidget(prev, drag.id, swapTargetId), { persist: false })
-      }
+      evaluateOverlapTarget(drag)
     }
 
     // Keep rAF ticking only while pointer stays inside an edge zone with remaining scroll headroom
@@ -834,49 +1013,74 @@ export const OverviewView = memo(function OverviewView({
   const finishCardDrag = (animateSpring: boolean) => {
     cancelPendingHold()
     const drag = activeDragRef.current
+    const pendingAimedId = drag?.aimedId ?? null
+    clearMakeWayTimer()
     detachDragListeners()
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = null
+    }
     if (!drag) {
-      resetAllCardDragStyles()
+      resetAllCardDragStyles(true)
       setDraggingId(null)
       return
     }
+    drag.liftAnim?.cancel()
+    drag.liftAnim = null
+
     const finalId = drag.id
     const finalDx = drag.lastX - drag.startX
     const finalDy = drag.lastY - drag.startY
     const didReorder = drag.didReorder
+    const el = cardRefs.current.get(finalId)
+
+    for (const cardEl of cardRefs.current.values()) {
+      delete cardEl.dataset.dropTarget
+      delete cardEl.dataset.dragging
+    }
+
+    // Commit any pending dwell-aimed swap on early pointer-up so fast drops land where intended!
+    if (animateSpring && pendingAimedId && pendingAimedId !== finalId && el) {
+      const r = el.getBoundingClientRect()
+      const unscaledW = el.offsetWidth || r.width
+      const unscaledH = el.offsetHeight || r.height
+      const visualLeft = r.left + (r.width - unscaledW) / 2
+      const visualTop = r.top + (r.height - unscaledH) / 2
+      el.style.transform = ''
+      el.style.zIndex = '30'
+      el.style.willChange = 'transform'
+      pendingFlipRef.current = {
+        before: captureAllCardRects(),
+        settleDrop: { id: finalId, visualLeft, visualTop },
+      }
+      activeDragRef.current = null
+      setDraggingId(null)
+      onChangeHomeLayout((prev) => reorderWidget(prev, finalId, pendingAimedId), { persist: true })
+      return
+    }
+
     activeDragRef.current = null
     pendingFlipRef.current = null
     setDraggingId(null)
-    resetAllCardDragStyles()
+
+    for (const [wid, cardEl] of cardRefs.current.entries()) {
+      if (wid === finalId && animateSpring) continue
+      cardEl.style.transform = ''
+      cardEl.style.zIndex = ''
+      cardEl.style.willChange = ''
+    }
 
     if (didReorder) {
       onCommitHomeLayout?.()
     }
 
-    if (animateSpring) {
-      const el = cardRefs.current.get(finalId)
-      const reduced =
-        typeof window !== 'undefined' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      if (
-        el &&
-        !reduced &&
-        (Math.abs(finalDx) > 1 || Math.abs(finalDy) > 1) &&
-        typeof el.animate === 'function'
-      ) {
-        const anim = el.animate(
-          [
-            { transform: `translate3d(${finalDx}px, ${finalDy}px, 0) scale(1.03)` },
-            { transform: 'translate3d(0, 0, 0) scale(1)' },
-          ],
-          {
-            duration: 240,
-            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-          }
-        )
-        anim.onfinish = () => {
-          el.style.transform = ''
-        }
+    if (el) {
+      if (animateSpring) {
+        animateCardDropSettle(el, finalDx, finalDy)
+      } else {
+        el.style.transform = ''
+        el.style.zIndex = ''
+        el.style.willChange = ''
       }
     }
   }
@@ -888,8 +1092,35 @@ export const OverviewView = memo(function OverviewView({
     clientY: number
   ) => {
     cancelPendingHold()
+    clearMakeWayTimer()
     detachDragListeners()
-    resetAllCardDragStyles()
+    resetAllCardDragStyles(false)
+
+    const el = cardRefs.current.get(id)
+    let liftAnim: Animation | null = null
+    if (el) {
+      el.dataset.dragging = 'true'
+      el.style.willChange = 'transform'
+      el.style.zIndex = '30'
+      el.style.transform = 'translate3d(0px, 0px, 0) scale(1.03)'
+      if (!isReducedMotion() && typeof el.animate === 'function') {
+        liftAnim = el.animate(
+          [
+            { transform: 'translate3d(0px, 0px, 0) scale(1)' },
+            { transform: 'translate3d(0px, 0px, 0) scale(1.03)' },
+          ],
+          {
+            duration: 130,
+            easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+          }
+        )
+        liftAnim.onfinish = () => {
+          if (activeDragRef.current?.liftAnim === liftAnim) {
+            activeDragRef.current.liftAnim = null
+          }
+        }
+      }
+    }
 
     activeDragRef.current = {
       id,
@@ -898,25 +1129,18 @@ export const OverviewView = memo(function OverviewView({
       startY: clientY,
       lastX: clientX,
       lastY: clientY,
-      prevX: clientX,
-      prevY: clientY,
       dx: 0,
       dy: 0,
       dirty: false,
       didReorder: false,
+      aimedId: null,
+      liftAnim,
       lastSwapAt: 0,
       lastSwapId: null,
       lastSwapPointerX: clientX,
       lastSwapPointerY: clientY,
     }
     setDraggingId(id)
-    const el = cardRefs.current.get(id)
-    if (el) {
-      el.dataset.dragging = 'true'
-      el.style.willChange = 'transform'
-      el.style.zIndex = '30'
-      el.style.transform = 'translate3d(0px, 0px, 0) scale(1.03)'
-    }
 
     // Window-level tracking guarantees drag NEVER strands when DOM reorders under Android WebView!
     const onWinPointerMove = (ev: PointerEvent) => {
@@ -985,11 +1209,17 @@ export const OverviewView = memo(function OverviewView({
     const targetEl = e.target as HTMLElement | null
     if (targetEl?.closest('[data-edit-control]')) return
 
+    // 0ms immediate drag on mouse/pen; 110ms hold-to-drag on touch so normal page scrolling stays effortless
+    if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+      e.preventDefault()
+      beginCardDrag(id, e.pointerId, e.clientX, e.clientY)
+      return
+    }
+
     cancelPendingHold()
     const pointerId = e.pointerId
     const startX = e.clientX
     const startY = e.clientY
-    const holdMs = e.pointerType === 'mouse' ? 120 : 160
 
     const onHoldMove = (ev: PointerEvent) => {
       const pending = pendingHoldRef.current
@@ -1037,7 +1267,7 @@ export const OverviewView = memo(function OverviewView({
         // ignore unsupported vibration
       }
       beginCardDrag(id, pointerId, lastX, lastY)
-    }, holdMs)
+    }, TOUCH_HOLD_DRAG_MS)
 
     pendingHoldRef.current = {
       id,
@@ -1064,7 +1294,7 @@ export const OverviewView = memo(function OverviewView({
     } catch {
       // ignore synthetic events
     }
-    const next = {
+    resizeRef.current = {
       id,
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -1073,8 +1303,12 @@ export const OverviewView = memo(function OverviewView({
       previewSize: initialSize,
       moved: false,
     }
-    resizeRef.current = next
-    setResizeState(next)
+    setResizeState({
+      id,
+      pointerId: e.pointerId,
+      initialSize,
+      previewSize: initialSize,
+    })
   }
 
   const moveCornerResize = (e: React.PointerEvent<HTMLElement>) => {
@@ -1098,17 +1332,26 @@ export const OverviewView = memo(function OverviewView({
         : dx <= -threshold
           ? 'half'
           : 'full'
-    const next = { ...cur, moved, previewSize }
-    if (previewSize !== cur.previewSize) {
+
+    const sizeChanged = previewSize !== cur.previewSize
+    cur.moved = moved
+    cur.previewSize = previewSize
+
+    // Only trigger React state + FLIP when previewSize actually flips (0 60/120Hz re-render storm!)
+    if (sizeChanged) {
       pendingFlipRef.current = { before: captureAllCardRects() }
       try {
         navigator.vibrate?.(10)
       } catch {
         // ignore
       }
+      setResizeState({
+        id: cur.id,
+        pointerId: cur.pointerId,
+        initialSize: cur.initialSize,
+        previewSize,
+      })
     }
-    resizeRef.current = next
-    setResizeState(next)
   }
 
   const cancelCornerResize = (e: React.PointerEvent<HTMLElement>) => {
@@ -1151,17 +1394,104 @@ export const OverviewView = memo(function OverviewView({
     }
   }
 
-  const renderEditChrome = (widget: HomeWidgetConfig): ReactNode => {
+  const toggleEditMode = (nextEditing: boolean) => {
+    finishCardDrag(false)
+    clearHideTimers()
+    resizeRef.current = null
+    setResizeState(null)
+    // Capture FLIP BEFORE toggling editing so wide-viewport embedThroughputInHero glides smoothly
+    pendingFlipRef.current = { before: captureAllCardRects() }
+    setEditing(nextEditing)
+  }
+
+  const handleResetLayout = () => {
+    finishCardDrag(false)
+    clearHideTimers()
+    resizeRef.current = null
+    setResizeState(null)
+    pendingFlipRef.current = { before: captureAllCardRects() }
+    onResetHomeLayout()
+  }
+
+  const handleHideWidget = (id: HomeWidgetId) => {
+    if (
+      visibleWidgets.length - hidingWidgetsRef.current.size <= 1 ||
+      hidingWidgetsRef.current.has(id)
+    ) {
+      return
+    }
+    finishCardDrag(false)
+    const el = cardRefs.current.get(id)
+    if (!el || isReducedMotion() || typeof el.animate !== 'function') {
+      pendingFlipRef.current = { before: captureAllCardRects() }
+      onChangeHomeLayout((prev) => setWidgetVisible(prev, id, false))
+      return
+    }
+    const gen = editSessionGenRef.current
+    hidingWidgetsRef.current.add(id)
+    let committed = false
+    const commitHide = () => {
+      if (committed) return
+      committed = true
+      const pendingTimer = hideTimersRef.current.get(id)
+      if (pendingTimer !== undefined) {
+        window.clearTimeout(pendingTimer)
+        hideTimersRef.current.delete(id)
+      }
+      const pendingAnim = hideAnimsRef.current.get(id)
+      if (pendingAnim) {
+        pendingAnim.onfinish = null
+        pendingAnim.cancel()
+        hideAnimsRef.current.delete(id)
+      }
+      hidingWidgetsRef.current.delete(id)
+      if (!mountedRef.current || !editingRef.current || gen !== editSessionGenRef.current) return
+      pendingFlipRef.current = { before: captureAllCardRects() }
+      onChangeHomeLayout((prev) => setWidgetVisible(prev, id, false))
+    }
+    const anim = el.animate(
+      [
+        { opacity: 1, transform: 'scale(1)' },
+        { opacity: 0, transform: 'scale(0.94)' },
+      ],
+      {
+        duration: HIDE_EXIT_MS,
+        easing: 'cubic-bezier(0.4, 0, 1, 1)',
+        fill: 'forwards',
+      }
+    )
+    hideAnimsRef.current.set(id, anim)
+    anim.onfinish = commitHide
+    const safetyTimer = window.setTimeout(commitHide, HIDE_EXIT_MS + 60)
+    hideTimersRef.current.set(id, safetyTimer)
+  }
+
+  const handleRestoreWidget = (id: HomeWidgetId) => {
+    const now = Date.now()
+    if (now < restoreCooldownUntilRef.current) return
+    restoreCooldownUntilRef.current = now + RESTORE_COOLDOWN_MS
+    setRestoreCoolingDown(true)
+    if (restoreCooldownTimerRef.current !== null) {
+      window.clearTimeout(restoreCooldownTimerRef.current)
+    }
+    restoreCooldownTimerRef.current = window.setTimeout(() => {
+      restoreCooldownTimerRef.current = null
+      setRestoreCoolingDown(false)
+    }, RESTORE_COOLDOWN_MS)
+
+    pendingFlipRef.current = { before: captureAllCardRects() }
+    pendingScrollWidgetRef.current = id
+    onChangeHomeLayout((prev) => setWidgetVisible(prev, id, true))
+  }
+
+  // 0px-growth floating corner badges (top-left frosted drag grip + top-right circular × hide button)
+  const renderEditOverlays = (widget: HomeWidgetConfig): ReactNode => {
     if (!editing) return null
     const canHide = visibleWidgets.length > 1
     const isDraggingThis = draggingId === widget.id
 
     return (
-      <div
-        data-edit-strip={widget.id}
-        className="pointer-events-auto relative z-20 mb-2 flex items-center justify-between gap-2 border-b border-dashed border-[var(--prisme-border-strong)] pb-2"
-      >
-        {/* Direct Drag-Reorder Grip (0ms instant drag; card body also supports 160ms hold-to-drag) */}
+      <>
         <button
           type="button"
           data-edit-control=""
@@ -1179,35 +1509,41 @@ export const OverviewView = memo(function OverviewView({
           onKeyDown={(e) => {
             if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
               e.preventDefault()
+              pendingFlipRef.current = { before: captureAllCardRects() }
               onChangeHomeLayout((prev) => moveVisibleWidget(prev, widget.id, -1))
             } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
               e.preventDefault()
+              pendingFlipRef.current = { before: captureAllCardRects() }
               onChangeHomeLayout((prev) => moveVisibleWidget(prev, widget.id, 1))
             }
           }}
-          className={`flex min-h-[44px] min-w-0 flex-1 touch-none items-center gap-1.5 rounded-xl px-2 text-left text-[11px] font-semibold select-none ${
-            isDraggingThis
-              ? 'cursor-grabbing text-[var(--prisme-ink)]'
-              : 'cursor-grab text-[var(--prisme-ink-muted)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+          className={`prisme-edit-badge-in lg-press pointer-events-auto absolute -top-4 left-2 z-20 inline-flex min-h-[40px] min-w-[40px] touch-none items-center justify-center rounded-full p-1 select-none ${
+            isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
-          <GripHorizontal className="size-4 shrink-0" style={{ color: accentHex }} />
-          <span className="truncate">{widgetLabel(widget.id)}</span>
+          <span
+            className={`inline-flex size-7 items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] shadow-md backdrop-blur-md transition-colors ${
+              isDraggingThis ? 'border-[var(--prisme-accent)] scale-105' : 'hover:border-[var(--prisme-accent)]'
+            }`}
+          >
+            <GripHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
+          </span>
         </button>
 
-        {/* Compact Hide × button */}
         <button
           type="button"
           data-edit-control=""
           data-hide-widget={widget.id}
           disabled={!canHide}
           aria-label={`${t('overview.hideCard')} ${widgetLabel(widget.id)}`}
-          onClick={() => onChangeHomeLayout((prev) => setWidgetVisible(prev, widget.id, false))}
-          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border-strong)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.05] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
+          onClick={() => handleHideWidget(widget.id)}
+          className="prisme-edit-badge-in pointer-events-auto absolute -top-4 right-2 z-20 inline-flex min-h-[40px] min-w-[40px] cursor-pointer items-center justify-center rounded-full p-1 disabled:cursor-not-allowed disabled:opacity-35"
         >
-          <X className="size-4" />
+          <span className="inline-flex size-7 items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] text-[var(--prisme-ink)] shadow-md backdrop-blur-md transition-colors hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-300">
+            <X className="size-3.5" />
+          </span>
         </button>
-      </div>
+      </>
     )
   }
 
@@ -1232,13 +1568,14 @@ export const OverviewView = memo(function OverviewView({
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
+            pendingFlipRef.current = { before: captureAllCardRects() }
             onChangeHomeLayout((prev) => toggleWidgetSize(prev, widget.id))
           }
         }}
-        className="pointer-events-auto absolute right-1.5 bottom-1.5 z-20 inline-flex min-h-[44px] min-w-[44px] touch-none cursor-nwse-resize items-end justify-end rounded-br-[18px] p-2 select-none"
+        className="prisme-edit-badge-in pointer-events-auto absolute -bottom-2.5 right-2 z-20 inline-flex min-h-[44px] min-w-[44px] touch-none cursor-nwse-resize items-end justify-end rounded-br-[18px] p-1.5 select-none"
       >
         <span
-          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold shadow-sm transition-transform"
+          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold shadow-sm backdrop-blur-md transition-transform"
           style={{
             borderColor: accentHex,
             backgroundColor: resizingThis ? accentHex : 'var(--prisme-bg-elevated)',
@@ -1280,14 +1617,16 @@ export const OverviewView = memo(function OverviewView({
             }
           : undefined
       }
-      className={editing ? `pointer-events-none select-none ${bodyClass}` : 'contents'}
+      className={editing ? `pointer-events-none opacity-70 select-none ${bodyClass}` : 'contents'}
     >
       {children}
     </div>
   )
 
   const renderWidgetBody = (widget: HomeWidgetConfig, promotedAtWide = false): ReactNode => {
-    const isHalf = widget.size === 'half'
+    const effectiveSize: HomeWidgetSize =
+      resizeState?.id === widget.id ? resizeState.previewSize : widget.size
+    const isHalf = effectiveSize === 'half'
     const isDraggingThis = draggingId === widget.id
     const isResizingThis = resizeState?.id === widget.id
     const editOutline = editing
@@ -1295,11 +1634,10 @@ export const OverviewView = memo(function OverviewView({
           borderColor: accentHex,
           borderStyle: isDraggingThis || isResizingThis ? ('solid' as const) : ('dashed' as const),
           boxShadow: isDraggingThis
-            ? `0 18px 42px -12px rgba(0, 0, 0, 0.35), 0 0 0 2px color-mix(in srgb, ${accentHex} 55%, transparent)`
+            ? `var(--lg-e3), 0 0 0 2px color-mix(in srgb, ${accentHex} 55%, transparent)`
             : undefined,
         }
       : undefined
-    const editBottomPad = editing ? 'pb-11' : ''
 
     if (widget.id === 'vpn') {
       const compactActionLabel = isConnected
@@ -1307,6 +1645,9 @@ export const OverviewView = memo(function OverviewView({
         : t('vpn.connect').replace(/\s*VPN\s*$/i, '').replace(/^VPN\s*に/i, '')
 
       const heroTitleText = needsProfile ? t('vpn.noProfile') : activeNodeName
+      const showChainSubtitle = Boolean(
+        !needsProfile && activeChainLabel && activeChainLabel !== heroTitleText
+      )
       const hasHeroDelay =
         !needsProfile && typeof activeDelayMs === 'number' && activeDelayMs !== 0
       const heroDelayLabel =
@@ -1317,18 +1658,27 @@ export const OverviewView = memo(function OverviewView({
             : typeof activeDelayMs === 'number'
               ? `${activeDelayMs}ms`
               : ''
+      const showFastestAlt = Boolean(
+        fastestAltNode &&
+          onSwitchNode &&
+          !needsProfile &&
+          (activeDelayMs === null ||
+            activeDelayMs === undefined ||
+            activeDelayMs < 0 ||
+            activeDelayMs - fastestAltNode.delayMs >= 40)
+      )
 
       return (
         <section
           style={{
             ...editOutline,
             backgroundImage: isDark
-              ? `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 16%, transparent), transparent 64%)`
-              : `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 14%, transparent), transparent 64%)`,
+              ? `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 16%, transparent), transparent 64%), linear-gradient(135deg, var(--lg-sheen) 0%, transparent 32%, transparent 70%, color-mix(in srgb, var(--lg-sheen) 42%, transparent) 100%)`
+              : `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 14%, transparent), transparent 64%), linear-gradient(135deg, var(--lg-sheen) 0%, transparent 32%, transparent 70%, color-mix(in srgb, var(--lg-sheen) 42%, transparent) 100%)`,
           }}
-          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[var(--r-panel)] p-3.5' : 'gap-4 rounded-[var(--r-panel)] p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[var(--r-panel)] p-3.5' : 'gap-4 rounded-[var(--r-panel)] p-5'}`}
         >
-          {renderEditChrome(widget)}
+          {renderEditOverlays(widget)}
 
           {wrapEditableBody(
             widget.id,
@@ -1347,6 +1697,7 @@ export const OverviewView = memo(function OverviewView({
                   </div>
                   <LiveUptimeText
                     connected={isConnected}
+                    active={liveActive}
                     baseUptimeSec={vpn.uptimeSec}
                     syncedAtMs={effectiveSyncedAtMs}
                     className="shrink-0 text-[10px] text-[var(--prisme-ink-muted)]"
@@ -1366,12 +1717,38 @@ export const OverviewView = memo(function OverviewView({
                     >
                       {heroTitleText}
                     </h1>
+                    {showChainSubtitle && (
+                      <p
+                        data-overview-chain=""
+                        title={activeChainLabel}
+                        className="mt-0.5 truncate font-mono text-[10px] text-[var(--prisme-ink-subtle)]"
+                      >
+                        {activeChainLabel}
+                      </p>
+                    )}
                     <p className="mt-0.5 truncate text-[11px] text-[var(--prisme-ink-muted)]">
                       {activeProfileName || t('vpn.noProfile')}
                     </p>
                   </div>
                   <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
                 </button>
+
+                {showFastestAlt && fastestAltNode && onSwitchNode && (
+                  <button
+                    type="button"
+                    data-overview-fastest-alt=""
+                    onClick={() => onSwitchNode(fastestAltNode.name)}
+                    className="lg-press inline-flex min-h-[32px] max-w-full cursor-pointer items-center gap-1 self-start rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-[11px] font-medium text-emerald-700 transition-[transform,background-color] duration-150 hover:bg-emerald-500/18 active:scale-[0.97] dark:text-emerald-300"
+                  >
+                    <Zap className="size-3 shrink-0" />
+                    <span className="truncate">
+                      {t('overview.fasterSwitch')}: {fastestAltNode.name}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-85">
+                      ({fastestAltNode.delayMs}ms)
+                    </span>
+                  </button>
+                )}
 
                 <div className="pt-0.5">
                   {needsProfile ? (
@@ -1430,7 +1807,7 @@ export const OverviewView = memo(function OverviewView({
                         type="button"
                         aria-pressed={active}
                         onClick={() => void onChangeMode(mode)}
-                        className="min-h-[36px] cursor-pointer truncate rounded-[var(--r-inset)] border px-1 text-[11px] font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                        className="lg-press min-h-[36px] cursor-pointer truncate rounded-[var(--r-inset)] border px-1 text-[11px] font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
                         style={
                           active
                             ? {
@@ -1453,7 +1830,7 @@ export const OverviewView = memo(function OverviewView({
             ) : (
               <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-[1.35fr_1fr] min-[720px]:items-stretch min-[720px]:gap-5">
                 {/* Left Column: Status / Primary Exit Node h1 / Primary CTA / Quiet TUN Meta */}
-                <div className="flex min-w-0 flex-col justify-between gap-3.5">
+                <div className="flex min-w-0 flex-col justify-center gap-5">
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center gap-1.5">
                       <span
@@ -1465,6 +1842,7 @@ export const OverviewView = memo(function OverviewView({
                       </span>
                       <LiveUptimeText
                         connected={isConnected}
+                        active={liveActive}
                         baseUptimeSec={vpn.uptimeSec}
                         syncedAtMs={effectiveSyncedAtMs}
                         prefix="·"
@@ -1484,6 +1862,15 @@ export const OverviewView = memo(function OverviewView({
                         <h1 className="truncate text-2xl leading-tight font-semibold tracking-tight text-[var(--prisme-ink)]">
                           {heroTitleText}
                         </h1>
+                        {showChainSubtitle && (
+                          <p
+                            data-overview-chain=""
+                            title={activeChainLabel}
+                            className="mt-0.5 truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]"
+                          >
+                            {activeChainLabel}
+                          </p>
+                        )}
                         <p className="mt-0.5 truncate text-xs text-[var(--prisme-ink-muted)]">
                           {vpn.error ? (
                             <span className="text-rose-600 dark:text-rose-400">{vpn.error}</span>
@@ -1497,7 +1884,7 @@ export const OverviewView = memo(function OverviewView({
                         {hasHeroDelay && typeof activeDelayMs === 'number' && (
                           <span
                             data-overview-node-delay=""
-                            className={`text-xs font-semibold tabular-nums ${heroLatencyClass(activeDelayMs)}`}
+                            className={`text-xs font-semibold tabular-nums ${getDelayTextClass(activeDelayMs)}`}
                           >
                             {heroDelayLabel}
                           </span>
@@ -1505,6 +1892,25 @@ export const OverviewView = memo(function OverviewView({
                         <ChevronRight className="size-4 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
                       </div>
                     </button>
+
+                    {showFastestAlt && fastestAltNode && onSwitchNode && (
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          data-overview-fastest-alt=""
+                          onClick={() => onSwitchNode(fastestAltNode.name)}
+                          className="lg-press inline-flex min-h-[34px] max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-700 transition-[transform,background-color] duration-150 hover:bg-emerald-500/18 active:scale-[0.97] dark:text-emerald-300"
+                        >
+                          <Zap className="size-3.5 shrink-0" />
+                          <span className="truncate">
+                            {t('overview.fasterSwitch')}: {fastestAltNode.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-85">
+                            ({fastestAltNode.delayMs}ms)
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
@@ -1579,6 +1985,7 @@ export const OverviewView = memo(function OverviewView({
                       <GlassTabs<TunnelMode>
                         aria-label={t('vpn.routingMode')}
                         size="lg"
+                        highlightClassName={GLASS_TAB_HIGHLIGHT}
                         className="flex w-full [&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-2.5 sm:[&>button]:px-4 [&>[role='radio']]:min-w-0 [&>[role='radio']]:flex-1"
                         value={general.mode}
                         onValueChange={(next) => {
@@ -1599,7 +2006,7 @@ export const OverviewView = memo(function OverviewView({
                         accentHex={accentHex}
                         compact
                         embedded
-                        active={isWideViewport}
+                        active={liveActive && isWideViewport}
                         fallbackTraffic={traffic}
                         fallbackHistory={trafficHistory}
                       />
@@ -1619,9 +2026,9 @@ export const OverviewView = memo(function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'p-5'}`}
         >
-          {renderEditChrome(widget)}
+          {renderEditOverlays(widget)}
           {wrapEditableBody(
             widget.id,
             'flex flex-1 flex-col justify-between',
@@ -1629,7 +2036,7 @@ export const OverviewView = memo(function OverviewView({
               accentHex={accentHex}
               compact={isHalf}
               embedded
-              active={!embedThroughputInHero || !isWideViewport}
+              active={liveActive && (!embedThroughputInHero || !isWideViewport)}
               fallbackTraffic={traffic}
               fallbackHistory={trafficHistory}
             />
@@ -1644,9 +2051,9 @@ export const OverviewView = memo(function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2 p-3.5' : 'gap-4 p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2 p-3.5' : 'gap-4 p-5'}`}
         >
-          {renderEditChrome(widget)}
+          {renderEditOverlays(widget)}
 
           {wrapEditableBody(
             widget.id,
@@ -1875,43 +2282,57 @@ export const OverviewView = memo(function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'px-4 py-3.5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'px-4 py-3.5'}`}
         >
-          {renderEditChrome(widget)}
+          {renderEditOverlays(widget)}
           {wrapEditableBody(
             widget.id,
             'flex flex-1 flex-col justify-between',
             hasPackVisual ? (
-              <LiveCompanionStageSlot
-                fallbackTraffic={traffic}
-                activePack={activePack}
-                vpnState={vpn.state}
-                accentHex={accentHex}
-                isDark={isDark}
-                reducedEffects={prefs.reducedEffects}
-                mode={general.mode}
-                selectableGroupNow={selectableGroupNow}
-                activeDelayMs={activeDelayMs}
-                activeNodeName={activeNodeName}
-                favoriteNodes={favoriteNodes}
-                fastestAltNode={fastestAltNode}
-                aiEnabled={aiEnabled}
-                compact={isHalf}
-                embedded
-                onOpenStudio={onOpenStudio}
-                onToggleVpn={onToggleVpn}
-                onQuickProbe={() => {
-                  if (onQuickProbe) {
-                    onQuickProbe()
-                  } else {
-                    onProbeOutboundIp()
-                    onProbeServices()
+              suspendLive2d ? (
+                <div
+                  data-companion-live2d-suspended=""
+                  aria-hidden="true"
+                  className={
+                    isHalf
+                      ? 'h-[196px] w-full rounded-[var(--r-tile)]'
+                      : 'h-[260px] w-full rounded-[var(--r-tile)]'
                   }
-                }}
-                onReleaseMemory={onReleaseMemory}
-                onSwitchNode={onSwitchNode}
-                onOpenAiChat={onOpenAiChat}
-              />
+                />
+              ) : (
+                <LiveCompanionStageSlot
+                  isActive={liveActive}
+                  fallbackTraffic={traffic}
+                  activePack={activePack}
+                  vpnState={vpn.state}
+                  accentHex={accentHex}
+                  isDark={isDark}
+                  reducedEffects={prefs.reducedEffects}
+                  mode={general.mode}
+                  selectableGroupNow={selectableGroupNow}
+                  activeDelayMs={activeDelayMs}
+                  activeNodeName={activeNodeName}
+                  favoriteNodes={favoriteNodes}
+                  fastestAltNode={fastestAltNode}
+                  aiEnabled={aiEnabled}
+                  compact={isHalf}
+                  embedded
+                  onOpenStudio={onOpenStudio}
+                  onToggleVpn={onToggleVpn}
+                  onQuickProbe={() => {
+                    if (onQuickProbe) {
+                      onQuickProbe()
+                    } else {
+                      onProbeOutboundIp()
+                      onProbeServices()
+                    }
+                  }}
+                  onReleaseMemory={onReleaseMemory}
+                  onSwitchNode={onSwitchNode}
+                  onOpenAiChat={onOpenAiChat}
+                  onEnableLocalCompanion={onEnableLocalCompanion}
+                />
+              )
             ) : (
               <div
                 className={`flex gap-2.5 ${
@@ -1941,14 +2362,14 @@ export const OverviewView = memo(function OverviewView({
                   </div>
                 </div>
 
-                <div className={`flex shrink-0 items-center gap-1.5 ${isHalf ? 'w-full' : 'ml-auto'}`}>
-                  {aiEnabled && onOpenAiChat && (
+                <div className={`flex shrink-0 flex-wrap items-center gap-1.5 ${isHalf ? 'w-full' : 'ml-auto'}`}>
+                  {aiEnabled && onOpenAiChat ? (
                     <button
                       type="button"
                       data-companion-ai-btn=""
                       aria-label={t('companion.aiOpen')}
                       onClick={onOpenAiChat}
-                      className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
                       style={{
                         borderColor: accentHex,
                         backgroundColor: 'var(--prisme-accent-soft)',
@@ -1958,12 +2379,27 @@ export const OverviewView = memo(function OverviewView({
                       <Sparkles className="size-3.5 shrink-0" />
                       <span>{isHalf ? 'AI' : t('nav.companion.short')}</span>
                     </button>
-                  )}
+                  ) : !aiEnabled && onEnableLocalCompanion ? (
+                    <button
+                      type="button"
+                      data-companion-enable-local-btn=""
+                      onClick={onEnableLocalCompanion}
+                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <Sparkles className="size-3.5 shrink-0" />
+                      <span className="truncate">{t('companion.enableLocalCta')}</span>
+                    </button>
+                  ) : null}
 
                   <button
                     type="button"
                     onClick={onOpenStudio}
-                    className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
+                    className={`lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
                       isHalf ? 'flex-1' : ''
                     }`}
                   >
@@ -1982,9 +2418,9 @@ export const OverviewView = memo(function OverviewView({
     return (
       <section
         style={editOutline}
-        className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2.5 p-3.5' : 'gap-3.5 p-5'} ${editBottomPad}`}
+        className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2.5 p-3.5' : 'gap-3.5 p-5'}`}
       >
-        {renderEditChrome(widget)}
+        {renderEditOverlays(widget)}
 
         {wrapEditableBody(
           widget.id,
@@ -2132,60 +2568,70 @@ export const OverviewView = memo(function OverviewView({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Slim Overview Layout Edit Bar (shown ONLY while actively editing; normal entry is at page footer) */}
-      {editing && (
-        <div
-          data-overview-topbar="edit"
-          className="flex flex-col gap-2 min-[560px]:flex-row min-[560px]:items-center min-[560px]:justify-between"
-        >
-          <p className="min-w-0 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
-            {t('overview.editHint')}
-          </p>
+      {/* Slim Top Layout Toolbar Strip — stays in place across view & edit modes (0 scroll jump!) */}
+      <div
+        data-overview-topbar={editing ? 'edit' : 'view'}
+        className={`flex gap-2 ${
+          editing
+            ? 'flex-col min-[560px]:flex-row min-[560px]:items-center min-[560px]:justify-between'
+            : 'items-center justify-end'
+        }`}
+      >
+        {editing ? (
+          <>
+            <p className="min-w-0 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+              {t('overview.editHint')}
+            </p>
 
-          <div className="flex shrink-0 items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                finishCardDrag(false)
-                pendingFlipRef.current = null
-                resizeRef.current = null
-                setResizeState(null)
-                onResetHomeLayout()
-              }}
-              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-            >
-              <RotateCcw className="size-3.5 shrink-0" />
-              <span>{t('overview.resetLayout')}</span>
-            </button>
+            <div className="flex shrink-0 items-center justify-end gap-2">
+              <button
+                type="button"
+                data-overview-reset-layout=""
+                onClick={handleResetLayout}
+                className="lg-press inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+              >
+                <RotateCcw className="size-3.5 shrink-0" />
+                <span>{t('overview.resetLayout')}</span>
+              </button>
 
-            <button
-              type="button"
-              data-edit-layout-toggle="on"
-              onClick={() => {
-                finishCardDrag(false)
-                resizeRef.current = null
-                setResizeState(null)
-                setEditing(false)
-              }}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,colors] duration-150 active:scale-[0.97]"
-              style={{
-                borderColor: accentHex,
-                backgroundColor: 'var(--prisme-accent-soft)',
-                color: accentHex,
-              }}
-            >
-              <Check className="size-3.5 shrink-0" />
-              <span>{t('overview.editDone')}</span>
-            </button>
-          </div>
-        </div>
-      )}
+              <button
+                type="button"
+                data-overview-edit-done=""
+                data-edit-layout-toggle="on"
+                onClick={() => toggleEditMode(false)}
+                className="lg-press inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,colors] duration-150 active:scale-[0.97]"
+                style={{
+                  borderColor: accentHex,
+                  backgroundColor: 'var(--prisme-accent-soft)',
+                  color: accentHex,
+                }}
+              >
+                <Check className="size-3.5 shrink-0" />
+                <span>{t('overview.editDone')}</span>
+              </button>
+            </div>
+          </>
+        ) : (
+          <button
+            type="button"
+            data-overview-edit-toggle=""
+            data-edit-layout-toggle="off"
+            onClick={() => toggleEditMode(true)}
+            className="lg-press inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-subpanel)] px-3 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:text-[var(--prisme-ink)] active:scale-[0.97]"
+          >
+            <SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
+            <span>{t('overview.editLayout')}</span>
+          </button>
+        )}
+      </div>
 
-      {/* Single flat 2-column Bento grid: 60fps GPU FLIP drag-reorder, whole-card hold-to-drag & edge auto-scroll */}
+      {/* Single flat 2-column Bento grid: 60fps GPU FLIP drag-reorder, IoU overlap + 140ms dwell & edge auto-scroll */}
       <div
         ref={gridRef}
         data-home-bento-grid=""
-        className={`grid grid-cols-2 items-stretch gap-2.5 sm:gap-4 ${editing ? 'select-none' : ''}`}
+        className={`grid grid-cols-2 items-stretch gap-x-2.5 sm:gap-x-4 ${
+          editing ? 'gap-y-5 pt-1 select-none sm:gap-y-6' : 'gap-y-2.5 sm:gap-y-4'
+        }`}
       >
         {visibleWidgets.map((widget) => {
           const isDraggingThis = draggingId === widget.id
@@ -2225,49 +2671,76 @@ export const OverviewView = memo(function OverviewView({
         })}
       </div>
 
-      {/* Quiet Footer Layout Edit Entry */}
-      {!editing && (
-        <div className="flex justify-center pt-0.5">
-          <button
-            type="button"
-            data-edit-layout-toggle="off"
-            onClick={() => {
-              finishCardDrag(false)
-              resizeRef.current = null
-              setResizeState(null)
-              setEditing(true)
-            }}
-            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full px-4 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-          >
-            <SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
-            <span>{t('overview.editLayout')}</span>
-          </button>
-        </div>
-      )}
-
-      {/* Hidden cards restore tray (visible in edit mode when any card is hidden) */}
+      {/* Rich FlClash-style "Add Widgets" Drawer/Card (visible in edit mode when any card is hidden) */}
       {editing && hiddenWidgets.length > 0 && (
         <section
           data-hidden-widgets-tray=""
-          className="bento-panel flex flex-col gap-2.5 rounded-[var(--r-panel)] border-dashed p-4"
+          className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] border-dashed p-4"
         >
-          <p className="text-xs font-semibold text-[var(--prisme-ink-muted)]">
-            {t('overview.hiddenCards')} ({hiddenWidgets.length})
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {hiddenWidgets.map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => onChangeHomeLayout((prev) => setWidgetVisible(prev, w.id, true))}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3.5 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-              >
-                <Eye className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                <span>
-                  {t('overview.showCard')} · {widgetLabel(w.id)}
-                </span>
-              </button>
-            ))}
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold tracking-tight text-[var(--prisme-ink)]">
+              {t('overview.addWidgetsTitle')}
+            </h2>
+            <span
+              className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums"
+              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+            >
+              {hiddenWidgets.length}
+            </span>
+          </div>
+
+          <div
+            className={`grid grid-cols-1 gap-2 min-[640px]:grid-cols-2 ${
+              restoreCoolingDown ? 'pointer-events-none opacity-80' : ''
+            }`}
+          >
+            {hiddenWidgets.map((w) => {
+              const Icon = WIDGET_ICONS[w.id]
+              return (
+                <div
+                  key={w.id}
+                  data-add-widget-row={w.id}
+                  className="bento-subpanel flex items-center justify-between gap-3 rounded-[var(--r-tile)] px-3 py-2.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span
+                      className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)]"
+                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    >
+                      <Icon className="size-4" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold text-[var(--prisme-ink)]">
+                        {widgetLabel(w.id)}
+                      </p>
+                      <p className="mt-0.5 line-clamp-1 text-[11px] text-[var(--prisme-ink-muted)]">
+                        {t(`overview.widgetDesc.${w.id}` as MessageKey)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-restore-widget={w.id}
+                    disabled={restoreCoolingDown}
+                    aria-label={`${t('overview.showCard')} · ${widgetLabel(w.id)}`}
+                    onClick={() => handleRestoreWidget(w.id)}
+                    className="lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full p-1 transition-transform duration-150 active:scale-[0.95] disabled:cursor-not-allowed"
+                  >
+                    <span
+                      className="inline-flex size-9 items-center justify-center rounded-full border transition-colors hover:brightness-105"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <Plus className="size-4" />
+                    </span>
+                  </button>
+                </div>
+              )
+            })}
           </div>
         </section>
       )}
@@ -2275,6 +2748,7 @@ export const OverviewView = memo(function OverviewView({
       {/* Outbound IP & 13-Service Unlock Detail Modal (tapping half-width Probe card or Details chip) */}
       <GlassDialog open={probeDialogOpen} onOpenChange={setProbeDialogOpen}>
         <GlassDialogContent
+          optics={MODAL_OPTICS}
           data-probe-detail-dialog=""
           className="w-[min(32rem,calc(100%-1.5rem))] gap-3"
         >

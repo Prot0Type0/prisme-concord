@@ -377,4 +377,341 @@ class ProfileStoreTest {
             worker.interrupt()
         }
     }
+
+    @Test
+    fun parsesSubscriptionUserinfoAndProfileUpdateIntervalSafely() {
+        val full = ProfileStore.parseSubscriptionUserinfo(
+            "upload=123456; download=654321; total=10737418240; expire=1735689600",
+        )
+        assertEquals(123456L, full.upload)
+        assertEquals(654321L, full.download)
+        assertEquals(10737418240L, full.total)
+        assertEquals(1735689600L, full.expire)
+
+        // Zero values are valid non-negative Longs; case-insensitive keys & whitespace tolerated.
+        val zeroed = ProfileStore.parseSubscriptionUserinfo(
+            " UPLOAD = 0 ; Download = 0 ; TOTAL = 0 ; Expire = 0 ; unknown = 42 ; ",
+        )
+        assertEquals(0L, zeroed.upload)
+        assertEquals(0L, zeroed.download)
+        assertEquals(0L, zeroed.total)
+        assertEquals(0L, zeroed.expire)
+
+        // Malformed, negative, signed, fractional, and overflowing tokens are safely ignored while valid fields survive.
+        val mixed = ProfileStore.parseSubscriptionUserinfo(
+            "upload=-10; download=abc; total=999999999999999999999999999; expire=1767225600; broken; =5",
+        )
+        assertNull(mixed.upload)
+        assertNull(mixed.download)
+        assertNull(mixed.total)
+        assertEquals(1767225600L, mixed.expire)
+
+        val plusAndDecimal = ProfileStore.parseSubscriptionUserinfo("upload=+50; download=12.5; total=2048")
+        assertNull(plusAndDecimal.upload)
+        assertNull(plusAndDecimal.download)
+        assertEquals(2048L, plusAndDecimal.total)
+
+        val empty = ProfileStore.parseSubscriptionUserinfo(null)
+        assertNull(empty.upload)
+        assertNull(empty.download)
+        assertNull(empty.total)
+        assertNull(empty.expire)
+
+        // Profile-Update-Interval: strictly positive integer hours in 1..8760.
+        assertEquals(1, ProfileStore.parseProfileUpdateIntervalHours("1"))
+        assertEquals(24, ProfileStore.parseProfileUpdateIntervalHours(" 24 "))
+        assertEquals(8760, ProfileStore.parseProfileUpdateIntervalHours("8760"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours("0"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours("-12"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours("8761"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours("24h"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours("12.5"))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours(""))
+        assertNull(ProfileStore.parseProfileUpdateIntervalHours(null))
+    }
+
+    @Test
+    fun parsesAndSanitizesContentDispositionFilenamesAgainstTraversalBidiAndControlChars() {
+        // Basic quoted and unquoted filenames, stripping .yaml/.yml while preserving version dots.
+        assertEquals("Tokyo-VIP", ProfileStore.parseContentDispositionFilename("attachment; filename=\"Tokyo-VIP.yaml\""))
+        assertEquals("SimpleSub", ProfileStore.parseContentDispositionFilename("attachment; filename=SimpleSub.yml"))
+        assertEquals("Prisme v2.1", ProfileStore.parseContentDispositionFilename("attachment; filename=\"Prisme v2.1\""))
+        assertEquals("Sub; VIP \"1\"", ProfileStore.parseContentDispositionFilename("attachment; filename=\"Sub; VIP \\\"1\\\".yaml\""))
+
+        // RFC 5987 filename*= UTF-8 percent-decoding takes precedence over filename= and preserves literal '+'.
+        assertEquals(
+            "東京 Pro+1",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename=\"fallback.yaml\"; filename*=UTF-8''%E6%9D%B1%E4%BA%AC%20Pro%2B1.yaml",
+            ),
+        )
+        assertEquals(
+            "Cloud Node",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename*=utf-8'en'Cloud%20Node",
+            ),
+        )
+
+        // Malformed or unsupported charset in filename*= cleanly falls back to filename=.
+        assertEquals(
+            "SafeFallback",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename=\"SafeFallback.yaml\"; filename*=UTF-8''bad%ZZescape",
+            ),
+        )
+        assertEquals(
+            "SafeFallback",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename=\"SafeFallback.yaml\"; filename*=ISO-8859-1''caf%E9.yaml",
+            ),
+        )
+
+        // Path traversal (Unix, Windows, and percent-encoded in RFC 5987) strips directory prefixes safely.
+        val unixTraversal = ProfileStore.parseContentDispositionFilename("attachment; filename=\"../../etc/passwd\"")
+        assertEquals("passwd", unixTraversal)
+        assertFalse(unixTraversal!!.contains('/'))
+        assertFalse(unixTraversal.contains(".."))
+
+        val winTraversal = ProfileStore.parseContentDispositionFilename("attachment; filename=\"..\\..\\Users\\evil\\MySub.yaml\"")
+        assertEquals("MySub", winTraversal)
+        assertFalse(winTraversal!!.contains('\\'))
+
+        val encodedTraversal = ProfileStore.parseContentDispositionFilename(
+            "attachment; filename*=UTF-8''..%2F..%2Fsecret%2FTokyo.yaml",
+        )
+        assertEquals("Tokyo", encodedTraversal)
+
+        // Pure traversal / dot-only / empty filenames return null so caller falls back to parsed.host.
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename=\"../../..\""))
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename*=UTF-8''..%2F..%2F"))
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename=\".\""))
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename=\"..\""))
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename=\".yaml\""))
+        assertNull(ProfileStore.parseContentDispositionFilename("attachment; filename=\"   \""))
+        assertNull(ProfileStore.parseContentDispositionFilename("inline"))
+
+        // BiDi override (RLO U+202E / LRI U+2066 / ALM U+061C) and ISO control chars (\r, \n, NUL) are stripped.
+        assertEquals(
+            "safe_name",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename=\"safe\u202E_\u2066\u061C\u0000\r\nname.yaml\"",
+            ),
+        )
+        assertEquals(
+            "bidi_decoded",
+            ProfileStore.parseContentDispositionFilename(
+                "attachment; filename*=UTF-8''bidi%E2%80%AE_decoded%00%0D%0A.yaml",
+            ),
+        )
+
+        // Names longer than 80 characters are truncated cleanly without splitting UTF-16 surrogate pairs.
+        val longName = "A".repeat(120)
+        assertEquals("A".repeat(80), ProfileStore.parseContentDispositionFilename("attachment; filename=\"$longName.yaml\""))
+        val surrogateBoundary = "B".repeat(79) + "\uD83D\uDE80" + "tail" // rocket emoji at index 79..80
+        val truncated = ProfileStore.parseContentDispositionFilename("attachment; filename=\"$surrogateBoundary\"")!!
+        assertEquals(79, truncated.length)
+        assertFalse(Character.isHighSurrogate(truncated.last()))
+    }
+
+    @Test
+    fun persistsRefreshesAndClearsSubscriptionMetadataAndHandlesLegacyIndexJson() {
+        val rootDir = tempFolder.newFolder("profiles_sub_meta")
+        val store = ProfileStore(rootDir = rootDir)
+
+        // 1. Legacy index.json without subscription metadata fields deserializes cleanly and omits absent keys in JSON.
+        val legacy = store.saveProfile(
+            name = "Legacy Local",
+            yamlContent = "mode: rule\nproxies: []\n".toByteArray(Charsets.UTF_8),
+            sourceType = "yaml",
+        )
+        assertNull(legacy.subscriptionUpload)
+        assertNull(legacy.subscriptionDownload)
+        assertNull(legacy.subscriptionTotal)
+        assertNull(legacy.subscriptionExpire)
+        assertNull(legacy.updateIntervalHours)
+        val legacyJson = legacy.toJson()
+        assertFalse(legacyJson.has("subscriptionUpload"))
+        assertFalse(legacyJson.has("subscriptionDownload"))
+        assertFalse(legacyJson.has("subscriptionTotal"))
+        assertFalse(legacyJson.has("subscriptionExpire"))
+        assertFalse(legacyJson.has("updateIntervalHours"))
+
+        // 2. End-to-end subscription fetch via authenticated loopback proxy capturing case-insensitive
+        //    Subscription-Userinfo, Profile-Update-Interval, and Content-Disposition headers, plus refresh & clear.
+        val expectedAuth = VpnIpcServer.formatBasicProxyAuthHeader("prisme_host", "meta_secret_99")
+        val yamlPayload = "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n"
+        val requestCounter = AtomicInteger(0)
+
+        val passthroughSslFactory = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = throw UnsupportedOperationException()
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+                object : SSLSocket() {
+                    private var params = SSLParameters()
+                    override fun getInputStream(): InputStream = s.getInputStream()
+                    override fun getOutputStream(): OutputStream = s.getOutputStream()
+                    override fun close() = s.close()
+                    override fun isClosed(): Boolean = s.isClosed
+                    override fun setSoTimeout(timeout: Int) { s.soTimeout = timeout }
+                    override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+                    override fun getEnabledCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+                    override fun setEnabledCipherSuites(suites: Array<String>) {}
+                    override fun getSupportedProtocols(): Array<String> = arrayOf("TLSv1.3")
+                    override fun getEnabledProtocols(): Array<String> = arrayOf("TLSv1.3")
+                    override fun setEnabledProtocols(protocols: Array<String>) {}
+                    override fun getSession(): SSLSession = java.lang.reflect.Proxy.newProxyInstance(
+                        SSLSession::class.java.classLoader,
+                        arrayOf(SSLSession::class.java),
+                    ) { _, m, _ -> if (m.name == "isValid") true else null } as SSLSession
+                    override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+                    override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+                    override fun startHandshake() {}
+                    override fun setUseClientMode(mode: Boolean) {}
+                    override fun getUseClientMode(): Boolean = true
+                    override fun setNeedClientAuth(need: Boolean) {}
+                    override fun getNeedClientAuth(): Boolean = false
+                    override fun setWantClientAuth(want: Boolean) {}
+                    override fun getWantClientAuth(): Boolean = false
+                    override fun setEnableSessionCreation(flag: Boolean) {}
+                    override fun getEnableSessionCreation(): Boolean = true
+                    override fun getSSLParameters(): SSLParameters = params
+                    override fun setSSLParameters(p: SSLParameters?) { if (p != null) params = p }
+                }
+            override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+        }
+
+        fun readHead(input: InputStream): String {
+            val out = ByteArrayOutputStream()
+            var state = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                out.write(b)
+                state = when (state) {
+                    0 -> if (b == '\r'.code) 1 else 0
+                    1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                    2 -> if (b == '\r'.code) 3 else 0
+                    3 -> if (b == '\n'.code) return String(out.toByteArray(), Charsets.ISO_8859_1) else if (b == '\r'.code) 1 else 0
+                    else -> 0
+                }
+            }
+            return String(out.toByteArray(), Charsets.ISO_8859_1)
+        }
+
+        val prevSsl = AiCompanionClient.tunneledSslSocketFactoryProvider
+        val prevVerifier = AiCompanionClient.tunneledHostnameVerifier
+        AiCompanionClient.tunneledSslSocketFactoryProvider = { passthroughSslFactory }
+        AiCompanionClient.tunneledHostnameVerifier = HostnameVerifier { _, _ -> true }
+
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val proxyPort = server.localPort
+        val worker = Thread {
+            while (!server.isClosed) {
+                val client = try { server.accept() } catch (_: Throwable) { break }
+                Thread {
+                    client.use { sock ->
+                        runCatching {
+                            val input = sock.getInputStream()
+                            val output = sock.getOutputStream()
+                            readHead(input) // CONNECT
+                            output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            output.flush()
+                            readHead(input) // inner GET
+                            val reqNo = requestCounter.incrementAndGet()
+                            val extraHeaders = when (reqNo) {
+                                1 -> "subscription-userinfo: upload=100; download=250; total=1000; expire=1799999999\r\n" +
+                                    "profile-update-interval: 12\r\n" +
+                                    "content-disposition: attachment; filename*=UTF-8''%E6%9D%B1%E4%BA%AC%20VIP.yaml\r\n"
+                                2 -> "SUBSCRIPTION-USERINFO: upload=300; download=500; total=2000; expire=1800000000\r\n" +
+                                    "PROFILE-UPDATE-INTERVAL: 24\r\n"
+                                else -> "" // 3rd request omits headers -> must clear previous metadata
+                            }
+                            val bodyBytes = yamlPayload.toByteArray(Charsets.UTF_8)
+                            output.write(
+                                ("HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\n" +
+                                    extraHeaders +
+                                    "Content-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n")
+                                    .toByteArray(Charsets.ISO_8859_1),
+                            )
+                            output.write(bodyBytes)
+                            output.flush()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            // Request 1: blank caller name uses sanitized RFC 5987 Content-Disposition filename instead of host.
+            val imported = store.importFromUrl(
+                name = "   ",
+                rawUrl = "https://sub.example.invalid/profile.yaml",
+                localHttpProxyPort = proxyPort,
+                failClosedWhenProxyUnavailable = true,
+                localProxyBasicAuth = expectedAuth,
+            )
+            assertEquals("東京 VIP", imported.name)
+            assertEquals(100L, imported.subscriptionUpload)
+            assertEquals(250L, imported.subscriptionDownload)
+            assertEquals(1000L, imported.subscriptionTotal)
+            assertEquals(1799999999L, imported.subscriptionExpire)
+            assertEquals(12, imported.updateIntervalHours)
+
+            // Verify persistence across a fresh ProfileStore reading index.json from disk and camelCase JSON output.
+            val reloaded = ProfileStore(rootDir = rootDir).listProfiles().first { it.id == imported.id }
+            assertEquals(imported.subscriptionUpload, reloaded.subscriptionUpload)
+            assertEquals(imported.subscriptionDownload, reloaded.subscriptionDownload)
+            assertEquals(imported.subscriptionTotal, reloaded.subscriptionTotal)
+            assertEquals(imported.subscriptionExpire, reloaded.subscriptionExpire)
+            assertEquals(imported.updateIntervalHours, reloaded.updateIntervalHours)
+            val json = reloaded.toJson()
+            assertEquals(100L, json.getLong("subscriptionUpload"))
+            assertEquals(250L, json.getLong("subscriptionDownload"))
+            assertEquals(1000L, json.getLong("subscriptionTotal"))
+            assertEquals(1799999999L, json.getLong("subscriptionExpire"))
+            assertEquals(12, json.getInt("updateIntervalHours"))
+
+            // Request 2: refreshProfile updates metadata while preserving existing profile name.
+            val refreshed = store.refreshProfile(
+                id = imported.id,
+                localHttpProxyPort = proxyPort,
+                failClosedWhenProxyUnavailable = true,
+                localProxyBasicAuth = expectedAuth,
+            )
+            assertEquals("東京 VIP", refreshed.name)
+            assertEquals(300L, refreshed.subscriptionUpload)
+            assertEquals(500L, refreshed.subscriptionDownload)
+            assertEquals(2000L, refreshed.subscriptionTotal)
+            assertEquals(1800000000L, refreshed.subscriptionExpire)
+            assertEquals(24, refreshed.updateIntervalHours)
+
+            // Request 3: refreshProfile cleanly clears metadata when server no longer sends headers.
+            val cleared = store.refreshProfile(
+                id = imported.id,
+                localHttpProxyPort = proxyPort,
+                failClosedWhenProxyUnavailable = true,
+                localProxyBasicAuth = expectedAuth,
+            )
+            assertEquals("東京 VIP", cleared.name)
+            assertNull(cleared.subscriptionUpload)
+            assertNull(cleared.subscriptionDownload)
+            assertNull(cleared.subscriptionTotal)
+            assertNull(cleared.subscriptionExpire)
+            assertNull(cleared.updateIntervalHours)
+            val clearedReloaded = ProfileStore(rootDir = rootDir).listProfiles().first { it.id == imported.id }
+            assertNull(clearedReloaded.subscriptionTotal)
+            assertNull(clearedReloaded.updateIntervalHours)
+            assertFalse(clearedReloaded.toJson().has("subscriptionTotal"))
+            assertFalse(clearedReloaded.toJson().has("updateIntervalHours"))
+        } finally {
+            AiCompanionClient.tunneledSslSocketFactoryProvider = prevSsl
+            AiCompanionClient.tunneledHostnameVerifier = prevVerifier
+            runCatching { server.close() }
+            worker.interrupt()
+        }
+    }
 }

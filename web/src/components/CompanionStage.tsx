@@ -38,6 +38,13 @@ interface CompanionFraming {
   offsetY: number
 }
 
+export type CompanionExternalMood = 'thinking' | 'interact' | 'happy' | 'alert' | 'calm' | null
+
+export interface CompanionExternalImpulse {
+  kind: 'headPat' | 'poke'
+  seq: number
+}
+
 interface CompanionStageProps {
   activePack: InstalledPack | null
   vpnState: VpnState
@@ -51,12 +58,14 @@ interface CompanionStageProps {
   favoriteNodes?: string[]
   fastestAltNode?: { name: string; delayMs: number } | null
   aiEnabled?: boolean
+  isActive?: boolean
   reducedEffects?: boolean
   chatMode?: boolean
   companionTitle?: string
   activeModelLabel?: string
   medallionCollapsed?: boolean
-  externalMood?: 'thinking' | 'interact' | null
+  externalMood?: CompanionExternalMood
+  externalImpulse?: CompanionExternalImpulse | null
   compact?: boolean
   embedded?: boolean
   onOpenStudio: () => void
@@ -65,6 +74,7 @@ interface CompanionStageProps {
   onReleaseMemory: () => Promise<void>
   onSwitchNode?: (nodeName: string) => void
   onOpenAiChat?: () => void
+  onEnableLocalCompanion?: () => void
 }
 
 interface CompiledLayer {
@@ -90,8 +100,9 @@ interface EmpathySnapshot {
   slow: boolean
   compact: boolean
   chatMode: boolean
+  isActive: boolean
   reducedEffects: boolean
-  externalMood: 'thinking' | 'interact' | null
+  externalMood: CompanionExternalMood
   gyroEnabled: boolean
   framing: CompanionFraming
   reaction: 'none' | 'headPat' | 'poke'
@@ -103,6 +114,28 @@ const AUTO_THEME_VARIANT_KEY = 'prisme-companion-auto-variant-v1'
 const VARIANT_STORAGE_KEY = 'prisme-companion-variant-v1'
 const FRAMING_STORAGE_KEY = 'prisme-companion-framing-v1'
 const DEFAULT_FRAMING: CompanionFraming = { zoom: 1, offsetY: 0 }
+const MAX_LIVE2D_TEXTURE_DIM = 1280
+const LOW_MEM_LIVE2D_TEXTURE_DIM = 1024
+const HIBERNATE_DELAY_MS = 1500
+const PROGRAMMATIC_SCROLL_IGNORE_MS = 250
+
+const AMBIENT_OFFLINE_TIPS: Record<'en' | 'zh-CN' | 'ja', readonly string[]> = {
+  en: [
+    'Tip: Tap head or body to interact, or open Companion Chat for /diag offline health checks.',
+    'Tip: Tune Liquid Glass blur, opacity, and wallpapers live in Settings → Appearance.',
+    'Tip: Ask /fastest in Companion Chat to rank tested nodes with zero network traffic.',
+  ],
+  'zh-CN': [
+    '提示：点按头部或身体即可互动，打开伙伴对话可离线运行 /diag 网络体检。',
+    '提示：在「设置 → 外观」可实时微调液态玻璃通透度、模糊与壁纸。',
+    '提示：在伙伴对话发一句 /fastest，零流量排行已测速最快节点。',
+  ],
+  ja: [
+    'ヒント：頭や体をタップすると反応します。チャットで /diag オフライン診断も使えます。',
+    'ヒント：「設定 → 外観」でリキッドグラスの透過度・ぼかし・壁紙を調整できます。',
+    'ヒント：チャットで /fastest を送ると外部通信なしで最速ノードを提案します。',
+  ],
+}
 
 function loadSavedPackVariant(packId: string): string | null {
   try {
@@ -211,10 +244,64 @@ function moodForEmpathy(snap: EmpathySnapshot, now: number): string {
   if (now < snap.reactionUntil && snap.reaction !== 'none') return 'interact'
   if (snap.externalMood === 'interact') return 'interact'
   if (snap.externalMood === 'thinking') return 'thinking'
+  if (snap.externalMood === 'happy') return 'happy'
+  if (snap.externalMood === 'alert') return 'alert'
+  if (snap.externalMood === 'calm') return 'calm'
   if (snap.vpnState === 'CONNECTED') return 'connected'
   if (snap.vpnState === 'STARTING' || snap.vpnState === 'STOPPING') return 'thinking'
   if (snap.vpnState === 'ERROR') return 'error'
   return 'idle'
+}
+
+function resolveMaxLive2dTextureDim(reducedEffects: boolean): number {
+  const devMem =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+      : undefined
+  if (reducedEffects || (typeof devMem === 'number' && devMem <= 4)) {
+    return LOW_MEM_LIVE2D_TEXTURE_DIM
+  }
+  return MAX_LIVE2D_TEXTURE_DIM
+}
+
+async function decodeClampedBitmap(blob: Blob, maxDim: number): Promise<ImageBitmap> {
+  const src = await createImageBitmap(blob)
+  const longest = Math.max(src.width, src.height)
+  if (longest <= maxDim || maxDim <= 0) {
+    return src
+  }
+  const scale = maxDim / longest
+  const resizeWidth = Math.max(1, Math.round(src.width * scale))
+  const resizeHeight = Math.max(1, Math.round(src.height * scale))
+  try {
+    const resized = await createImageBitmap(src, {
+      resizeWidth,
+      resizeHeight,
+      resizeQuality: 'high',
+    })
+    src.close()
+    return resized
+  } catch {
+    try {
+      const tmp = document.createElement('canvas')
+      tmp.width = resizeWidth
+      tmp.height = resizeHeight
+      const ctx2d = tmp.getContext('2d')
+      if (ctx2d) {
+        ctx2d.imageSmoothingEnabled = true
+        ctx2d.imageSmoothingQuality = 'high'
+        ctx2d.drawImage(src, 0, 0, resizeWidth, resizeHeight)
+        const resized = await createImageBitmap(tmp)
+        src.close()
+        tmp.width = 0
+        tmp.height = 0
+        return resized
+      }
+    } catch {
+      // Fall back to original bitmap without leaking
+    }
+    return src
+  }
 }
 
 function loadBoolPref(key: string, fallback: boolean): boolean {
@@ -236,17 +323,20 @@ function loadBoolPref(key: string, fallback: boolean): boolean {
  * - Smooth half-width (`1/2`) bust-up peek framing <-> full-width (`2/2`) stage zoom within a SINGLE WebGL context
  * - Real-time traffic/VPN empathy modulation + zoned touch (`headPat` vs `poke`) + double-tap shortcut
  * - Optional gyroscope 2.5D parallax (`DeviceOrientationEvent`) with baseline calibration & auto-pause
+ * - VRAM dimension clamp, streaming 1-by-1 GPU texture upload, and background hibernation
  */
 function SoftMeshLive2dCanvas({
   rig,
   variantId,
   empathy,
+  externalImpulse,
   onZoneTap,
   onMedallionTap,
 }: {
   rig: Live2dRigManifest
   variantId: string | null
   empathy: EmpathySnapshot
+  externalImpulse?: CompanionExternalImpulse | null
   onZoneTap: (zone: 'headPat' | 'poke') => void
   onMedallionTap?: () => void
 }) {
@@ -263,6 +353,7 @@ function SoftMeshLive2dCanvas({
   })
   const burstRef = useRef(0)
   const bounceVelRef = useRef(0)
+  const lastExternalImpulseSeqRef = useRef(externalImpulse?.seq ?? 0)
   const tapPointerRef = useRef<{
     pointerId: number
     startX: number
@@ -281,6 +372,8 @@ function SoftMeshLive2dCanvas({
   effectiveLayersRef.current = effectiveLayers
   const reloadLayersRef = useRef<((layers: Live2dLayerSpec[]) => void) | null>(null)
   const scheduleRenderRef = useRef<(() => void) | null>(null)
+  const syncActiveRef = useRef<(() => void) | null>(null)
+  const wakeIfHibernatedRef = useRef<(() => void) | null>(null)
 
   const headZoneV = rig.interaction?.headZoneV ?? [0, 0.38]
   const gyroScale = rig.interaction?.gyroScale ?? 1.0
@@ -309,7 +402,7 @@ function SoftMeshLive2dCanvas({
     gyroRef.current.baseBeta = null
 
     const onOrientation = (ev: DeviceOrientationEvent) => {
-      if (document.hidden) return
+      if (document.hidden || !empathyRef.current.isActive) return
       const gamma = typeof ev.gamma === 'number' ? ev.gamma : null
       const beta = typeof ev.beta === 'number' ? ev.beta : null
       if (gamma === null || beta === null) return
@@ -371,6 +464,8 @@ function SoftMeshLive2dCanvas({
     let disposed = false
     let contextLost = false
     let isVisible = true
+    let hibernated = false
+    let hibernateTimer = 0
     let rafId = 0
     let loadGeneration = 0
     let requestedLayersRef: Live2dLayerSpec[] | null = null
@@ -414,13 +509,17 @@ function SoftMeshLive2dCanvas({
       }
     }
 
-    const freeLayerResources = () => {
-      for (const layer of compiledLayers) {
+    const freeCompiledList = (list: CompiledLayer[]) => {
+      for (const layer of list) {
         gl.deleteTexture(layer.tex)
         gl.deleteBuffer(layer.posBuffer)
         gl.deleteBuffer(layer.uvBuffer)
         gl.deleteBuffer(layer.indexBuffer)
       }
+    }
+
+    const freeLayerResources = () => {
+      freeCompiledList(compiledLayers)
       compiledLayers = []
       maskById = new Map()
     }
@@ -527,143 +626,159 @@ function SoftMeshLive2dCanvas({
     }
 
     const loadAllLayers = async (layers: Live2dLayerSpec[], force = false) => {
+      if (disposed || contextLost || document.hidden || hibernated || !empathyRef.current.isActive) {
+        return
+      }
       if (!force && (layers === loadedLayersRef || layers === requestedLayersRef)) return
       requestedLayersRef = layers
       const gen = ++loadGeneration
+      const maxDim = resolveMaxLive2dTextureDim(empathyRef.current.reducedEffects)
+      const defaultPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
 
-      // Decode all bitmaps before touching GPU state so variant switches are 100% flicker-free
-      const decoded: Array<{ spec: Live2dLayerSpec; bitmap: ImageBitmap }> = []
-      const closeDecoded = () => {
-        for (const item of decoded) item.bitmap.close()
-        decoded.length = 0
+      // Stream upload 1 layer at a time so at most 1 ImageBitmap lives in CPU RAM while keeping
+      // existing compiledLayers intact until swap (0 flicker, 0 GPU leaks on mid-load cancel).
+      const nextCompiled: CompiledLayer[] = []
+      const nextMasks = new Map<string, WebGLTexture>()
+      const abortNext = () => {
+        freeCompiledList(nextCompiled)
+        nextCompiled.length = 0
+        nextMasks.clear()
+        if (requestedLayersRef === layers) requestedLayersRef = null
       }
 
       for (const spec of layers) {
-        if (disposed || contextLost || gen !== loadGeneration) {
-          closeDecoded()
+        if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+          abortNext()
           return
         }
         const url = spec.file || spec.src
         if (!url) continue
+        let bitmap: ImageBitmap | null = null
         try {
           const res = await fetch(url)
           if (!res.ok) continue
           const blob = await res.blob()
-          const bitmap = await createImageBitmap(blob)
-          if (disposed || contextLost || gen !== loadGeneration) {
-            bitmap.close()
-            closeDecoded()
+          if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+            abortNext()
             return
           }
-          decoded.push({ spec, bitmap })
+          bitmap = await decodeClampedBitmap(blob, maxDim)
+          if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+            bitmap.close()
+            abortNext()
+            return
+          }
+
+          const tex = gl.createTexture()
+          if (!tex) {
+            bitmap.close()
+            continue
+          }
+          const canMipmap =
+            isWebGL2 || (isPowerOfTwo(bitmap.width) && isPowerOfTwo(bitmap.height))
+          gl.bindTexture(gl.TEXTURE_2D, tex)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+          if (canMipmap) {
+            gl.generateMipmap(gl.TEXTURE_2D)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+            if (anisoExt && maxAniso > 1) {
+              gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
+            }
+          } else {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+          }
+          bitmap.close()
+          bitmap = null
+
+          const nx = Math.max(1, Math.min(32, Math.round(spec.grid?.[0] ?? 4)))
+          const ny = Math.max(1, Math.min(32, Math.round(spec.grid?.[1] ?? 4)))
+          const uv: [number, number, number, number] = spec.uv ?? [0, 0, 1, 1]
+          const vertCount = (nx + 1) * (ny + 1)
+          const baseUvs = new Float32Array(vertCount * 2)
+          const posBufferData = new Float32Array(vertCount * 2)
+          let p = 0
+          for (let j = 0; j <= ny; j++) {
+            const tv = j / ny
+            for (let i = 0; i <= nx; i++) {
+              const tu = i / nx
+              baseUvs[p] = tu
+              baseUvs[p + 1] = tv
+              p += 2
+            }
+          }
+          const indices = new Uint16Array(nx * ny * 6)
+          let q = 0
+          for (let j = 0; j < ny; j++) {
+            for (let i = 0; i < nx; i++) {
+              const r0 = j * (nx + 1) + i
+              const r1 = (j + 1) * (nx + 1) + i
+              indices[q++] = r0
+              indices[q++] = r1
+              indices[q++] = r0 + 1
+              indices[q++] = r0 + 1
+              indices[q++] = r1
+              indices[q++] = r1 + 1
+            }
+          }
+
+          const posBuffer = gl.createBuffer()
+          const uvBuffer = gl.createBuffer()
+          const indexBuffer = gl.createBuffer()
+          if (!posBuffer || !uvBuffer || !indexBuffer) {
+            gl.deleteTexture(tex)
+            if (posBuffer) gl.deleteBuffer(posBuffer)
+            if (uvBuffer) gl.deleteBuffer(uvBuffer)
+            if (indexBuffer) gl.deleteBuffer(indexBuffer)
+            continue
+          }
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer)
+          gl.bufferData(gl.ARRAY_BUFFER, posBufferData, gl.DYNAMIC_DRAW)
+          gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer)
+          gl.bufferData(gl.ARRAY_BUFFER, baseUvs, gl.STATIC_DRAW)
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer)
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW)
+
+          if (spec.role === 'eye-mask') {
+            nextMasks.set(spec.id, tex)
+          }
+
+          nextCompiled.push({
+            spec,
+            tex,
+            nx,
+            ny,
+            uv,
+            pivot: resolveAnchor(rig, spec.pivot, defaultPivot),
+            baseUvs,
+            posBufferData,
+            posBuffer,
+            uvBuffer,
+            indexBuffer,
+            indexCount: indices.length,
+            springX: 0,
+            springV: 0,
+          })
         } catch {
+          if (bitmap) bitmap.close()
           // Skip unreadable layer gracefully
         }
       }
 
-      if (disposed || contextLost || gen !== loadGeneration) {
-        closeDecoded()
+      if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+        abortNext()
         return
       }
 
       syncBodyParams(layers)
-      freeLayerResources()
-      const defaultPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
-      for (const { spec, bitmap } of decoded) {
-        const tex = gl.createTexture()
-        if (!tex) {
-          bitmap.close()
-          continue
-        }
-        const canMipmap =
-          isWebGL2 || (isPowerOfTwo(bitmap.width) && isPowerOfTwo(bitmap.height))
-        gl.bindTexture(gl.TEXTURE_2D, tex)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
-        if (canMipmap) {
-          gl.generateMipmap(gl.TEXTURE_2D)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-          if (anisoExt && maxAniso > 1) {
-            gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
-          }
-        } else {
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-        }
-        bitmap.close()
-
-        const nx = Math.max(1, Math.min(32, Math.round(spec.grid?.[0] ?? 4)))
-        const ny = Math.max(1, Math.min(32, Math.round(spec.grid?.[1] ?? 4)))
-        const uv: [number, number, number, number] = spec.uv ?? [0, 0, 1, 1]
-        const vertCount = (nx + 1) * (ny + 1)
-        const baseUvs = new Float32Array(vertCount * 2)
-        const posBufferData = new Float32Array(vertCount * 2)
-        let p = 0
-        for (let j = 0; j <= ny; j++) {
-          const tv = j / ny
-          for (let i = 0; i <= nx; i++) {
-            const tu = i / nx
-            baseUvs[p] = tu
-            baseUvs[p + 1] = tv
-            p += 2
-          }
-        }
-        const indices = new Uint16Array(nx * ny * 6)
-        let q = 0
-        for (let j = 0; j < ny; j++) {
-          for (let i = 0; i < nx; i++) {
-            const r0 = j * (nx + 1) + i
-            const r1 = (j + 1) * (nx + 1) + i
-            indices[q++] = r0
-            indices[q++] = r1
-            indices[q++] = r0 + 1
-            indices[q++] = r0 + 1
-            indices[q++] = r1
-            indices[q++] = r1 + 1
-          }
-        }
-
-        const posBuffer = gl.createBuffer()
-        const uvBuffer = gl.createBuffer()
-        const indexBuffer = gl.createBuffer()
-        if (!posBuffer || !uvBuffer || !indexBuffer) {
-          gl.deleteTexture(tex)
-          if (posBuffer) gl.deleteBuffer(posBuffer)
-          if (uvBuffer) gl.deleteBuffer(uvBuffer)
-          if (indexBuffer) gl.deleteBuffer(indexBuffer)
-          continue
-        }
-
-        gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer)
-        gl.bufferData(gl.ARRAY_BUFFER, posBufferData, gl.DYNAMIC_DRAW)
-        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer)
-        gl.bufferData(gl.ARRAY_BUFFER, baseUvs, gl.STATIC_DRAW)
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer)
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW)
-
-        if (spec.role === 'eye-mask') {
-          maskById.set(spec.id, tex)
-        }
-
-        compiledLayers.push({
-          spec,
-          tex,
-          nx,
-          ny,
-          uv,
-          pivot: resolveAnchor(rig, spec.pivot, defaultPivot),
-          baseUvs,
-          posBufferData,
-          posBuffer,
-          uvBuffer,
-          indexBuffer,
-          indexCount: indices.length,
-          springX: 0,
-          springV: 0,
-        })
-      }
+      const prevCompiled = compiledLayers
+      compiledLayers = nextCompiled
+      maskById = nextMasks
       loadedLayersRef = layers
+      freeCompiledList(prevCompiled)
       scheduleRender()
     }
 
@@ -708,7 +823,17 @@ function SoftMeshLive2dCanvas({
       }
     }
 
+    const clearHibernateTimer = () => {
+      if (hibernateTimer !== 0) {
+        window.clearTimeout(hibernateTimer)
+        hibernateTimer = 0
+      }
+    }
+
     const onScroll = () => {
+      if (Date.now() - (window.__prismeProgrammaticScrollAt ?? 0) < PROGRAMMATIC_SCROLL_IGNORE_MS) {
+        return
+      }
       isScrolling = true
       if (rafId !== 0) {
         cancelAnimationFrame(rafId)
@@ -768,7 +893,17 @@ function SoftMeshLive2dCanvas({
 
     const render = (now: number) => {
       rafId = 0
-      if (disposed || contextLost || document.hidden || !isVisible || !program) return
+      if (
+        disposed ||
+        contextLost ||
+        hibernated ||
+        document.hidden ||
+        !isVisible ||
+        !empathyRef.current.isActive ||
+        !program
+      ) {
+        return
+      }
 
       // Pause WebGL rAF completely during active scrolling (window OR inner chat thread);
       // resumed cleanly via single debounced timer once scrolling settles.
@@ -879,10 +1014,27 @@ function SoftMeshLive2dCanvas({
       const interacting = now < emp.reactionUntil && emp.reaction !== 'none'
       const isHeadPat = interacting && emp.reaction === 'headPat'
       const moodKey = moodForEmpathy(emp, now)
-      const mood: Live2dMoodConfig = rig.moods?.[moodKey] ?? {}
+      const mood: Live2dMoodConfig =
+        rig.moods?.[moodKey] ??
+        (moodKey === 'alert'
+          ? rig.moods?.error
+          : moodKey === 'happy'
+            ? (rig.moods?.interact ?? rig.moods?.connected)
+            : moodKey === 'calm'
+              ? rig.moods?.idle
+              : undefined) ??
+        {}
 
       const speedBoost = emp.highSpeed ? 1.18 : emp.vpnState === 'OFF' ? 0.78 : 1.0
-      const breathSpeed = (mood.breathSpeed ?? 1.48) * speedBoost
+      const moodBreathScale =
+        emp.externalMood === 'alert'
+          ? 1.22
+          : emp.externalMood === 'happy'
+            ? 1.12
+            : emp.externalMood === 'calm'
+              ? 0.86
+              : 1.0
+      const breathSpeed = (mood.breathSpeed ?? 1.48) * speedBoost * moodBreathScale
       const breath = staticMode ? 0 : Math.sin(t * breathSpeed)
 
       if (staticMode) {
@@ -1017,7 +1169,15 @@ function SoftMeshLive2dCanvas({
       gl.useProgram(program)
 
       const empathyBlushBonus =
-        isHeadPat ? 0.52 : emp.externalMood === 'interact' ? 0.34 : emp.highSpeed ? 0.14 : 0
+        isHeadPat
+          ? 0.52
+          : emp.externalMood === 'interact'
+            ? 0.34
+            : emp.externalMood === 'happy'
+              ? 0.28
+              : emp.highSpeed
+                ? 0.14
+                : 0
 
       for (const layer of compiledLayers) {
         const spec = layer.spec
@@ -1243,15 +1403,77 @@ function SoftMeshLive2dCanvas({
         gl.drawElements(gl.TRIANGLES, layer.indexCount, gl.UNSIGNED_SHORT, 0)
       }
 
-      if (!staticMode && !document.hidden && isVisible && !isScrolling) {
+      if (
+        !staticMode &&
+        !document.hidden &&
+        !hibernated &&
+        isVisible &&
+        empathyRef.current.isActive &&
+        !isScrolling
+      ) {
         rafId = requestAnimationFrame(render)
       }
     }
 
     const scheduleRender = () => {
-      if (!disposed && !contextLost && !document.hidden && isVisible && !isScrolling && rafId === 0) {
+      if (
+        !disposed &&
+        !contextLost &&
+        !hibernated &&
+        !document.hidden &&
+        isVisible &&
+        empathyRef.current.isActive &&
+        !isScrolling &&
+        rafId === 0
+      ) {
         rafId = requestAnimationFrame(render)
       }
+    }
+
+    const hibernateGpuResources = () => {
+      clearHibernateTimer()
+      clearScrollTimer()
+      isScrolling = false
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      loadGeneration += 1
+      hibernated = true
+      freeLayerResources()
+      loadedLayersRef = null
+      requestedLayersRef = null
+      canvas.width = 2
+      canvas.height = 2
+      pendingWidth = 2
+      pendingHeight = 2
+    }
+
+    const wakeFromHibernation = () => {
+      clearHibernateTimer()
+      if (disposed || contextLost || document.hidden || !empathyRef.current.isActive) return
+      const targetLayers = effectiveLayersRef.current
+      if (hibernated) {
+        hibernated = false
+        measureCanvas(true)
+        void loadAllLayers(targetLayers, true)
+      } else if (loadedLayersRef !== targetLayers && requestedLayersRef !== targetLayers) {
+        measureCanvas(true)
+        void loadAllLayers(targetLayers, false)
+      } else {
+        lastMs = performance.now()
+        scheduleRender()
+      }
+    }
+
+    const scheduleHibernation = () => {
+      if (hibernated || hibernateTimer !== 0) return
+      hibernateTimer = window.setTimeout(() => {
+        hibernateTimer = 0
+        if (!disposed && !contextLost && (document.hidden || !empathyRef.current.isActive)) {
+          hibernateGpuResources()
+        }
+      }, HIBERNATE_DELAY_MS)
     }
 
     const onVisibilityChange = () => {
@@ -1262,10 +1484,18 @@ function SoftMeshLive2dCanvas({
           cancelAnimationFrame(rafId)
           rafId = 0
         }
+        scheduleHibernation()
       } else {
-        lastMs = performance.now()
-        scheduleRender()
+        wakeFromHibernation()
       }
+    }
+
+    const onMemoryTrim = (e: Event) => {
+      if (disposed || contextLost) return
+      const level = (e as CustomEvent<{ level?: number }>).detail?.level ?? 20
+      // Never blank a visibly active foreground stage on RUNNING_LOW (10) / RUNNING_CRITICAL (15)
+      if (!document.hidden && empathyRef.current.isActive && level < 20) return
+      hibernateGpuResources()
     }
 
     const onContextLost = (e: Event) => {
@@ -1273,6 +1503,7 @@ function SoftMeshLive2dCanvas({
       contextLost = true
       anisoExt = null
       maxAniso = 1
+      clearHibernateTimer()
       clearScrollTimer()
       isScrolling = false
       loadGeneration += 1
@@ -1293,14 +1524,18 @@ function SoftMeshLive2dCanvas({
       if (disposed) return
       contextLost = false
       if (initPipeline()) {
-        measureCanvas(true)
-        void loadAllLayers(effectiveLayersRef.current, true)
+        hibernated = false
+        if (!document.hidden && empathyRef.current.isActive) {
+          measureCanvas(true)
+          void loadAllLayers(effectiveLayersRef.current, true)
+        }
       } else {
         freeProgramResources()
       }
     }
 
     document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
     canvas.addEventListener('webglcontextlost', onContextLost)
     canvas.addEventListener('webglcontextrestored', onContextRestored)
 
@@ -1308,15 +1543,33 @@ function SoftMeshLive2dCanvas({
       void loadAllLayers(layers)
     }
     scheduleRenderRef.current = scheduleRender
+    wakeIfHibernatedRef.current = wakeFromHibernation
+    syncActiveRef.current = () => {
+      if (!empathyRef.current.isActive) {
+        clearScrollTimer()
+        isScrolling = false
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+        scheduleHibernation()
+      } else {
+        wakeFromHibernation()
+      }
+    }
     void loadAllLayers(effectiveLayersRef.current)
 
     return () => {
       disposed = true
       reloadLayersRef.current = null
       scheduleRenderRef.current = null
+      syncActiveRef.current = null
+      wakeIfHibernatedRef.current = null
+      clearHibernateTimer()
       clearScrollTimer()
       if (rafId !== 0) cancelAnimationFrame(rafId)
       window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('prisme-memory-trim', onMemoryTrim)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
@@ -1330,6 +1583,33 @@ function SoftMeshLive2dCanvas({
       if (canvasRef.current === canvas) canvasRef.current = null
     }
   }, [rig])
+
+  // Pause rAF immediately when tab/stage becomes inactive; resume/reload layers cleanly when active again
+  useEffect(() => {
+    syncActiveRef.current?.()
+  }, [empathy.isActive])
+
+  // Trigger physics bounce & burst when an external chat impulse arrives (headPat / poke)
+  useEffect(() => {
+    if (
+      !externalImpulse ||
+      externalImpulse.seq <= 0 ||
+      externalImpulse.seq === lastExternalImpulseSeqRef.current
+    ) {
+      return
+    }
+    lastExternalImpulseSeqRef.current = externalImpulse.seq
+    boostUntilRef.current = Math.max(boostUntilRef.current, performance.now() + 1800)
+    if (externalImpulse.kind === 'headPat') {
+      bounceVelRef.current = -0.075
+      burstRef.current = 0.55
+    } else {
+      bounceVelRef.current = -0.095
+      burstRef.current = 1.0
+    }
+    wakeIfHibernatedRef.current?.()
+    scheduleRenderRef.current?.()
+  }, [externalImpulse])
 
   // Swap variant textures on the EXISTING WebGL context (0 extra contexts, 0 lost-context taint)
   useEffect(() => {
@@ -1355,6 +1635,7 @@ function SoftMeshLive2dCanvas({
     <div
       ref={hostRef}
       onPointerMove={(e) => {
+        wakeIfHibernatedRef.current?.()
         boostUntilRef.current = performance.now() + 1800
         const tap = tapPointerRef.current
         if (tap && tap.pointerId === e.pointerId && !tap.cancelled) {
@@ -1444,12 +1725,14 @@ export function CompanionStage({
   favoriteNodes = [],
   fastestAltNode = null,
   aiEnabled = false,
+  isActive = true,
   reducedEffects = false,
   chatMode = false,
   companionTitle,
   activeModelLabel,
   medallionCollapsed = false,
   externalMood = null,
+  externalImpulse = null,
   compact = false,
   embedded = false,
   onOpenStudio,
@@ -1458,6 +1741,7 @@ export function CompanionStage({
   onReleaseMemory,
   onSwitchNode,
   onOpenAiChat,
+  onEnableLocalCompanion,
 }: CompanionStageProps) {
   const { t, locale } = useI18n()
   const [rig, setRig] = useState<Live2dRigManifest | null>(null)
@@ -1471,7 +1755,9 @@ export function CompanionStage({
   const [framing, setFraming] = useState<CompanionFraming>(() => loadFramingPref())
   const [framingOpen, setFramingOpen] = useState(false)
   const [medallionOpen, setMedallionOpen] = useState(false)
+  const [bubbleCycle, setBubbleCycle] = useState(0)
   const stageRootRef = useRef<HTMLDivElement | null>(null)
+  const lastStageImpulseSeqRef = useRef(externalImpulse?.seq ?? 0)
 
   useEffect(() => {
     if (medallionCollapsed) setMedallionOpen(false)
@@ -1499,6 +1785,22 @@ export function CompanionStage({
     until: number
     seed: number
   }>({ kind: 'none', until: 0, seed: 0 })
+
+  useEffect(() => {
+    if (
+      !externalImpulse ||
+      externalImpulse.seq <= 0 ||
+      externalImpulse.seq === lastStageImpulseSeqRef.current
+    ) {
+      return
+    }
+    lastStageImpulseSeqRef.current = externalImpulse.seq
+    setReaction((prev) => ({
+      kind: externalImpulse.kind,
+      until: performance.now() + 2600,
+      seed: prev.seed + 1,
+    }))
+  }, [externalImpulse])
 
   const updateFraming = (next: CompanionFraming) => {
     const clean: CompanionFraming = {
@@ -1638,19 +1940,33 @@ export function CompanionStage({
     return 'connected'
   }, [reaction.kind, vpnState, highSpeed, slow, isDark])
 
+  useEffect(() => {
+    setBubbleCycle(0)
+  }, [dialogueKey])
+
   const mergedDialogues = rig?.dialogues ?? activePack?.manifest.companion?.dialogues
   const fallbackDialogue = t(`companion.dlg.${dialogueKey}` as MessageKey)
-  const bubbleText = useMemo(
-    () =>
-      pickCompanionDialogue(
-        mergedDialogues,
-        dialogueKey,
-        locale,
-        fallbackDialogue,
-        reaction.seed
-      ),
-    [mergedDialogues, dialogueKey, locale, fallbackDialogue, reaction.seed]
-  )
+  const bubbleText = useMemo(() => {
+    const primary = pickCompanionDialogue(
+      mergedDialogues,
+      dialogueKey,
+      locale,
+      fallbackDialogue,
+      reaction.seed + bubbleCycle
+    )
+    if (bubbleCycle === 0) return primary
+    // If pack has multiple distinct lines for this key, primary already advances; otherwise cycle ambient tips.
+    const base = pickCompanionDialogue(
+      mergedDialogues,
+      dialogueKey,
+      locale,
+      fallbackDialogue,
+      reaction.seed
+    )
+    if (primary !== base) return primary
+    const tips = [base, ...AMBIENT_OFFLINE_TIPS[locale]]
+    return tips[bubbleCycle % tips.length] ?? primary
+  }, [mergedDialogues, dialogueKey, locale, fallbackDialogue, reaction.seed, bubbleCycle])
 
   const empathy: EmpathySnapshot = {
     vpnState,
@@ -1658,6 +1974,7 @@ export function CompanionStage({
     slow,
     compact,
     chatMode,
+    isActive,
     reducedEffects,
     externalMood,
     gyroEnabled,
@@ -1688,6 +2005,11 @@ export function CompanionStage({
   const moodKey = moodForEmpathy(empathy, performance.now())
   const moodSpritePath =
     activePack?.manifest.companion?.moodSprites?.[moodKey] ||
+    (moodKey === 'alert'
+      ? activePack?.manifest.companion?.moodSprites?.error
+      : moodKey === 'happy'
+        ? activePack?.manifest.companion?.moodSprites?.connected
+        : undefined) ||
     activePack?.manifest.companion?.moodSprites?.idle ||
     activePack?.manifest.companion?.fallbackSprite
   const fallbackSpriteUrl = resolvePackAssetUrl(activePack, moodSpritePath)
@@ -1757,7 +2079,7 @@ export function CompanionStage({
 
         {hasCompanionVisual ? (
           <div className={`flex shrink-0 flex-wrap items-center gap-1.5 ${chatMode ? 'w-full justify-between' : ''}`}>
-            {aiEnabled && onOpenAiChat && !chatMode && (
+            {aiEnabled && onOpenAiChat && !chatMode ? (
               <button
                 type="button"
                 data-companion-ai-btn=""
@@ -1773,6 +2095,26 @@ export function CompanionStage({
                 <Sparkles className="size-3.5 shrink-0" />
                 <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
               </button>
+            ) : (
+              !aiEnabled &&
+              onEnableLocalCompanion &&
+              !chatMode && (
+                <button
+                  type="button"
+                  data-companion-enable-local-btn=""
+                  aria-label={t('companion.enableLocalCta')}
+                  onClick={onEnableLocalCompanion}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                  style={{
+                    borderColor: accentHex,
+                    backgroundColor: 'var(--prisme-accent-soft)',
+                    color: accentHex,
+                  }}
+                >
+                  <Sparkles className="size-3.5 shrink-0" />
+                  <span className="max-w-[140px] truncate">{t('companion.enableLocalCta')}</span>
+                </button>
+              )
             )}
 
             <button
@@ -1836,16 +2178,32 @@ export function CompanionStage({
               </button>
             )}
           </div>
+        ) : aiEnabled && onOpenAiChat && !chatMode ? (
+          <button
+            type="button"
+            data-companion-ai-btn=""
+            aria-label={t('companion.aiOpen')}
+            onClick={onOpenAiChat}
+            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
+            style={{
+              borderColor: accentHex,
+              backgroundColor: 'var(--prisme-accent-soft)',
+              color: accentHex,
+            }}
+          >
+            <Sparkles className="size-3.5 shrink-0" />
+            <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
+          </button>
         ) : (
-          aiEnabled &&
-          onOpenAiChat &&
+          !aiEnabled &&
+          onEnableLocalCompanion &&
           !chatMode && (
             <button
               type="button"
-              data-companion-ai-btn=""
-              aria-label={t('companion.aiOpen')}
-              onClick={onOpenAiChat}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
+              data-companion-enable-local-btn=""
+              aria-label={t('companion.enableLocalCta')}
+              onClick={onEnableLocalCompanion}
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
               style={{
                 borderColor: accentHex,
                 backgroundColor: 'var(--prisme-accent-soft)',
@@ -1853,7 +2211,7 @@ export function CompanionStage({
               }}
             >
               <Sparkles className="size-3.5 shrink-0" />
-              <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
+              <span className="max-w-[140px] truncate">{t('companion.enableLocalCta')}</span>
             </button>
           )
         )}
@@ -1906,6 +2264,7 @@ export function CompanionStage({
                     rig={rig}
                     variantId={activeVariantId}
                     empathy={empathy}
+                    externalImpulse={externalImpulse}
                     onZoneTap={(zone) =>
                       setReaction((prev) => ({
                         kind: zone,
@@ -1918,22 +2277,30 @@ export function CompanionStage({
                 ) : fallbackSpriteUrl ? (
                   <img
                     src={fallbackSpriteUrl}
+                    data-companion-sprite-tap=""
                     alt={activePack?.manifest.companion?.displayName || 'Companion'}
-                    onClick={
-                      chatMode
-                        ? () => {
-                            if (typeof window !== 'undefined' && window.innerWidth < 720) {
-                              setMedallionOpen((v) => !v)
-                            }
-                          }
-                        : undefined
-                    }
+                    onClick={(e) => {
+                      if (chatMode && typeof window !== 'undefined' && window.innerWidth < 720) {
+                        setMedallionOpen((v) => !v)
+                        return
+                      }
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
+                      const headZone = rig?.interaction?.headZoneV ?? [0, 0.38]
+                      const zone =
+                        normY >= headZone[0] && normY <= headZone[1] ? 'headPat' : 'poke'
+                      setReaction((prev) => ({
+                        kind: zone,
+                        until: performance.now() + 2600,
+                        seed: prev.seed + 1,
+                      }))
+                    }}
                     className={`${
                       chatMode
-                        ? 'size-[84px] cursor-pointer rounded-full object-cover min-[720px]:h-60 min-[720px]:w-full min-[720px]:rounded-xl min-[720px]:object-contain'
+                        ? 'size-[84px] cursor-pointer rounded-full object-cover transition-transform duration-150 active:scale-[0.98] min-[720px]:h-60 min-[720px]:w-full min-[720px]:rounded-xl min-[720px]:object-contain'
                         : compact
-                          ? 'h-44 w-full rounded-xl object-contain'
-                          : 'h-60 w-full rounded-xl object-contain'
+                          ? 'h-44 w-full cursor-pointer rounded-xl object-contain transition-transform duration-150 active:scale-[0.98]'
+                          : 'h-60 w-full cursor-pointer rounded-xl object-contain transition-transform duration-150 active:scale-[0.98]'
                     }`}
                   />
                 ) : null}
@@ -1985,9 +2352,13 @@ export function CompanionStage({
                 )}
               </div>
 
-              <p className="rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--prisme-ink)] dark:bg-white/[0.04]">
+              <button
+                type="button"
+                onClick={() => setBubbleCycle((n) => n + 1)}
+                className="w-full cursor-pointer rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-2.5 py-1.5 text-left text-[11px] leading-snug text-[var(--prisme-ink)] transition-opacity hover:opacity-85 active:opacity-70 dark:bg-white/[0.04]"
+              >
                 {bubbleText}
-              </p>
+              </button>
 
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -2199,9 +2570,14 @@ export function CompanionStage({
               data-companion-bubble={dialogueKey}
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
             >
-              <p className="min-w-[160px] flex-1 leading-snug text-[var(--prisme-ink)]">
+              <button
+                type="button"
+                data-companion-bubble-btn=""
+                onClick={() => setBubbleCycle((n) => n + 1)}
+                className="min-w-[160px] flex-1 cursor-pointer text-left leading-snug text-[var(--prisme-ink)] transition-opacity hover:opacity-85 active:opacity-70"
+              >
                 {bubbleText}
-              </p>
+              </button>
 
               {(dialogueKey === 'disconnected' || dialogueKey === 'slow' || showSmartSwitch) && (
                 <div className="flex shrink-0 flex-wrap items-center gap-2">

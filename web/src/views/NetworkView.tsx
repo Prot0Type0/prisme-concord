@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  ArrowDownUp,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FileCode2,
@@ -9,6 +11,7 @@ import {
   KeyRound,
   Layers,
   ListFilter,
+  Loader2,
   Network,
   Pause,
   Play,
@@ -23,6 +26,14 @@ import {
   XCircle,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from '@/components/liquid-glass/glass-dialog'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
@@ -30,8 +41,9 @@ import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { TailscalePanel } from '@/components/TailscalePanel'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
+import { GLASS_TAB_HIGHLIGHT, MODAL_OPTICS } from '@/lib/glass-optics'
 import { useI18n, type MessageKey } from '@/lib/i18n'
-import { notifyError } from '@/lib/notify'
+import { notifyError, notifySuccess } from '@/lib/notify'
 import type {
   ComposeOp,
   ComposePatchEntry,
@@ -55,12 +67,16 @@ import type {
 
 interface NetworkViewProps {
   isActive?: boolean
+  appHidden?: boolean
   /**
    * Optional legacy snapshot. The view subscribes to `connection.watch` itself while it is
    * visible on the Flows sub-tab, so the shell no longer needs a global 1Hz subscription.
    */
   connections?: ConnectionInfo[]
-  rules: RuleEntry[]
+  /** Optional pre-fetched rules; when omitted or empty, rules are lazily fetched on Rules tab entry. */
+  rules?: RuleEntry[]
+  rulesCount?: number
+  onRulesCountChange?: (count: number) => void
   modules: MitmModuleStatus[]
   composeReport: ComposeReport | null
   vpnState: VpnState
@@ -83,7 +99,69 @@ interface NetworkViewProps {
   onOpenCertSettings: () => void
 }
 
-type LabSubTab = 'tailscale' | 'connections' | 'rules' | 'modules' | 'compose' | 'logs'
+type LabSubTab = 'connections' | 'rules' | 'logs' | 'modules' | 'compose' | 'tailscale'
+type ConnSortMode = 'newest' | 'traffic'
+
+const LAB_SUBTAB_STORAGE_KEY = 'prisme-lab-subtab-v1'
+const VALID_LAB_SUBTABS: ReadonlySet<string> = new Set<LabSubTab>([
+  'connections',
+  'rules',
+  'logs',
+  'modules',
+  'compose',
+  'tailscale',
+])
+const RULES_PAGE_SIZE = 60
+const EMPTY_CONNECTIONS: ConnectionInfo[] = []
+const EMPTY_RULES: RuleEntry[] = []
+
+function loadInitialLabSubTab(): LabSubTab {
+  try {
+    const saved = sessionStorage.getItem(LAB_SUBTAB_STORAGE_KEY)
+    if (saved && VALID_LAB_SUBTABS.has(saved)) {
+      return saved as LabSubTab
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'connections'
+}
+
+function saveLabSubTab(tab: LabSubTab): void {
+  try {
+    sessionStorage.setItem(LAB_SUBTAB_STORAGE_KEY, tab)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall back to execCommand when WebView clipboard API rejects.
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return ok
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
 
 const COMPOSE_RECIPES: Array<{
   id: string
@@ -121,8 +199,6 @@ const COMPOSE_RECIPES: Array<{
 
 const COMPOSE_OPS: ComposeOp[] = ['replace', 'merge', 'delete', 'fill', 'prepend', 'append']
 
-const EMPTY_CONNECTIONS: ConnectionInfo[] = []
-
 /** Strips internal RPC identifiers such as "(mitm.readModule)" from user-facing titles. */
 function stripRpcSuffix(label: string): string {
   return label.replace(/\s*[(（][a-z]+\.[A-Za-z]+[)）]\s*$/, '').trim()
@@ -138,8 +214,11 @@ function splitNumberedSteps(raw: string): string[] {
 
 export const NetworkView = memo(function NetworkView({
   isActive = true,
+  appHidden = false,
   connections: connectionsProp,
-  rules,
+  rules: rulesProp = EMPTY_RULES,
+  rulesCount,
+  onRulesCountChange,
   modules,
   composeReport,
   vpnState,
@@ -162,18 +241,50 @@ export const NetworkView = memo(function NetworkView({
   onOpenCertSettings,
 }: NetworkViewProps) {
   const { t } = useI18n()
-  const [subTab, setSubTab] = useState<LabSubTab>('tailscale')
+  const [subTab, setSubTab] = useState<LabSubTab>(loadInitialLabSubTab)
 
-  // Live connections: subscribed ONLY while this view is visible on the Flows sub-tab, so a hidden
-  // keep-alive tab never re-renders every second or keeps the `connection.watch` IPC stream open.
+  const handleSelectSubTab = (next: LabSubTab) => {
+    setSubTab(next)
+    saveLabSubTab(next)
+  }
+
+  // Connections state
   const [liveConnections, setLiveConnections] = useState<ConnectionInfo[] | null>(null)
+  const [flowsPaused, setFlowsPaused] = useState(false)
+  const [connSort, setConnSort] = useState<ConnSortMode>('newest')
+  const [selectedConnection, setSelectedConnection] = useState<ConnectionInfo | null>(null)
+  const [connQuery, setConnQuery] = useState('')
+  const [connProto, setConnProto] = useState<string>('all')
+
+  // Lazy paginated rules state (releases V8 heap when leaving tab or switching sub-tab)
+  const [lazyRules, setLazyRules] = useState<RuleEntry[] | null>(null)
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [visibleRuleCount, setVisibleRuleCount] = useState(RULES_PAGE_SIZE)
+  const [ruleQuery, setRuleQuery] = useState('')
+  const [ruleType, setRuleType] = useState<string>('all')
+  const rulesSeqRef = useRef(0)
+  const onRulesCountChangeRef = useRef(onRulesCountChange)
+  onRulesCountChangeRef.current = onRulesCountChange
+
+  const controlsSuspended = !isActive || appHidden
+
   useEffect(() => {
     if (vpnState !== 'CONNECTED') {
-      setLiveConnections([])
+      setLiveConnections(null)
+      setSelectedConnection(null)
     }
   }, [vpnState])
+
+  // Subscribe to `connection.watch` ONLY while visible on the Flows sub-tab and unpaused.
+  // Releasing `liveConnections` on tab leave / app background frees flow snapshots from RAM.
   useEffect(() => {
-    if (!isActive || subTab !== 'connections') return
+    if (controlsSuspended || subTab !== 'connections') {
+      setLiveConnections(null)
+      setSelectedConnection(null)
+      setFlowsPaused(false)
+      return
+    }
+    if (flowsPaused) return
     let active = true
     const unsubscribe = concordRpc.subscribeConnections((conns) => {
       if (active) setLiveConnections(conns)
@@ -182,18 +293,67 @@ export const NetworkView = memo(function NetworkView({
       active = false
       unsubscribe()
     }
-  }, [isActive, subTab])
+  }, [controlsSuspended, subTab, flowsPaused])
+
   const connections = liveConnections ?? connectionsProp ?? EMPTY_CONNECTIONS
   const flowsBadgeCount =
-    isActive && subTab === 'connections' && liveConnections !== null
+    !controlsSuspended && subTab === 'connections' && liveConnections !== null
       ? liveConnections.length
       : (stats?.connections?.open ?? 0)
 
-  // Connections & Rules state
-  const [connQuery, setConnQuery] = useState('')
-  const [connProto, setConnProto] = useState<string>('all')
-  const [ruleQuery, setRuleQuery] = useState('')
-  const [ruleType, setRuleType] = useState<string>('all')
+  const detailConnection = useMemo(() => {
+    if (!selectedConnection) return null
+    return connections.find((c) => c.id === selectedConnection.id) ?? selectedConnection
+  }, [selectedConnection, connections])
+
+  const propRulesOrNull = rulesProp.length > 0 ? rulesProp : null
+
+  // Lazy-fetch rules only while visible on the Rules sub-tab (when prop rules are empty).
+  useEffect(() => {
+    if (controlsSuspended || subTab !== 'rules') {
+      rulesSeqRef.current += 1
+      setLazyRules(null)
+      setRulesLoading(false)
+      setVisibleRuleCount(RULES_PAGE_SIZE)
+      return
+    }
+    if (propRulesOrNull) {
+      setLazyRules(null)
+      setRulesLoading(false)
+      onRulesCountChangeRef.current?.(propRulesOrNull.length)
+      return
+    }
+    const seq = ++rulesSeqRef.current
+    setRulesLoading(true)
+    void concordRpc
+      .getRules()
+      .then((list) => {
+        if (seq !== rulesSeqRef.current) return
+        setLazyRules(list)
+        setRulesLoading(false)
+        onRulesCountChangeRef.current?.(list.length)
+      })
+      .catch(() => {
+        if (seq !== rulesSeqRef.current) return
+        setLazyRules([])
+        setRulesLoading(false)
+      })
+    return () => {
+      rulesSeqRef.current += 1
+    }
+  }, [controlsSuspended, subTab, propRulesOrNull, vpnState])
+
+  const activeRules = propRulesOrNull ?? lazyRules ?? EMPTY_RULES
+  const rulesBadgeCount =
+    activeRules.length > 0
+      ? activeRules.length
+      : typeof rulesCount === 'number' && rulesCount > 0
+        ? rulesCount
+        : (stats?.rules?.mainCount ?? 0)
+
+  useEffect(() => {
+    setVisibleRuleCount(RULES_PAGE_SIZE)
+  }, [ruleQuery, ruleType, subTab, isActive])
 
   // MITM & Modules state
   const [mitmCert, setMitmCert] = useState<MitmCertificateInfo | null>(null)
@@ -228,39 +388,47 @@ export const NetworkView = memo(function NetworkView({
   const captureSeqRef = useRef(0)
   const [captureRefreshSeq, setCaptureRefreshSeq] = useState(0)
 
-  // Load MITM CA certificate lazily only when visible and Modules sub-tab is open
+  // Defer non-urgent MITM CA fetch by 200ms so it never collides with tab entrance animation.
   useEffect(() => {
-    if (!isActive || subTab !== 'modules') return
+    if (controlsSuspended || subTab !== 'modules') return
     let cancelled = false
-    void concordRpc
-      .getMitmCertificate()
-      .then((cert) => {
-        if (!cancelled) setMitmCert(cert)
-      })
-      .catch(() => {})
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      void concordRpc
+        .getMitmCertificate()
+        .then((cert) => {
+          if (!cancelled) setMitmCert(cert)
+        })
+        .catch(() => {})
+    }, 200)
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
-  }, [isActive, subTab])
+  }, [controlsSuspended, subTab])
 
-  // Query live MITM exchanges with sequence guard to prevent out-of-order keystroke overwrites
+  // Defer MITM exchange query by 200ms with monotonic sequence guard.
   useEffect(() => {
-    if (!isActive || subTab !== 'modules') return
+    if (controlsSuspended || subTab !== 'modules') return
     const seq = ++captureSeqRef.current
-    void concordRpc
-      .queryMitmExchanges(captureFilter, 24)
-      .then((res) => {
-        if (seq === captureSeqRef.current) setMitmCapture(res)
-      })
-      .catch(() => {})
+    const timer = window.setTimeout(() => {
+      if (seq !== captureSeqRef.current) return
+      void concordRpc
+        .queryMitmExchanges(captureFilter, 24)
+        .then((res) => {
+          if (seq === captureSeqRef.current) setMitmCapture(res)
+        })
+        .catch(() => {})
+    }, 200)
     return () => {
+      window.clearTimeout(timer)
       captureSeqRef.current += 1
     }
-  }, [isActive, subTab, captureFilter, captureRefreshSeq])
+  }, [controlsSuspended, subTab, captureFilter, captureRefreshSeq])
 
   // Subscribe to log.watch & dns.watch ONLY while visible and Logs & DNS tab is active (saves :vpn RAM!)
   useEffect(() => {
-    if (!isActive || subTab !== 'logs' || logsPaused) return
+    if (controlsSuspended || subTab !== 'logs' || logsPaused) return
     const unsubLogs = concordRpc.subscribeLogs(logLevel, (batch) => {
       setLogs((prev) => [...[...batch].reverse(), ...prev].slice(0, 120))
     })
@@ -271,11 +439,11 @@ export const NetworkView = memo(function NetworkView({
       unsubLogs()
       unsubDns()
     }
-  }, [isActive, subTab, logLevel, logsPaused])
+  }, [controlsSuspended, subTab, logLevel, logsPaused])
 
   const filteredConnections = useMemo(() => {
     const q = connQuery.trim().toLowerCase()
-    return connections.filter((c) => {
+    const filtered = connections.filter((c) => {
       if (connProto !== 'all' && c.network !== connProto) return false
       if (!q) return true
       return (
@@ -286,12 +454,16 @@ export const NetworkView = memo(function NetworkView({
         c.rule.toLowerCase().includes(q)
       )
     })
-  }, [connections, connQuery, connProto])
+    if (connSort === 'traffic') {
+      return [...filtered].sort((a, b) => b.upload + b.download - (a.upload + a.download))
+    }
+    return [...filtered].sort((a, b) => b.start - a.start)
+  }, [connections, connQuery, connProto, connSort])
 
   const ruleTypes = useMemo(() => {
-    const set = new Set(rules.map((r) => r.type))
+    const set = new Set(activeRules.map((r) => r.type))
     return ['all', ...Array.from(set)]
-  }, [rules])
+  }, [activeRules])
 
   useEffect(() => {
     if (ruleType !== 'all' && !ruleTypes.includes(ruleType)) {
@@ -301,7 +473,7 @@ export const NetworkView = memo(function NetworkView({
 
   const filteredRules = useMemo(() => {
     const q = ruleQuery.trim().toLowerCase()
-    return rules.filter((r) => {
+    return activeRules.filter((r) => {
       if (ruleType !== 'all' && r.type !== ruleType) return false
       if (!q) return true
       return (
@@ -310,7 +482,40 @@ export const NetworkView = memo(function NetworkView({
         r.type.toLowerCase().includes(q)
       )
     })
-  }, [rules, ruleQuery, ruleType])
+  }, [activeRules, ruleQuery, ruleType])
+
+  const visibleRules = useMemo(
+    () => filteredRules.slice(0, visibleRuleCount),
+    [filteredRules, visibleRuleCount]
+  )
+  const hasMoreRules = visibleRuleCount < filteredRules.length
+
+  const handleCloseSingleConnection = async (id: number) => {
+    try {
+      await onCloseConnection(id)
+      setLiveConnections((prev) => (prev ? prev.filter((c) => c.id !== id) : prev))
+      setSelectedConnection((prev) => (prev?.id === id ? null : prev))
+    } catch {
+      // Error toast is already surfaced by App.handleCloseConnection; keep row intact.
+    }
+  }
+
+  const handleCloseAllFlows = async () => {
+    await onCloseAllConnections()
+    setLiveConnections([])
+    setSelectedConnection(null)
+  }
+
+  const handleCopyFlowHost = async (conn: ConnectionInfo) => {
+    const hostText = conn.host || conn.sniffHost || conn.destinationIp || ''
+    if (!hostText) return
+    const ok = await copyTextToClipboard(hostText)
+    if (ok) {
+      notifySuccess(t('network.hostCopied'))
+    } else {
+      notifyError(t('errors.clipboardUnavailable'))
+    }
+  }
 
   const activeRecipeObj =
     COMPOSE_RECIPES.find((r) => r.id === selectedRecipe) ?? COMPOSE_RECIPES[0]
@@ -358,7 +563,6 @@ export const NetworkView = memo(function NetworkView({
   }
 
   const subTabItems: Array<{ id: LabSubTab; label: string }> = [
-    { id: 'tailscale', label: t('lab.tab.tailscale') },
     {
       id: 'connections',
       label:
@@ -368,11 +572,18 @@ export const NetworkView = memo(function NetworkView({
     },
     {
       id: 'rules',
-      label: rules.length > 0 ? `${t('lab.tab.rules')} (${rules.length})` : t('lab.tab.rules'),
+      label:
+        rulesBadgeCount > 0
+          ? `${t('lab.tab.rules')} (${rulesBadgeCount})`
+          : t('lab.tab.rules'),
+    },
+    {
+      id: 'logs',
+      label: logs.length > 0 ? `${t('lab.tab.logs')} (${logs.length})` : t('lab.tab.logs'),
     },
     { id: 'modules', label: t('lab.tab.modules') },
     { id: 'compose', label: t('lab.tab.compose') },
-    { id: 'logs', label: t('lab.tab.logs') },
+    { id: 'tailscale', label: t('lab.tab.tailscale') },
   ]
 
   const mitmInstallSteps = useMemo(
@@ -402,7 +613,7 @@ export const NetworkView = memo(function NetworkView({
                 aria-pressed={active}
                 onClick={(e) => {
                   e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
-                  setSubTab(item.id)
+                  handleSelectSubTab(item.id)
                 }}
                 className="prisme-chip !min-h-[44px] shrink-0 !px-3.5 tabular-nums"
               >
@@ -416,7 +627,7 @@ export const NetworkView = memo(function NetworkView({
       {/* 0. Tailscale / Concord Mesh (`mesh.*`, RPC_CONTRACT §4.9) */}
       {subTab === 'tailscale' && (
         <TailscalePanel
-          isActive={isActive && subTab === 'tailscale'}
+          isActive={!controlsSuspended && subTab === 'tailscale'}
           vpnState={vpnState}
           vpnSettings={vpnSettings}
           stats={stats}
@@ -463,16 +674,45 @@ export const NetworkView = memo(function NetworkView({
                 ]}
               />
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <GlassPillButton
+                size="sm"
+                data-flows-pause-toggle=""
+                aria-pressed={flowsPaused}
+                tone={flowsPaused ? 'accent' : 'default'}
+                accentHex={accentHex}
+                icon={flowsPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                onClick={() => setFlowsPaused((p) => !p)}
+              >
+                {flowsPaused ? t('network.resumeFlows') : t('network.pauseFlows')}
+              </GlassPillButton>
+
+              <GlassPillButton
+                size="sm"
+                data-flows-sort-toggle=""
+                tone={connSort === 'traffic' ? 'accent' : 'default'}
+                accentHex={accentHex}
+                icon={<ArrowDownUp className="size-3.5" />}
+                onClick={() =>
+                  setConnSort((prev) => (prev === 'newest' ? 'traffic' : 'newest'))
+                }
+              >
+                {connSort === 'traffic' ? t('network.sortTraffic') : t('network.sortNewest')}
+              </GlassPillButton>
+            </div>
 
             <GlassActionButton
-              size="lg"
+              size="md"
               material="tinted"
               resetAfter={1600}
-              disabled={connections.length === 0}
+              disabled={connections.length === 0 || controlsSuspended}
               pendingLabel={t('flows.closing')}
               successLabel={t('flows.flushed')}
               className="bg-rose-600 text-white"
-              onAction={onCloseAllConnections}
+              onAction={handleCloseAllFlows}
             >
               {t('flows.closeAll')}
             </GlassActionButton>
@@ -484,60 +724,69 @@ export const NetworkView = memo(function NetworkView({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2.5 min-[720px]:grid-cols-2">
-              {filteredConnections.map((conn) => (
-                <div
-                  key={conn.id}
-                  className="bento-subpanel flex flex-col justify-between gap-2.5 rounded-[var(--r-tile)] p-3.5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
-                          style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                        >
-                          {conn.network}
-                        </span>
-                        <p className="truncate text-sm font-semibold">
-                          {conn.host || conn.sniffHost || conn.destinationIp || 'Unknown'}:
-                          {conn.destinationPort}
-                        </p>
-                      </div>
-                      <p className="mt-1 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
-                        {conn.process || conn.inboundType} · {conn.rule}
-                        {conn.rulePayload ? `(${conn.rulePayload})` : ''}
-                      </p>
+              {filteredConnections.map((conn) => {
+                const displayHost = conn.host || conn.sniffHost || conn.destinationIp || 'Unknown'
+                return (
+                  <div
+                    key={conn.id}
+                    data-flow-card={conn.id}
+                    className="bento-subpanel flex flex-col justify-between gap-2 rounded-[var(--r-tile)] p-3.5 transition-colors hover:border-[var(--prisme-border-strong)]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        data-flow-inspect={conn.id}
+                        aria-haspopup="dialog"
+                        onClick={() => setSelectedConnection(conn)}
+                        className="flex min-w-0 flex-1 cursor-pointer flex-col gap-2 text-left transition-transform duration-150 active:scale-[0.99]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                            >
+                              {conn.network}
+                            </span>
+                            <p className="truncate text-sm font-semibold">
+                              {displayHost}:{conn.destinationPort}
+                            </p>
+                          </div>
+                          <p className="mt-1 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                            {conn.process || conn.inboundType} · {conn.rule}
+                            {conn.rulePayload ? `(${conn.rulePayload})` : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2 text-[11px]">
+                          <span className="truncate font-medium text-[var(--prisme-ink)]">
+                            {conn.chains.join(' → ')}
+                          </span>
+                          <span className="shrink-0 font-mono tabular-nums text-[var(--prisme-ink-muted)]">
+                            ↓ {formatBytes(conn.download)} · ↑ {formatBytes(conn.upload)}
+                          </span>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-close-connection={conn.id}
+                        aria-label={`${t('a11y.closeConnection')}: ${displayHost}`}
+                        onClick={() => void handleCloseSingleConnection(conn.id)}
+                        className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/12 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
+                      >
+                        <X className="size-4" />
+                      </button>
                     </div>
-
-                    <button
-                      type="button"
-                      data-close-connection={conn.id}
-                      aria-label={`${t('a11y.closeConnection')}: ${
-                        conn.host || conn.sniffHost || conn.destinationIp || conn.id
-                      }`}
-                      onClick={() => void onCloseConnection(conn.id)}
-                      className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/12 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
-                    >
-                      <X className="size-4" />
-                    </button>
                   </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2 text-[11px]">
-                    <span className="truncate font-medium text-[var(--prisme-ink)]">
-                      {conn.chains.join(' → ')}
-                    </span>
-                    <span className="shrink-0 font-mono tabular-nums text-[var(--prisme-ink-muted)]">
-                      ↓ {formatBytes(conn.download)} · ↑ {formatBytes(conn.upload)}
-                    </span>
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </section>
       )}
 
-      {/* 2. Routing Rules (`rule.list`) */}
+      {/* 2. Routing Rules (`rule.list`, lazily loaded & paginated) */}
       {subTab === 'rules' && (
         <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
           <div className="flex flex-col gap-3 min-[720px]:flex-row min-[720px]:items-end">
@@ -571,34 +820,67 @@ export const NetworkView = memo(function NetworkView({
             </div>
           </div>
 
-          {filteredRules.length === 0 ? (
+          {rulesLoading && activeRules.length === 0 ? (
+            <div
+              role="status"
+              data-rules-loading=""
+              className="bento-subpanel flex items-center justify-center gap-2 rounded-[var(--r-tile)] p-8 text-sm text-[var(--prisme-ink-muted)]"
+            >
+              <Loader2 className="size-4 shrink-0 animate-spin" style={{ color: accentHex }} />
+              <span>{t('network.loadingRules')}</span>
+            </div>
+          ) : filteredRules.length === 0 ? (
             <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
               {t('rules.empty')}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-2 min-[720px]:grid-cols-2">
-              {filteredRules.map((rule, idx) => (
-                <div
-                  key={`${rule.type}-${rule.payload}-${idx}`}
-                  className="bento-subpanel flex items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-3"
-                >
-                  <div className="min-w-0">
-                    <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-white/[0.08]">
-                      {rule.type}
-                    </span>
-                    <p className="mt-1 truncate font-mono text-xs">
-                      {rule.payload || t('rules.fallback')}
-                    </p>
-                  </div>
-                  <span
-                    className="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold"
-                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+            <>
+              <div
+                data-rules-list=""
+                data-total-rules={filteredRules.length}
+                data-rendered-rules={visibleRules.length}
+                className="grid grid-cols-1 gap-2 min-[720px]:grid-cols-2"
+              >
+                {visibleRules.map((rule, idx) => (
+                  <div
+                    key={`${rule.type}-${rule.payload}-${idx}`}
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 68px' }}
+                    className="bento-subpanel flex items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-3"
                   >
-                    {rule.target}
-                  </span>
+                    <div className="min-w-0">
+                      <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-white/[0.08]">
+                        {rule.type}
+                      </span>
+                      <p className="mt-1 truncate font-mono text-xs">
+                        {rule.payload || t('rules.fallback')}
+                      </p>
+                    </div>
+                    <span
+                      className="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold"
+                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    >
+                      {rule.target}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {hasMoreRules && (
+                <div className="flex justify-center pt-1">
+                  <GlassPillButton
+                    size="md"
+                    data-rules-load-more=""
+                    onClick={() =>
+                      setVisibleRuleCount((prev) =>
+                        Math.min(filteredRules.length, prev + RULES_PAGE_SIZE)
+                      )
+                    }
+                  >
+                    {t('network.loadMoreRules')} ({visibleRules.length} / {filteredRules.length})
+                  </GlassPillButton>
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </section>
       )}
@@ -784,6 +1066,7 @@ export const NetworkView = memo(function NetworkView({
                   size="md"
                   material="tinted"
                   resetAfter={1800}
+                  disabled={controlsSuspended}
                   pendingLabel="…"
                   successLabel={t('mitm.caReady')}
                   className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
@@ -981,6 +1264,7 @@ export const NetworkView = memo(function NetworkView({
                 size="lg"
                 material="tinted"
                 resetAfter={1800}
+                disabled={controlsSuspended}
                 pendingLabel={t('compose.applying')}
                 successLabel={t('compose.applied')}
                 className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
@@ -1146,6 +1430,7 @@ export const NetworkView = memo(function NetworkView({
               <GlassTabs<LogLevel>
                 aria-label={t('logs.levelLabel')}
                 size="sm"
+                highlightClassName={GLASS_TAB_HIGHLIGHT}
                 value={logLevel}
                 onValueChange={(v) => {
                   if (v) setLogLevel(v)
@@ -1227,7 +1512,7 @@ export const NetworkView = memo(function NetworkView({
                   size="lg"
                   material="tinted"
                   resetAfter={1400}
-                  disabled={!dnsDomain.trim()}
+                  disabled={!dnsDomain.trim() || controlsSuspended}
                   pendingLabel="…"
                   successLabel="OK"
                   className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
@@ -1289,6 +1574,148 @@ export const NetworkView = memo(function NetworkView({
           </section>
         </div>
       )}
+
+      {/* Connection Detail Sheet (`<GlassDialog>` with MODAL_OPTICS) */}
+      <GlassDialog
+        open={detailConnection !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedConnection(null)
+        }}
+      >
+        <GlassDialogContent optics={MODAL_OPTICS} data-flow-detail-dialog="">
+          <GlassDialogTitle>{t('network.flowDetailTitle')}</GlassDialogTitle>
+          {detailConnection && (
+            <>
+              <GlassDialogDescription className="truncate font-mono text-xs">
+                {detailConnection.host ||
+                  detailConnection.sniffHost ||
+                  detailConnection.destinationIp ||
+                  'Unknown'}
+                :{detailConnection.destinationPort}
+              </GlassDialogDescription>
+
+              <div className="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5 text-xs">
+                <div className="bento-subpanel flex items-center justify-between gap-2 rounded-[var(--r-tile)] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                        style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                      >
+                        {detailConnection.network}
+                      </span>
+                      <span className="truncate font-mono font-semibold">
+                        {detailConnection.host ||
+                          detailConnection.sniffHost ||
+                          detailConnection.destinationIp ||
+                          '—'}
+                      </span>
+                    </div>
+                    {detailConnection.sniffHost &&
+                      detailConnection.sniffHost !== detailConnection.host && (
+                        <p className="mt-1 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                          SNI: {detailConnection.sniffHost}
+                        </p>
+                      )}
+                  </div>
+                  <GlassPillButton
+                    size="sm"
+                    data-flow-detail-copy-host=""
+                    className="!min-h-[36px] shrink-0 !px-2.5"
+                    icon={<Copy className="size-3.5" />}
+                    onClick={() => void handleCopyFlowHost(detailConnection)}
+                  >
+                    {t('network.copyHost')}
+                  </GlassPillButton>
+                </div>
+
+                <dl className="bento-subpanel grid grid-cols-1 gap-2 rounded-[var(--r-tile)] p-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowSource')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono break-all">
+                      {detailConnection.sourceIp}:{detailConnection.sourcePort}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowDestination')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono break-all">
+                      {detailConnection.destinationIp || '—'}:{detailConnection.destinationPort}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowChain')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-medium break-words">
+                      {detailConnection.chains.join(' → ') || '—'}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowRule')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono break-all">
+                      {detailConnection.rule}
+                      {detailConnection.rulePayload ? ` (${detailConnection.rulePayload})` : ''}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowProcess')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono break-all">
+                      {detailConnection.process || detailConnection.inboundType}
+                      {detailConnection.uid != null ? ` · UID ${detailConnection.uid}` : ''}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('network.flowDnsMode')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono">
+                      {detailConnection.dnsMode || '—'}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="shrink-0 text-[var(--prisme-ink-muted)]">
+                      {t('overview.download')} / {t('overview.upload')}
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono tabular-nums">
+                      ↓ {formatBytes(detailConnection.download)} · ↑{' '}
+                      {formatBytes(detailConnection.upload)}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              <GlassDialogFooter>
+                <GlassDialogClose>{t('a11y.close')}</GlassDialogClose>
+                <GlassDialogClose
+                  variant="destructive"
+                  data-flow-detail-close-conn=""
+                  onClick={() => {
+                    const id = detailConnection.id
+                    setSelectedConnection(null)
+                    void handleCloseSingleConnection(id)
+                  }}
+                >
+                  {t('a11y.closeConnection')}
+                </GlassDialogClose>
+              </GlassDialogFooter>
+            </>
+          )}
+        </GlassDialogContent>
+      </GlassDialog>
     </div>
   )
 })

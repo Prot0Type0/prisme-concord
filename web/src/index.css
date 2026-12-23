@@ -34,6 +34,26 @@
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
   --glass-surface: #efe8dc;
+  /* Liquid Glass Materiality Tokens — Champagne Pearl (Light) */
+  --lg-rim-hi: rgba(255, 255, 255, 0.78);
+  --lg-rim-lo: rgba(45, 36, 26, 0.09);
+  --lg-sheen: rgba(255, 253, 248, 0.34);
+  --lg-vibrancy: saturate(1.55) brightness(1.03);
+  --lg-e1: 0 10px 30px -18px rgba(30, 22, 14, 0.16), 0 2px 6px -2px rgba(30, 22, 14, 0.06);
+  --lg-e3: 0 20px 44px -16px rgba(30, 22, 14, 0.24), 0 4px 12px -4px rgba(30, 22, 14, 0.1);
+  --lg-press-glow: rgba(255, 255, 255, 0.3);
+  --lg-prism-ring: conic-gradient(
+    from 215deg,
+    rgba(244, 114, 182, 0.08),
+    rgba(56, 189, 248, 0.09),
+    rgba(251, 191, 36, 0.08),
+    rgba(255, 255, 255, 0.04),
+    rgba(244, 114, 182, 0.08)
+  );
+  /* Silky Motion Curves */
+  --ease-glass: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 }
 
 :root.dark {
@@ -59,6 +79,22 @@
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
   --glass-surface: #0b0e14;
+  /* Liquid Glass Materiality Tokens — Obsidian Prism (Dark) */
+  --lg-rim-hi: rgba(255, 248, 236, 0.24);
+  --lg-rim-lo: rgba(0, 0, 0, 0.42);
+  --lg-sheen: rgba(255, 248, 236, 0.075);
+  --lg-vibrancy: saturate(1.38) brightness(0.94);
+  --lg-e1: 0 16px 36px -18px rgba(0, 0, 0, 0.65), 0 2px 8px -2px rgba(0, 0, 0, 0.35);
+  --lg-e3: 0 24px 52px -14px rgba(0, 0, 0, 0.76), 0 6px 16px -4px rgba(0, 0, 0, 0.48);
+  --lg-press-glow: rgba(255, 255, 255, 0.16);
+  --lg-prism-ring: conic-gradient(
+    from 215deg,
+    rgba(244, 114, 182, 0.12),
+    rgba(56, 189, 248, 0.13),
+    rgba(251, 191, 36, 0.12),
+    rgba(255, 255, 255, 0.05),
+    rgba(244, 114, 182, 0.12)
+  );
 }
 
 /* Day-1 carried scroll: window is the sole scrolling container */
@@ -111,81 +147,193 @@ body {
   overscroll-behavior-y: none;
 }
 
-/* Bento surfaces: crisp translucent editorial panels synced live to user opacity & blur sliders */
-.bento-panel {
-  background: var(--prisme-bg-panel);
-  border: 1px solid var(--prisme-border);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.45) inset,
-    0 10px 30px -18px rgba(30, 22, 14, 0.16);
-  backdrop-filter: blur(var(--prisme-panel-blur, 6px));
-  -webkit-backdrop-filter: blur(var(--prisme-panel-blur, 6px));
-  contain: layout style;
+/* 3-Level Liquid Glass Surfaces & Interactive Primitives (layered so Tailwind fixed/sticky/padding utilities compose cleanly) */
+@layer components {
+  /* L1: Translucent frosted editorial panels synced live to user opacity & blur sliders */
+  .bento-panel {
+    position: relative;
+    background:
+      linear-gradient(
+        135deg,
+        var(--lg-sheen) 0%,
+        transparent 32%,
+        transparent 70%,
+        color-mix(in srgb, var(--lg-sheen) 42%, transparent) 100%
+      ),
+      var(--prisme-bg-panel);
+    border: 1px solid var(--prisme-border);
+    box-shadow:
+      inset 0 -1px 0 var(--lg-rim-lo),
+      var(--lg-e1);
+    backdrop-filter: blur(var(--prisme-panel-blur, 6px)) var(--lg-vibrancy);
+    contain: layout style;
+  }
+
+  .bento-panel::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      150deg,
+      var(--lg-rim-hi),
+      transparent 38%,
+      transparent 62%,
+      var(--lg-rim-hi) 100%
+    );
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* L2: Inset zero-blur tiles & subpanels with crisp top-edge hairline specular */
+  .bento-tile {
+    backdrop-filter: none;
+    background: var(--prisme-bg-subpanel);
+    border: 1px solid var(--prisme-border);
+    border-radius: var(--r-tile);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--lg-rim-hi) 55%, transparent);
+    contain: layout style;
+  }
+
+  .bento-subpanel {
+    background: var(--prisme-bg-subpanel);
+    border: 1px solid var(--prisme-border);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--lg-rim-hi) 55%, transparent);
+  }
+
+  /* L3: Floating elevated chrome (Sticky Header, Floating Capsule Dock, Side Rail, Sticky Control Bar) */
+  .prisme-chrome {
+    position: relative;
+    background:
+      linear-gradient(160deg, var(--lg-sheen) 0%, transparent 45%),
+      var(--prisme-bg-elevated);
+    border: 1px solid var(--prisme-border-strong);
+    box-shadow:
+      inset 0 -1px 0 var(--lg-rim-lo),
+      var(--lg-e3);
+    backdrop-filter: blur(18px) var(--lg-vibrancy);
+  }
+
+  .prisme-chrome::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      150deg,
+      var(--lg-rim-hi),
+      transparent 38%,
+      transparent 62%,
+      var(--lg-rim-hi) 100%
+    );
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  .prisme-chrome::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: var(--lg-prism-ring);
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* Pointer-tracked radial press light (uses --px / --py, defaults gracefully to center) */
+  .lg-press {
+    position: relative;
+  }
+
+  .lg-press::after,
+  .prisme-chip::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: radial-gradient(
+      120px circle at var(--px, 50%) var(--py, 50%),
+      var(--lg-press-glow),
+      transparent 68%
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 420ms var(--ease-glass);
+  }
+
+  .lg-press:active:not(:disabled)::after,
+  .prisme-chip:active:not(:disabled)::after {
+    opacity: 1;
+    transition: opacity 120ms var(--ease-out-strong);
+  }
+
+  /* Shared selectable filter / sort / mode chip */
+  .prisme-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    min-height: 36px;
+    padding: 0 0.75rem;
+    border-radius: 9999px;
+    border: 1px solid var(--prisme-border);
+    background: transparent;
+    color: var(--prisme-ink-muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      transform 150ms var(--ease-out-strong),
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease;
+  }
+
+  .prisme-chip:hover:not(:disabled) {
+    background: rgba(0, 0, 0, 0.04);
+  }
+
+  :root.dark .prisme-chip:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .prisme-chip:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .prisme-chip[aria-pressed='true'],
+  .prisme-chip[aria-selected='true'] {
+    border-color: var(--prisme-accent);
+    background: var(--prisme-accent-soft);
+    color: var(--prisme-accent);
+    font-weight: 600;
+  }
+
+  .prisme-chip:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
 }
 
 body[data-blur-zero='true'] .bento-panel,
 body[data-lite-mode='true'] .bento-panel,
+body[data-lite-mode='true'] .prisme-chrome,
 body[data-lite-mode='true'] [data-blur-chrome] {
   backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-/* 120Hz zero-blur tile surface for high-density proxy/item grids */
-.bento-tile {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: var(--prisme-bg-subpanel);
-  border: 1px solid var(--prisme-border);
-  border-radius: var(--r-tile);
-  contain: layout style;
-}
-
-/* Shared selectable filter / sort / mode chip */
-.prisme-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  min-height: 36px;
-  padding: 0 0.75rem;
-  border-radius: 9999px;
-  border: 1px solid var(--prisme-border);
-  background: transparent;
-  color: var(--prisme-ink-muted);
-  font-size: 0.75rem;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease;
-}
-
-.prisme-chip:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.04);
-}
-
-:root.dark .prisme-chip:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.07);
-}
-
-.prisme-chip:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-.prisme-chip[aria-pressed='true'],
-.prisme-chip[aria-selected='true'] {
-  border-color: var(--prisme-accent);
-  background: var(--prisme-accent-soft);
-  color: var(--prisme-accent);
-  font-weight: 600;
-}
-
-.prisme-chip:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 /* Single-row horizontally scrollable tab strip with right-edge fade mask */
@@ -201,7 +349,6 @@ body[data-lite-mode='true'] [data-blur-chrome] {
   scrollbar-width: none;
   -ms-overflow-style: none;
   mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent 100%);
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent 100%);
 }
 
 .prisme-scroll-tabs > * {
@@ -220,22 +367,6 @@ body[data-lite-mode='true'] [data-blur-chrome] {
 .prisme-cv-app {
   content-visibility: auto;
   contain-intrinsic-size: auto 66px;
-}
-
-:root.dark .bento-panel {
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.06) inset,
-    0 16px 36px -18px rgba(0, 0, 0, 0.65);
-}
-
-.bento-subpanel {
-  background: var(--prisme-bg-subpanel);
-  border: 1px solid var(--prisme-border);
-}
-
-:root.dark .bento-subpanel {
-  background: var(--prisme-bg-subpanel);
-  border: 1px solid var(--prisme-border);
 }
 
 .tabular-nums {
@@ -275,35 +406,61 @@ body[data-lite-mode='true'] [data-blur-chrome] {
   }
 }
 
-/* 60fps GPU Sliding Nav Indicators (Mobile Bottom Dock & Desktop Side Rail) */
+/* 60fps GPU Sliding Nav Indicators (CSS fallback when Lite Mode or WebGL Lens disabled) */
 .prisme-nav-indicator {
   transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
-  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform 280ms var(--ease-glass);
   will-change: transform;
 }
 
 .prisme-rail-indicator {
   transform: translate3d(0, calc(var(--active-idx, 0) * 100%), 0);
-  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform 280ms var(--ease-glass);
   will-change: transform;
 }
 
-/* Crisp 150ms Directional Page Transitions — ends strictly at transform: none so fixed GlassDialog & sticky headers are never trapped */
+/* Silky 220ms Directional Page Transitions — opacity settles in first 65%, strictly ends at transform: none so fixed GlassDialog & sticky headers are never trapped */
 @keyframes prisme-page-enter-right {
-  from {
-    opacity: 0;
-    transform: translate3d(8px, 0, 0);
+  0% {
+    opacity: 0.01;
+    transform: translate3d(12px, 0, 0);
   }
-  to {
+  65% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: none;
   }
 }
 
 @keyframes prisme-page-enter-left {
+  0% {
+    opacity: 0.01;
+    transform: translate3d(-12px, 0, 0);
+  }
+  65% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes prisme-page-enter-fade {
+  from {
+    opacity: 0.01;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes prisme-edit-badge-in {
   from {
     opacity: 0;
-    transform: translate3d(-8px, 0, 0);
+    transform: scale(0.72);
   }
   to {
     opacity: 1;
@@ -312,24 +469,45 @@ body[data-lite-mode='true'] [data-blur-chrome] {
 }
 
 .prisme-page-enter-right {
-  animation: prisme-page-enter-right 150ms cubic-bezier(0.23, 1, 0.32, 1);
+  animation: prisme-page-enter-right 220ms var(--ease-glass);
 }
 
 .prisme-page-enter-left {
-  animation: prisme-page-enter-left 150ms cubic-bezier(0.23, 1, 0.32, 1);
+  animation: prisme-page-enter-left 220ms var(--ease-glass);
+}
+
+.prisme-page-enter-fade {
+  animation: prisme-page-enter-fade 180ms var(--ease-glass);
+}
+
+.prisme-edit-badge-in {
+  animation: prisme-edit-badge-in 200ms var(--ease-out-strong) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .prisme-page-enter-right,
-  .prisme-page-enter-left {
+  .prisme-page-enter-left,
+  .prisme-page-enter-fade,
+  .prisme-edit-badge-in {
     animation: none !important;
   }
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+
+  .prisme-nav-indicator,
+  .prisme-rail-indicator {
+    transition: none !important;
+  }
+
+  .prisme-chip:active:not(:disabled),
+  .lg-press:active:not(:disabled) {
+    transform: none !important;
+  }
+
+  .lg-press::after,
+  .prisme-chip::after {
     transition-duration: 0.01ms !important;
+  }
+
+  html {
     scroll-behavior: auto !important;
   }
 }

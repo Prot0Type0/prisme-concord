@@ -4,6 +4,7 @@ import {
   buildSanitizedDiagnosticSnapshot,
   parseAiReplyWithActions,
   scrubSensitiveText,
+  validateProposalItem,
 } from '../ai-actions'
 
 describe('ai-actions sanitization and confirmation proposal parser', () => {
@@ -318,5 +319,91 @@ describe('ai-actions sanitization and confirmation proposal parser', () => {
       scrubSensitiveText(input)
     }
     expect(performance.now() - t0).toBeLessThan(50)
+  })
+
+  it('validates toggle_vpn, clear_dns_cache, and update_geodb proposals and rejects invalid targets', () => {
+    expect(
+      validateProposalItem({ type: 'toggle_vpn', label: 'Start', params: { target: 'start' } }, 0)
+    ).toEqual({
+      id: 'act-0-toggle_vpn',
+      type: 'toggle_vpn',
+      label: 'Start',
+      params: { target: 'start' },
+    })
+    expect(
+      validateProposalItem({ type: 'toggle_vpn', params: { target: 'STOP' } }, 1)
+    ).toEqual({
+      id: 'act-1-toggle_vpn',
+      type: 'toggle_vpn',
+      label: 'Disconnect VPN',
+      params: { target: 'stop' },
+    })
+    expect(
+      validateProposalItem({ type: 'toggle_vpn', params: { target: 'restart' } }, 2)
+    ).toEqual({
+      id: 'act-2-toggle_vpn',
+      type: 'toggle_vpn',
+      label: 'Restart VPN',
+      params: { target: 'restart' },
+    })
+
+    // Reject invalid or missing toggle_vpn targets
+    expect(validateProposalItem({ type: 'toggle_vpn', params: {} }, 0)).toBeNull()
+    expect(validateProposalItem({ type: 'toggle_vpn', params: { target: 'toggle' } }, 0)).toBeNull()
+    expect(validateProposalItem({ type: 'toggle_vpn', params: { target: 'kill' } }, 0)).toBeNull()
+    expect(validateProposalItem({ type: 'toggle_vpn', params: { target: 123 } }, 0)).toBeNull()
+
+    // clear_dns_cache and update_geodb enforce empty params
+    expect(
+      validateProposalItem({ type: 'clear_dns_cache', params: { extra: 'ignored' } }, 3)
+    ).toEqual({
+      id: 'act-3-clear_dns_cache',
+      type: 'clear_dns_cache',
+      label: 'Clear DNS Cache',
+      params: {},
+    })
+    expect(
+      validateProposalItem({ type: 'update_geodb', label: 'Refresh Geo', params: { url: 'evil' } }, 4)
+    ).toEqual({
+      id: 'act-4-update_geodb',
+      type: 'update_geodb',
+      label: 'Refresh Geo',
+      params: {},
+    })
+
+    const reply = `Maintenance suggestions:\n\`\`\`prisme-actions\n[\n  {"type":"toggle_vpn","params":{"target":"invalid"}},\n  {"type":"toggle_vpn","params":{"target":"restart"}},\n  {"type":"clear_dns_cache","params":{}},\n  {"type":"update_geodb","params":{}}\n]\n\`\`\``
+    const parsed = parseAiReplyWithActions(reply)
+    expect(parsed.actions).toHaveLength(3)
+    expect(parsed.actions.map((a) => a.type)).toEqual([
+      'toggle_vpn',
+      'clear_dns_cache',
+      'update_geodb',
+    ])
+
+    const sysPrompt = buildAiSystemPrompt(
+      buildSanitizedDiagnosticSnapshot({
+        vpnState: 'OFF',
+        mode: 'rule',
+        activeProfileName: 'Test',
+        activeGroupName: 'Proxy',
+        activeNodeName: 'DIRECT',
+        activeDelayMs: null,
+        proxyGroups: { order: [], groups: [], nodes: [] },
+        delays: {},
+        services: [],
+        tailscaleEnabled: false,
+        tailscaleState: 'stopped',
+        tailscaleExitNode: '',
+        stats: null,
+        processMem: null,
+        recentLogs: [],
+      }),
+      '',
+      undefined,
+      'en'
+    )
+    expect(sysPrompt).toContain('toggle_vpn')
+    expect(sysPrompt).toContain('clear_dns_cache')
+    expect(sysPrompt).toContain('update_geodb')
   })
 })

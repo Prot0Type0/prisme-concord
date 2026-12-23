@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from 'react'
 import {
   Activity,
   ChevronRight,
@@ -11,6 +20,7 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react'
+import { setGlassTempo } from '@/components/liquid-glass/engine'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
@@ -20,6 +30,7 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import { GlassLens } from '@/components/liquid-glass/glass-lens'
 import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
 import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { OpticalBackdrop } from '@/components/OpticalBackdrop'
@@ -32,6 +43,7 @@ import {
   sanitizeVpnSettingsPatch,
   type DelayHistoryCarrier,
 } from '@/lib/concord-rpc'
+import { MODAL_OPTICS } from '@/lib/glass-optics'
 import {
   DEFAULT_HOME_LAYOUT,
   loadHomeLayout,
@@ -45,13 +57,19 @@ import {
   type LanguagePreference,
   type MessageKey,
 } from '@/lib/i18n'
+import type { LocalCompanionContext } from '@/lib/local-companion'
 import { notifyError, notifyInfo, notifySettingsSaved, notifySuccess } from '@/lib/notify'
 import { packHasCompanionVisual, parseBrowserPackZip, revokePackAssets } from '@/lib/pack-loader'
-import { resolveActiveDelayMs, resolvePrimaryProxyView } from '@/lib/proxy-selection'
+import {
+  parseOutboundIpSummary,
+  resolveActiveDelayMs,
+  resolvePrimaryProxyView,
+} from '@/lib/proxy-selection'
 import {
   applyLiteMode,
   applyOpticalSurfaceVars,
   applyThemeToDocument,
+  DEFAULT_OPTICAL_PREFS,
   loadOpticalPrefs,
   sanitizeOpticalPrefs,
   saveOpticalPrefs,
@@ -77,7 +95,6 @@ import type {
   ProcessMemoryInfo,
   ProfileRecord,
   ProxyGroups,
-  RuleEntry,
   ServiceProbeItem,
   TrafficSample,
   TunnelMode,
@@ -122,19 +139,35 @@ type CompanionChatHostProps = Omit<ComponentProps<typeof CompanionChatView>, 'tr
 
 /**
  * Isolates live traffic subscription for CompanionChatView so App() never re-renders at 1Hz.
- * Subscribes whenever the Companion tab is active (supports both Live2D stage and >=720px speed strip).
+ * Subscribes whenever the Companion tab is active and foregrounded, and injects live traffic
+ * into `buildLocalContext` on demand.
  */
 const CompanionTabHost = memo(function CompanionTabHost({
   hasPackVisual: _hasPackVisual,
   isActive,
+  appHidden,
+  buildLocalContext,
   ...props
 }: CompanionChatHostProps) {
-  const subscribe = Boolean(isActive)
+  const subscribe = Boolean(isActive && !appHidden)
   const live = useLiveTrafficFeed(subscribe)
+  const liveTrafficRef = useRef<TrafficSample>(ZERO_TRAFFIC)
+  liveTrafficRef.current = subscribe ? live.current : ZERO_TRAFFIC
+
+  const buildLocalContextWithTraffic = useCallback((): LocalCompanionContext => {
+    const base = buildLocalContext!()
+    return {
+      ...base,
+      traffic: liveTrafficRef.current,
+    }
+  }, [buildLocalContext])
+
   return (
     <CompanionChatView
       {...props}
       isActive={isActive}
+      appHidden={appHidden}
+      buildLocalContext={buildLocalContext ? buildLocalContextWithTraffic : undefined}
       traffic={subscribe ? live.current : ZERO_TRAFFIC}
     />
   )
@@ -153,11 +186,19 @@ function prefersReducedMotion(): boolean {
 }
 
 export function App() {
-  const { t, langPref, setLangPref } = useI18n()
+  const { t, locale, langPref, setLangPref } = useI18n()
   const [activeTab, setActiveTab] = useState<NavTab>('overview')
   const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0)
   const [pageAnimating, setPageAnimating] = useState(false)
   const [overviewEditing, setOverviewEditing] = useState(false)
+  const [appHidden, setAppHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  )
+  const [isWideNav, setIsWideNav] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
   const [visitedTabs, setVisitedTabs] = useState<
     Record<'proxies' | 'profiles' | 'network' | 'settings' | 'companion', boolean>
   >({
@@ -178,6 +219,41 @@ export function App() {
   const [prefs, setPrefs] = useState<OpticalPreferences>(() => loadOpticalPrefs())
   const [isDark, setIsDark] = useState<boolean>(false)
   const [accentHex, setAccentHex] = useState<string>('#A67C46')
+
+  // Boot-time Liquid Glass quick tempo, .lg-press coordinate tracking, visibility/trim & breakpoint sync
+  useEffect(() => {
+    setGlassTempo('quick')
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null
+      const hit = target?.closest<HTMLElement>('.lg-press, .prisme-chip')
+      if (!hit) return
+      const r = hit.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return
+      hit.style.setProperty('--px', `${Math.round(e.clientX - r.left)}px`)
+      hit.style.setProperty('--py', `${Math.round(e.clientY - r.top)}px`)
+    }
+    const onVisChange = () => setAppHidden(document.hidden)
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(min-width: 720px)')
+        : null
+    const onMqChange = () => {
+      if (mq) setIsWideNav(mq.matches)
+    }
+    if (mq) setIsWideNav(mq.matches)
+    window.__prismeMemoryTrim = (level: number) => {
+      window.dispatchEvent(new CustomEvent('prisme-memory-trim', { detail: { level } }))
+    }
+    document.addEventListener('pointerdown', onPointerDown, { passive: true })
+    document.addEventListener('visibilitychange', onVisChange)
+    mq?.addEventListener('change', onMqChange)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('visibilitychange', onVisChange)
+      mq?.removeEventListener('change', onMqChange)
+      delete window.__prismeMemoryTrim
+    }
+  }, [])
 
   const [vpn, setVpn] = useState<VpnStatus>(() => concordRpc.getVpnState())
   const [vpnSyncedAtMs, setVpnSyncedAtMs] = useState<number>(() => Date.now())
@@ -207,6 +283,7 @@ export function App() {
   })
   const [delays, setDelays] = useState<Record<string, number>>({})
   const [batchTesting, setBatchTesting] = useState(false)
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null)
   const delayBatchCancelRef = useRef<(() => void) | null>(null)
   const delayEpochRef = useRef(0)
   const delayHydrateEpochRef = useRef(0)
@@ -222,7 +299,7 @@ export function App() {
       return []
     }
   })
-  const [rules, setRules] = useState<RuleEntry[]>([])
+  const [rulesCount, setRulesCount] = useState<number>(0)
   const [modules, setModules] = useState<MitmModuleStatus[]>([])
   const [composeReport, setComposeReport] = useState<ComposeReport | null>(() =>
     concordRpc.isNative ? null : concordRpc.getDemoComposeReport()
@@ -412,21 +489,25 @@ export function App() {
       setNavDirection(dir)
       setPageAnimating(dir !== 0 && !prefersReducedMotion())
       setActiveTab(nextTab)
-
-      if (typeof window !== 'undefined') {
-        const targetY = nextTab === 'companion' ? 0 : (tabScrollRef.current[nextTab] ?? 0)
-        requestAnimationFrame(() => {
-          window.scrollTo({ top: targetY, behavior: 'auto' })
-        })
-      }
     },
     []
   )
 
+  // Synchronous pre-paint scroll restoration prevents 1-frame scroll jumps & spurious Live2D scroll pauses
+  const prevScrolledTabRef = useRef<NavTab>(activeTab)
+  useLayoutEffect(() => {
+    if (prevScrolledTabRef.current === activeTab) return
+    prevScrolledTabRef.current = activeTab
+    if (typeof window === 'undefined') return
+    const targetY = activeTab === 'companion' ? 0 : (tabScrollRef.current[activeTab] ?? 0)
+    window.__prismeProgrammaticScrollAt = Date.now()
+    window.scrollTo({ top: targetY, behavior: 'auto' })
+  }, [activeTab])
+
   // Safety fallback to guarantee page-enter animation class is cleared even if animationend does not fire
   useEffect(() => {
     if (!pageAnimating) return
-    const timer = window.setTimeout(() => setPageAnimating(false), 220)
+    const timer = window.setTimeout(() => setPageAnimating(false), 260)
     return () => window.clearTimeout(timer)
   }, [pageAnimating, activeTab])
 
@@ -578,6 +659,7 @@ export function App() {
       cancel()
     }
     setBatchTesting(false)
+    setBatchProgress(null)
   }, [])
 
   const resetProbeState = useCallback(() => {
@@ -609,7 +691,7 @@ export function App() {
     setDelays({})
     resetProbeState()
     setProxyGroups({ order: [], groups: [], nodes: [] })
-    setRules([])
+    setRulesCount(0)
     setWarnings([])
     setGeneral((prev) =>
       Object.keys(prev.selections).length > 0 ? { ...prev, selections: {} } : prev
@@ -723,12 +805,11 @@ export function App() {
     const coreKey = coreResetKeyRef.current
     const hydrateEpoch = delayHydrateEpochRef.current
     const preferredUrl = testUrlRef.current
-    const [gen, st, grps, pStates, rls, warns, mods] = await Promise.allSettled([
+    const [gen, st, grps, pStates, warns, mods] = await Promise.allSettled([
       concordRpc.getGeneralState(),
       concordRpc.getCoreStats(),
       concordRpc.getProxyGroups(),
       concordRpc.getProxyStates(),
-      concordRpc.getRules(),
       concordRpc.getLastWarnings(),
       concordRpc.getMitmModuleStatus(),
     ])
@@ -737,10 +818,15 @@ export function App() {
     if (gen.status === 'fulfilled') {
       applyGeneralState(noProfiles ? { ...gen.value, selections: {} } : gen.value, coreKey)
     }
-    if (st.status === 'fulfilled') setStats(st.value)
+    if (st.status === 'fulfilled') {
+      setStats(st.value)
+      if (typeof st.value.rules?.mainCount === 'number' && Number.isFinite(st.value.rules.mainCount)) {
+        setRulesCount(st.value.rules.mainCount)
+      }
+    }
     if (noProfiles) {
       setProxyGroups({ order: [], groups: [], nodes: [] })
-      setRules([])
+      setRulesCount(0)
       setWarnings([])
     } else {
       if (grps.status === 'fulfilled') {
@@ -752,7 +838,6 @@ export function App() {
       if (pStates.status === 'fulfilled' && hydrateEpoch === delayHydrateEpochRef.current) {
         hydrateDelays(pStates.value.proxies, preferredUrl)
       }
-      if (rls.status === 'fulfilled') setRules(rls.value)
       if (warns.status === 'fulfilled') setWarnings(warns.value)
     }
     if (mods.status === 'fulfilled') setModules(mods.value)
@@ -970,18 +1055,30 @@ export function App() {
   }, [vpnSettings.testUrl, hydrateDelays, cancelActiveDelayTests])
 
   // Poll core stats & async process memory while Overview, Settings, or Network (for Tailscale goBytes) is active
+  // Defer initial tab-entry fetch by 200ms (FlClash whenNothingAnimates pattern) so renders never collide with transitions.
   useEffect(() => {
     if (activeTab !== 'overview' && activeTab !== 'settings' && activeTab !== 'network') return
     const pull = () => {
       if (document.hidden) return
-      void concordRpc.getCoreStats().then(setStats).catch(() => {})
+      void concordRpc
+        .getCoreStats()
+        .then((st) => {
+          setStats(st)
+          if (typeof st.rules?.mainCount === 'number' && Number.isFinite(st.rules.mainCount)) {
+            setRulesCount(st.rules.mainCount)
+          }
+        })
+        .catch(() => {})
       if (activeTab !== 'network') {
         void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
       }
     }
-    pull()
+    const kickoff = window.setTimeout(pull, 200)
     const timer = window.setInterval(pull, 6000)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearTimeout(kickoff)
+      window.clearInterval(timer)
+    }
   }, [activeTab, applyProcessMem])
 
   // Capture last 15 log lines + Tailscale status ONLY while Companion chat tab is open (0 overhead when closed/OFF)
@@ -1327,11 +1424,14 @@ export function App() {
         notifyError(res.error || tRef.current('errors.settingsUpdateFailed'))
         return false
       }
-      if (seq === settingsSeqRef.current) {
-        if (res.settings) setVpnSettings(res.settings)
-        else setVpnSettings((prev) => ({ ...prev, ...patch }))
-      }
       if (res.restartRequired) setBypassDirty(true)
+      if (seq === settingsSeqRef.current) {
+        const nextSettings = res.settings ?? { ...vpnSettingsRef.current, ...patch }
+        vpnSettingsRef.current = nextSettings
+        setVpnSettings(nextSettings)
+      } else {
+        return false
+      }
       if (patch.tailscaleEnabled !== undefined) {
         void concordRpc.getCoreStats().then(setStats).catch(() => {})
       }
@@ -1526,6 +1626,7 @@ export function App() {
         }
         if (proxies.length === 0) {
           setBatchTesting(false)
+          setBatchProgress(null)
           resolve()
           return
         }
@@ -1533,6 +1634,9 @@ export function App() {
         const settings = vpnSettingsRef.current
         const effectiveUrl = settings.testUrl.trim() || groupTestUrl?.trim() || ''
         setBatchTesting(true)
+        const totalCount = proxies.length
+        let doneCount = 0
+        setBatchProgress({ done: 0, total: totalCount })
         let settled = false
         const settleResolve = () => {
           if (settled) return
@@ -1549,6 +1653,8 @@ export function App() {
           (res) => {
             if (epoch !== delayEpochRef.current) return
             delayTimesRef.current[res.name] = Date.now()
+            doneCount = Math.min(totalCount, doneCount + 1)
+            setBatchProgress({ done: doneCount, total: totalCount })
             setDelays((prev) => ({ ...prev, [res.name]: res.value }))
           },
           () => {
@@ -1558,6 +1664,7 @@ export function App() {
             }
             delayBatchCancelRef.current = null
             setBatchTesting(false)
+            setBatchProgress(null)
             notifySuccess(`${tRef.current('proxies.tested')} (${proxies.length})`)
             settleResolve()
           },
@@ -1572,6 +1679,7 @@ export function App() {
             }
             delayBatchCancelRef.current = null
             setBatchTesting(false)
+            setBatchProgress(null)
             notifyError(
               isIpcConnectingError(err)
                 ? tRef.current('errors.ipcConnecting')
@@ -1740,6 +1848,18 @@ export function App() {
     [reloadProfiles, clearEmptyProfileCoreState, refreshCoreSnapshot]
   )
 
+  const profilesRef = useRef<ProfileRecord[]>(profiles)
+  profilesRef.current = profiles
+
+  const handleRefreshAllProfiles = useCallback(async () => {
+    const remoteIds = profilesRef.current.filter((p) => Boolean(p.sourceUrl)).map((p) => p.id)
+    if (remoteIds.length === 0) return
+    for (const id of remoteIds) {
+      if (!profilesRef.current.some((p) => p.id === id)) continue
+      await handleRefreshProfile(id)
+    }
+  }, [handleRefreshProfile])
+
   const handleToggleBypass = useCallback((pkg: string): boolean => {
     const prev = bypassPackagesRef.current
     const next = prev.includes(pkg) ? prev.filter((p) => p !== pkg) : [...prev, pkg]
@@ -1766,6 +1886,24 @@ export function App() {
     return true
   }, [])
 
+  const handleSetBypassPackagesBulk = useCallback(async (nextPackages: string[]) => {
+    const unique = Array.from(
+      new Set(
+        nextPackages.filter(
+          (p) => typeof p === 'string' && p.trim().length > 0 && p.trim() !== 'dev.prisme.concord'
+        )
+      )
+    )
+    const res = concordRpc.setBypassPackages(unique)
+    if (!res.ok) {
+      notifyError(tRef.current('errors.bypassUpdateFailed'), { description: res.error })
+      throw new Error(res.error || 'Failed to update bypass packages')
+    }
+    bypassPackagesRef.current = unique
+    setBypassPackages(unique)
+    if (res.restartRequired) setBypassDirty(true)
+  }, [])
+
   const handleChangeBypassMode = useCallback(
     (mode: BypassMode) => {
       void handleUpdateVpnSettings({ bypassMode: mode })
@@ -1784,6 +1922,37 @@ export function App() {
       notifyError(tRef.current('errors.vpnRestartFailed'), {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
+    }
+  }, [])
+
+  const handleRestartVpnSafe = useCallback(
+    () => handleRestartVpn().catch(() => {}),
+    [handleRestartVpn]
+  )
+
+  const handleClearDnsCache = useCallback(async () => {
+    try {
+      await concordRpc.dnsClearCache()
+      notifySuccess(tRef.current('toast.dnsCleared'))
+    } catch (err) {
+      notifyError(tRef.current('errors.dnsClearFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
+      throw err
+    }
+  }, [])
+
+  const handleUpdateGeoDb = useCallback(async () => {
+    try {
+      await concordRpc.geoUpdate('MMDB')
+      await concordRpc.geoUpdate('GEOSITE')
+      notifySuccess(tRef.current('toast.geoUpdated'))
+    } catch (err) {
+      notifyError(tRef.current('errors.geoUpdateFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
+      throw err
     }
   }, [])
 
@@ -1794,6 +1963,7 @@ export function App() {
       notifyError(tRef.current('errors.connectionCloseFailed'), {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     }
   }, [])
 
@@ -1827,14 +1997,27 @@ export function App() {
     [refreshCoreSnapshot]
   )
 
-  // Stable refs for AI snapshot & action execution so CompanionChatView stays memo-stable
+  // Stable refs for AI snapshot, local companion context & action execution so CompanionChatView stays memo-stable
   const aiSnapshotDepsRef = useRef({
-    vpnState: vpn.state,
+    locale,
+    vpn,
     mode: general.mode,
+    profilesCount: profiles.length,
+    rulesCount,
+    warnings,
+    outboundIp,
     activeProfileName,
     activeGroupName,
     activeNodeName,
     activeDelayMs,
+    proxyChain: primaryProxyView.chain,
+    selectableGroupName: primaryProxyView.selectableGroupName,
+    selectableGroupNow: primaryProxyView.selectableGroup?.now ?? null,
+    fastestAltNode,
+    favoriteNodes,
+    bypassMode: vpnSettings.bypassMode,
+    bypassCount: bypassPackages.length,
+    vpnSettings,
     proxyGroups,
     primaryGroup,
     delays,
@@ -1845,14 +2028,29 @@ export function App() {
     stats,
     processMem,
     recentLogs: aiRecentLogs,
+    activePack,
+    hasActivePackVisual,
   })
   aiSnapshotDepsRef.current = {
-    vpnState: vpn.state,
+    locale,
+    vpn,
     mode: general.mode,
+    profilesCount: profiles.length,
+    rulesCount,
+    warnings,
+    outboundIp,
     activeProfileName,
     activeGroupName,
     activeNodeName,
     activeDelayMs,
+    proxyChain: primaryProxyView.chain,
+    selectableGroupName: primaryProxyView.selectableGroupName,
+    selectableGroupNow: primaryProxyView.selectableGroup?.now ?? null,
+    fastestAltNode,
+    favoriteNodes,
+    bypassMode: vpnSettings.bypassMode,
+    bypassCount: bypassPackages.length,
+    vpnSettings,
     proxyGroups,
     primaryGroup,
     delays,
@@ -1863,12 +2061,14 @@ export function App() {
     stats,
     processMem,
     recentLogs: aiRecentLogs,
+    activePack,
+    hasActivePackVisual,
   }
 
   const buildCompanionSnapshot = useCallback(() => {
     const d = aiSnapshotDepsRef.current
     return buildSanitizedDiagnosticSnapshot({
-      vpnState: d.vpnState,
+      vpnState: d.vpn.state,
       mode: d.mode,
       activeProfileName: d.activeProfileName,
       activeGroupName: d.activeGroupName,
@@ -1886,6 +2086,63 @@ export function App() {
     })
   }, [])
 
+  const buildLocalCompanionContext = useCallback((): LocalCompanionContext => {
+    const d = aiSnapshotDepsRef.current
+    const pack = d.activePack
+    const variantLabels = pack?.live2dRig?.variants
+      ? Object.values(pack.live2dRig.variants)
+          .map((v) => v.label)
+          .filter((l): l is string => Boolean(l))
+      : pack?.manifest.companion?.variants?.map((v) => v.label).filter(Boolean)
+    const rawGroups = d.proxyGroups.groups.map((g) => ({
+      name: g.name,
+      type: g.type,
+      now: g.now ?? '',
+      candidates: (g.all ?? []).map((member) => ({
+        name: member,
+        delayMs: typeof d.delays[member] === 'number' ? d.delays[member] : null,
+      })),
+    }))
+    return {
+      locale: d.locale,
+      snapshot: buildCompanionSnapshot(),
+      rawGroups,
+      vpnError: d.vpn.error,
+      uptimeSec: d.vpn.uptimeSec,
+      profilesCount: d.profilesCount,
+      rulesCount: d.stats?.rules?.mainCount ?? d.rulesCount,
+      warnings: d.warnings,
+      outboundIp: parseOutboundIpSummary(d.outboundIp),
+      proxyChain: d.proxyChain,
+      selectableGroupName: d.selectableGroupName,
+      selectableGroupNow: d.selectableGroupNow,
+      fastestAltNode: d.fastestAltNode,
+      favoriteNodes: d.favoriteNodes,
+      bypassMode: d.bypassMode,
+      bypassCount: d.bypassCount,
+      uiPssMb: d.processMem?.uiProcess
+        ? Math.round((d.processMem.uiProcess.totalPssKb / 1024) * 10) / 10
+        : null,
+      backgroundMemoryTrim: d.vpnSettings.backgroundMemoryTrim,
+      unifiedDelay: d.vpnSettings.unifiedDelay,
+      tcpConcurrent: d.vpnSettings.tcpConcurrent,
+      ipv6: d.vpnSettings.ipv6,
+      allowLan: d.vpnSettings.allowLan,
+      activePack: pack
+        ? {
+            id: pack.id,
+            name: pack.name,
+            displayName: pack.manifest.companion?.displayName,
+            personaHint: pack.live2dRig?.personaHint ?? pack.manifest.companion?.personaHint,
+            dialogues: pack.live2dRig?.dialogues ?? pack.manifest.companion?.dialogues,
+            hasVisual: d.hasActivePackVisual,
+            variantLabels,
+          }
+        : null,
+      hasApiKey: d.vpnSettings.aiHasApiKey,
+    }
+  }, [buildCompanionSnapshot])
+
   const handleExecuteAiAction = useCallback(
     async (proposal: AiActionProposal) => {
       const deps = aiSnapshotDepsRef.current
@@ -1901,6 +2158,43 @@ export function App() {
           const mode = proposal.params.mode as TunnelMode
           await handleChangeMode(mode)
           return
+        }
+        case 'toggle_vpn': {
+          const target = String(proposal.params.target || '')
+          const cur = vpnRef.current.state
+          if (target === 'restart') {
+            await handleRestartVpn()
+            return
+          }
+          if (target === 'start') {
+            if (cur === 'CONNECTED' || cur === 'STARTING') return
+            if (cur === 'STOPPING') {
+              throw new Error('VPN tunnel is currently stopping')
+            }
+            if (concordRpc.isNative) {
+              await concordRpc.startVpn()
+              return
+            }
+            const next = await concordRpc.startVpn()
+            applyVpnTransition(next, { notifyConnectToast: false })
+            notifySuccess(tRef.current('toast.vpnConnected'))
+            return
+          }
+          if (target === 'stop') {
+            if (cur === 'OFF' || cur === 'STOPPING') return
+            if (cur === 'ERROR') {
+              throw new Error('VPN tunnel is in error state')
+            }
+            if (concordRpc.isNative) {
+              await concordRpc.stopVpn()
+              return
+            }
+            const next = await concordRpc.stopVpn()
+            applyVpnTransition(next, { notifyConnectToast: false })
+            notifySuccess(tRef.current('toast.vpnUpdated'))
+            return
+          }
+          throw new Error('Invalid toggle_vpn target')
         }
         case 'run_latency_test': {
           const grpName = String(proposal.params.group || deps.activeGroupName)
@@ -1939,6 +2233,14 @@ export function App() {
           await handleReleaseMemory()
           return
         }
+        case 'clear_dns_cache': {
+          await handleClearDnsCache()
+          return
+        }
+        case 'update_geodb': {
+          await handleUpdateGeoDb()
+          return
+        }
         case 'propose_compose_patch': {
           const patch = Array.isArray(proposal.params.patch)
             ? (proposal.params.patch as ComposePatchEntry[])
@@ -1956,11 +2258,15 @@ export function App() {
     [
       handleSelectProxy,
       handleChangeMode,
+      applyVpnTransition,
+      handleRestartVpn,
       handleTestGroup,
       runQuickProbe,
       handleToggleBypass,
       handleUpdateVpnSettings,
       handleReleaseMemory,
+      handleClearDnsCache,
+      handleUpdateGeoDb,
       handleApplyCompose,
     ]
   )
@@ -2198,15 +2504,75 @@ export function App() {
     void runQuickProbe(false)
   }, [runQuickProbe])
 
-  const handleClearDnsCache = useCallback(async () => {
-    try {
-      await concordRpc.dnsClearCache()
-      notifySuccess(tRef.current('toast.dnsCleared'))
-    } catch (err) {
-      notifyError(tRef.current('errors.dnsClearFailed'), {
-        description: err instanceof Error ? err.message : undefined,
-      })
+  const enablingCompanionRef = useRef(false)
+
+  const handleEnableLocalCompanion = useCallback(() => {
+    if (vpnSettingsRef.current.aiEnabled) {
+      navigateToTab('companion')
+      return
     }
+    if (enablingCompanionRef.current) return
+    enablingCompanionRef.current = true
+    void handleUpdateVpnSettings({ aiEnabled: true })
+      .then((ok) => {
+        if (ok && vpnSettingsRef.current.aiEnabled) {
+          navigateToTab('companion')
+        }
+      })
+      .finally(() => {
+        enablingCompanionRef.current = false
+      })
+  }, [handleUpdateVpnSettings, navigateToTab])
+
+  const handleNavigateFromCompanion = useCallback(
+    (tab: NavTab, settingsCategory?: SettingsCategory) => {
+      if (tab === 'settings' && settingsCategory) {
+        openSettingsCategory(settingsCategory)
+        return
+      }
+      navigateToTab(tab)
+    },
+    [navigateToTab, openSettingsCategory]
+  )
+
+  const handleResetAppearance = useCallback(() => {
+    updatePrefs({
+      accentId: DEFAULT_OPTICAL_PREFS.accentId,
+      glassTint: DEFAULT_OPTICAL_PREFS.glassTint,
+      glassBlur: DEFAULT_OPTICAL_PREFS.glassBlur,
+      backdropIntensity: DEFAULT_OPTICAL_PREFS.backdropIntensity,
+      reducedEffects: DEFAULT_OPTICAL_PREFS.reducedEffects,
+      tabTransition: DEFAULT_OPTICAL_PREFS.tabTransition,
+    })
+    notifySuccess(tRef.current('settings.appearance.resetDone'))
+  }, [updatePrefs])
+
+  const handleBuildDiagnosticsSummary = useCallback((): string => {
+    const d = aiSnapshotDepsRef.current
+    const meta = concordRpc.getAppMeta()
+    const vpnMb = d.processMem?.vpnProcess
+      ? `${(d.processMem.vpnProcess.totalPssKb / 1024).toFixed(1)} MB`
+      : d.stats?.rss
+        ? `${(d.stats.rss / (1024 * 1024)).toFixed(1)} MB`
+        : 'n/a'
+    const uiMb = d.processMem?.uiProcess
+      ? `${(d.processMem.uiProcess.totalPssKb / 1024).toFixed(1)} MB`
+      : 'n/a'
+    const delayStr =
+      d.activeDelayMs === -1
+        ? 'timeout'
+        : typeof d.activeDelayMs === 'number' && d.activeDelayMs > 0
+          ? `${d.activeDelayMs}ms`
+          : 'untested'
+    return [
+      `Prisme Concord ${meta.versionName} (code ${meta.versionCode})`,
+      `Platform: ${concordRpc.isNative ? 'Android' : 'Demo'} | Concord: ${meta.concordCommit || 'embedded'}`,
+      `VPN: ${d.vpn.state} | Mode: ${d.mode} | MTU: ${d.vpnSettings.mtu} | IPv6: ${d.vpnSettings.ipv6}`,
+      `Profile: ${d.activeProfileName || 'none'} (${d.profilesCount} total) | Rules: ${d.stats?.rules?.mainCount ?? d.rulesCount}`,
+      `Active Node: ${d.activeNodeName || 'none'} (${delayStr}) | Chain: ${d.proxyChain.join(' -> ') || 'direct'}`,
+      `Memory PSS: :vpn ${vpnMb} | UI ${uiMb} | Open Flows: ${d.stats?.connections?.open ?? 0}`,
+      `Tailscale: ${d.tailscaleEnabled ? d.tailscaleState : 'off'} | Split Tunnel: ${d.bypassMode} (${d.bypassCount} apps)`,
+    ].join('\n')
   }, [])
 
   const handleFlushFakeIp = useCallback(async () => {
@@ -2217,19 +2583,6 @@ export function App() {
       notifyError(tRef.current('errors.fakeIpFlushFailed'), {
         description: err instanceof Error ? err.message : undefined,
       })
-    }
-  }, [])
-
-  const handleUpdateGeoDb = useCallback(async () => {
-    try {
-      await concordRpc.geoUpdate('MMDB')
-      await concordRpc.geoUpdate('GEOSITE')
-      notifySuccess(tRef.current('toast.geoUpdated'))
-    } catch (err) {
-      notifyError(tRef.current('errors.geoUpdateFailed'), {
-        description: err instanceof Error ? err.message : undefined,
-      })
-      throw err
     }
   }, [])
 
@@ -2276,13 +2629,25 @@ export function App() {
     0,
     navItems.findIndex((item) => item.id === activeTab)
   )
+  const useFadeTabMotion = (prefs.tabTransition ?? 'slide') === 'fade'
   const pageEnterClass = pageAnimating
-    ? navDirection > 0
-      ? 'prisme-page-enter-right'
-      : navDirection < 0
-        ? 'prisme-page-enter-left'
-        : undefined
+    ? useFadeTabMotion
+      ? 'prisme-page-enter-fade'
+      : navDirection > 0
+        ? 'prisme-page-enter-right'
+        : navDirection < 0
+          ? 'prisme-page-enter-left'
+          : undefined
     : undefined
+
+  const activeChainLabel = useMemo(() => {
+    if (primaryProxyView.chain.length <= 1) return undefined
+    return primaryProxyView.chain.slice(0, -1).join(' → ')
+  }, [primaryProxyView.chain])
+
+  const effectiveRulesCount = stats?.rules?.mainCount ?? rulesCount
+  const mobileLensEnabled = !isWideNav && !prefs.reducedEffects && !appHidden
+  const railLensEnabled = isWideNav && !prefs.reducedEffects && !appHidden
 
   const headerDelayLabel =
     activeDelayMs === -1
@@ -2307,7 +2672,7 @@ export function App() {
         <header
           data-glass-skip=""
           data-blur-chrome=""
-          className="sticky top-0 z-30 border-b border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] backdrop-blur-md"
+          className="prisme-chrome sticky top-0 z-30 rounded-none border-x-0 border-t-0"
           style={{ paddingTop: 'var(--safe-top)' }}
         >
           <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2.5 px-4 py-2.5">
@@ -2340,7 +2705,7 @@ export function App() {
                   data-header-node-pill=""
                   onClick={handleOpenProxies}
                   title={activeNodeName}
-                  className="hidden min-h-[38px] max-w-[220px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-panel)] px-3 text-xs text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] min-[520px]:inline-flex dark:hover:bg-white/[0.08]"
+                  className="lg-press hidden min-h-[38px] max-w-[220px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-panel)] px-3 text-xs text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] min-[520px]:inline-flex dark:hover:bg-white/[0.08]"
                 >
                   <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
                   <span className="min-w-0 truncate font-medium">{activeNodeName}</span>
@@ -2388,7 +2753,7 @@ export function App() {
                 data-header-theme-toggle=""
                 aria-label={isDark ? t('app.theme.toLight') : t('app.theme.toDark')}
                 onClick={() => updatePrefs({ themeMode: isDark ? 'light' : 'dark' })}
-                className="bento-panel inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-transform duration-150 active:scale-[0.97] dark:text-amber-200"
+                className="bento-panel lg-press inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-transform duration-150 active:scale-[0.97] dark:text-amber-200"
               >
                 {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
               </button>
@@ -2398,14 +2763,14 @@ export function App() {
       )}
 
       {/* Shared Responsive App Shell:
-          - <720px: Single column + fixed bottom dock (always visible, including Companion!)
+          - <720px: Single column + floating capsule bottom dock (always visible, including Companion!)
           - 720px..1023px (Fold 7 unfolded): 80px compact vertical icon+label rail + main (always visible!)
           - >=1024px (Desktop): 224px full side rail + main (always visible!) */}
       <div
         className={
           isCompanionChatActive
             ? 'mx-auto flex max-w-[1280px] gap-0 p-0 min-[720px]:gap-4 min-[720px]:px-4 lg:gap-5 lg:px-5'
-            : 'mx-auto flex max-w-[1280px] gap-4 px-3.5 pt-4 pb-[calc(var(--safe-bottom)+96px)] min-[720px]:gap-5 min-[720px]:px-4 min-[720px]:pb-10 lg:px-5'
+            : 'mx-auto flex max-w-[1280px] gap-4 px-3.5 pt-4 pb-[calc(var(--safe-bottom)+104px)] min-[720px]:gap-5 min-[720px]:px-4 min-[720px]:pb-10 lg:px-5'
         }
       >
         <aside
@@ -2416,29 +2781,44 @@ export function App() {
           }`}
         >
           <nav
+            data-blur-chrome=""
             aria-label="Primary navigation"
-            className={`bento-panel sticky rounded-[var(--r-panel)] p-1.5 lg:p-2.5 ${
+            className={`prisme-chrome sticky rounded-[var(--r-panel)] p-1.5 lg:p-2.5 ${
               isCompanionChatActive
                 ? 'top-[calc(var(--safe-top)+12px)]'
                 : 'top-[calc(var(--safe-top)+82px)]'
             }`}
           >
-            <div className="relative flex flex-col">
-              <div
-                aria-hidden="true"
-                data-rail-nav-indicator=""
-                data-active-index={activeNavIdx}
-                className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px]"
-                style={
-                  {
-                    height: `calc(100% / ${navItems.length})`,
-                    '--active-idx': activeNavIdx,
-                    '--tab-count': navItems.length,
-                  } as React.CSSProperties
-                }
-              >
-                <div className="h-full w-full rounded-[var(--r-tile)] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
-              </div>
+            <div
+              role="tablist"
+              aria-orientation="vertical"
+              data-glass-host=""
+              className="relative isolate flex flex-col"
+            >
+              <GlassLens
+                key={`${navItems.length}-${isDark ? 'd' : 'l'}`}
+                value={activeTab}
+                orientation="vertical"
+                disabled={!railLensEnabled}
+              />
+
+              {prefs.reducedEffects && (
+                <div
+                  aria-hidden="true"
+                  data-rail-nav-indicator=""
+                  data-active-index={activeNavIdx}
+                  className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px]"
+                  style={
+                    {
+                      height: `calc(100% / ${navItems.length})`,
+                      '--active-idx': activeNavIdx,
+                      '--tab-count': navItems.length,
+                    } as React.CSSProperties
+                  }
+                >
+                  <div className="h-full w-full rounded-[18px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
+                </div>
+              )}
 
               {navItems.map((item) => {
                 const Icon = item.icon
@@ -2448,14 +2828,23 @@ export function App() {
                   <button
                     key={item.id}
                     type="button"
+                    role="tab"
+                    aria-selected={active}
                     data-nav-tab={item.id}
                     onClick={() => navigateToTab(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className="relative z-10 flex h-[58px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--r-tile)] px-0.5 text-center text-[10px] font-medium transition-[transform,color] duration-[140ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:text-left lg:text-sm"
+                    className="relative z-10 flex h-[58px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 text-center text-[10px] font-medium transition-[transform,color] duration-[140ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:text-left lg:text-sm"
                     style={active ? { color: accentHex } : { color: 'var(--prisme-ink-muted)' }}
                   >
+                    {active && !prefs.reducedEffects && (
+                      <span
+                        aria-hidden="true"
+                        data-glass-highlight=""
+                        className="pointer-events-none absolute inset-[2px] rounded-[16px] border border-[color-mix(in_srgb,var(--prisme-accent)_32%,transparent)] bg-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_6px_-2px_rgba(24,20,16,0.08)] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0 dark:bg-[#242B3A] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_2px_8px_-2px_rgba(0,0,0,0.35)]"
+                      />
+                    )}
                     {/* Uniform fixed icon slot guarantees 0px baseline/alignment shift with Companion halo */}
-                    <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center lg:size-6">
+                    <span className="relative z-20 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center lg:size-6">
                       {isCompanionItem ? (
                         <span
                           data-companion-nav-halo="rail"
@@ -2486,10 +2875,12 @@ export function App() {
                         />
                       )}
                     </span>
-                    <span className="max-w-full truncate leading-tight tracking-tight [font-feature-settings:'palt'] lg:hidden">
+                    <span className="relative z-20 max-w-full truncate leading-tight tracking-tight [font-feature-settings:'palt'] lg:hidden">
                       {t(item.shortKey)}
                     </span>
-                    <span className="hidden truncate lg:inline">{t(item.labelKey)}</span>
+                    <span className="relative z-20 hidden truncate lg:inline">
+                      {t(item.labelKey)}
+                    </span>
                   </button>
                 )
               })}
@@ -2498,60 +2889,65 @@ export function App() {
         </aside>
 
         <main className="min-w-0 flex-1 overflow-x-clip">
-          {/* Overview hosts CompanionStage Live2D -> strictly mount ONLY when active so live2dCanvasCount <= 1 */}
-          {activeTab === 'overview' && (
-            <div
-              key="overview"
-              data-tab-panel="overview"
-              data-tab-direction={navDirection}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={pageEnterClass}
-            >
-              <OverviewView
-                vpn={vpn}
-                vpnSyncedAtMs={vpnSyncedAtMs}
-                general={general}
-                tunMtu={vpnSettings.mtu}
-                stats={stats}
-                rulesCount={rules.length}
-                processMem={processMem}
-                outboundIp={outboundIp}
-                probingIp={probingIp}
-                profilesCount={profiles.length}
-                activeProfileName={activeProfileName}
-                activeNodeName={activeNodeName}
-                selectableGroupNow={primaryProxyView.selectableGroup?.now ?? ''}
-                activeDelayMs={activeDelayMs}
-                favoriteNodes={favoriteNodes}
-                fastestAltNode={fastestAltNode}
-                aiEnabled={vpnSettings.aiEnabled}
-                activePack={activePack}
-                accentHex={accentHex}
-                isDark={isDark}
-                prefs={prefs}
-                services={services}
-                probingServices={probingServices}
-                isNative={concordRpc.isNative}
-                homeLayout={homeLayout}
-                editing={overviewEditing}
-                onEditingChange={setOverviewEditing}
-                onChangeHomeLayout={handleChangeHomeLayout}
-                onCommitHomeLayout={handleCommitHomeLayout}
-                onResetHomeLayout={handleResetHomeLayout}
-                onToggleVpn={handleToggleVpn}
-                onChangeMode={handleChangeModeSafe}
-                onProbeServices={handleProbeServicesAction}
-                onProbeOutboundIp={handleProbeOutboundIpAction}
-                onQuickProbe={handleQuickProbeAction}
-                onReleaseMemory={handleReleaseMemorySafe}
-                onOpenStudio={handleOpenAppearance}
-                onOpenProxies={handleOpenProxies}
-                onOpenProfiles={handleOpenProfiles}
-                onSwitchNode={handleSwitchNode}
-                onOpenAiChat={handleOpenAiChat}
-              />
-            </div>
-          )}
+          {/* Keep-Alive Overview: stays mounted across non-Companion tabs for instant 120Hz revisit;
+              pauses traffic/Live2D rAF when hidden and suspends Live2D when Companion owns the sole WebGL context */}
+          <div
+            data-keep-alive-tab="overview"
+            data-tab-panel={activeTab === 'overview' ? 'overview' : undefined}
+            data-tab-direction={activeTab === 'overview' ? navDirection : undefined}
+            hidden={activeTab !== 'overview'}
+            onAnimationEnd={handleTabAnimationEnd}
+            className={activeTab === 'overview' ? pageEnterClass : 'hidden'}
+          >
+            <OverviewView
+              isActive={activeTab === 'overview'}
+              appHidden={appHidden}
+              suspendLive2d={isCompanionChatActive}
+              activeChainLabel={activeChainLabel}
+              onEnableLocalCompanion={handleEnableLocalCompanion}
+              vpn={vpn}
+              vpnSyncedAtMs={vpnSyncedAtMs}
+              general={general}
+              tunMtu={vpnSettings.mtu}
+              stats={stats}
+              rulesCount={effectiveRulesCount}
+              processMem={processMem}
+              outboundIp={outboundIp}
+              probingIp={probingIp}
+              profilesCount={profiles.length}
+              activeProfileName={activeProfileName}
+              activeNodeName={activeNodeName}
+              selectableGroupNow={primaryProxyView.selectableGroup?.now ?? ''}
+              activeDelayMs={activeDelayMs}
+              favoriteNodes={favoriteNodes}
+              fastestAltNode={fastestAltNode}
+              aiEnabled={vpnSettings.aiEnabled}
+              activePack={activePack}
+              accentHex={accentHex}
+              isDark={isDark}
+              prefs={prefs}
+              services={services}
+              probingServices={probingServices}
+              isNative={concordRpc.isNative}
+              homeLayout={homeLayout}
+              editing={overviewEditing}
+              onEditingChange={setOverviewEditing}
+              onChangeHomeLayout={handleChangeHomeLayout}
+              onCommitHomeLayout={handleCommitHomeLayout}
+              onResetHomeLayout={handleResetHomeLayout}
+              onToggleVpn={handleToggleVpn}
+              onChangeMode={handleChangeModeSafe}
+              onProbeServices={handleProbeServicesAction}
+              onProbeOutboundIp={handleProbeOutboundIpAction}
+              onQuickProbe={handleQuickProbeAction}
+              onReleaseMemory={handleReleaseMemorySafe}
+              onOpenStudio={handleOpenAppearance}
+              onOpenProxies={handleOpenProxies}
+              onOpenProfiles={handleOpenProfiles}
+              onSwitchNode={handleSwitchNode}
+              onOpenAiChat={handleOpenAiChat}
+            />
+          </div>
 
           {/* Dedicated Keep-Alive Companion Chat inside <main> so >=720px side rail & <720px dock stay visible */}
           {vpnSettings.aiEnabled && visitedTabs.companion && (
@@ -2569,6 +2965,7 @@ export function App() {
               <CompanionTabHost
                 hasPackVisual={hasActivePackVisual}
                 isActive={isCompanionChatActive}
+                appHidden={appHidden}
                 activePack={activePack}
                 vpnState={vpn.state}
                 vpnSettings={vpnSettings}
@@ -2584,6 +2981,8 @@ export function App() {
                 fastestAltNode={fastestAltNode}
                 bottomNavVisible={showMobileBottomNav}
                 buildSnapshot={buildCompanionSnapshot}
+                buildLocalContext={buildLocalCompanionContext}
+                onNavigateTab={handleNavigateFromCompanion}
                 onBack={handleCompanionBack}
                 onOpenAiSettings={handleOpenGeneralSettings}
                 onOpenStudio={handleOpenAppearance}
@@ -2608,6 +3007,9 @@ export function App() {
             >
               <ProxiesView
                 isActive={activeTab === 'proxies'}
+                appHidden={appHidden}
+                batchProgress={batchProgress}
+                onOpenProfiles={handleOpenProfiles}
                 mode={general.mode}
                 activeProfileId={activeProfileId}
                 proxyGroups={proxyGroups}
@@ -2637,6 +3039,7 @@ export function App() {
             >
               <ProfilesBypassView
                 isActive={activeTab === 'profiles'}
+                appHidden={appHidden}
                 profiles={profiles}
                 activeProfileId={activeProfileId}
                 warnings={warnings}
@@ -2653,11 +3056,13 @@ export function App() {
                 onPickNativeFile={handlePickNativeProfile}
                 onSelectProfile={handleSelectProfile}
                 onRefreshProfile={handleRefreshProfile}
+                onRefreshAllProfiles={handleRefreshAllProfiles}
                 onDeleteProfile={handleDeleteProfile}
                 onToggleBypass={handleToggleBypass}
                 onClearBypass={handleClearBypass}
+                onSetBypassPackagesBulk={handleSetBypassPackagesBulk}
                 onChangeBypassMode={handleChangeBypassMode}
-                onRestartVpn={handleRestartVpn}
+                onRestartVpn={handleRestartVpnSafe}
               />
             </div>
           )}
@@ -2673,8 +3078,10 @@ export function App() {
             >
               <NetworkView
                 isActive={activeTab === 'network'}
+                appHidden={appHidden}
                 connections={EMPTY_CONNECTIONS}
-                rules={rules}
+                rulesCount={effectiveRulesCount}
+                onRulesCountChange={setRulesCount}
                 modules={modules}
                 composeReport={composeReport}
                 vpnState={vpn.state}
@@ -2687,7 +3094,7 @@ export function App() {
                 onUpdateVpnSettings={handleUpdateVpnSettings}
                 onRefreshVpnSettings={handleRefreshVpnSettings}
                 onRefreshStats={handleRefreshStats}
-                onRestartVpn={handleRestartVpn}
+                onRestartVpn={handleRestartVpnSafe}
                 onCloseConnection={handleCloseConnection}
                 onCloseAllConnections={handleCloseAllConnections}
                 onRefreshModules={handleRefreshModules}
@@ -2710,6 +3117,8 @@ export function App() {
             >
               <SettingsView
                 isActive={activeTab === 'settings'}
+                vpnState={vpn.state}
+                bypassDirty={bypassDirty}
                 initialCategory={settingsNavSignal.category}
                 categorySignal={settingsNavSignal}
                 coreResetKey={coreResetKey}
@@ -2728,6 +3137,9 @@ export function App() {
                 onRefreshVpnSettings={handleRefreshVpnSettings}
                 onOpenAiChat={handleOpenAiChat}
                 onOpenProfiles={handleOpenProfiles}
+                onRestartVpn={handleRestartVpn}
+                onResetAppearance={handleResetAppearance}
+                onBuildDiagnosticsSummary={handleBuildDiagnosticsSummary}
                 onClearDnsCache={handleClearDnsCache}
                 onFlushFakeIp={handleFlushFakeIp}
                 onUpdateGeoDb={handleUpdateGeoDb}
@@ -2749,22 +3161,33 @@ export function App() {
         </main>
       </div>
 
-      {/* Fixed Bottom Dock for Phones (<720px ONLY; Fold >=720px uses the 80px vertical rail; NEVER hidden on Companion!) */}
+      {/* Floating Refractive Capsule Bottom Dock for Phones (<720px ONLY; Fold >=720px uses the 80px vertical rail; NEVER hidden on Companion!) */}
       {showMobileBottomNav && (
         <nav
           data-glass-skip=""
           data-blur-chrome=""
+          data-floating-dock=""
           aria-label="Mobile navigation"
-          className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] backdrop-blur-md min-[720px]:hidden"
-          style={{ paddingBottom: 'var(--safe-bottom)' }}
+          className="prisme-chrome fixed inset-x-3 z-30 mx-auto max-w-[680px] rounded-[28px] p-1.5 min-[720px]:hidden"
+          style={{ bottom: 'calc(var(--safe-bottom) + 8px)' }}
         >
-          <div className="mx-auto max-w-[680px] px-1.5 py-1.5">
-            <div
-              className={`relative grid gap-0 ${
-                navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'
-              }`}
-            >
-              {/* Single GPU sliding capsule indicator (uniform inset padding, interruptible mid-flight) */}
+          <div
+            role="tablist"
+            aria-orientation="horizontal"
+            data-glass-host=""
+            className={`relative isolate grid gap-0 ${
+              navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'
+            }`}
+          >
+            <GlassLens
+              key={`${navItems.length}-${isDark ? 'd' : 'l'}`}
+              value={activeTab}
+              orientation="horizontal"
+              disabled={!mobileLensEnabled}
+            />
+
+            {/* Lite-mode / no-WebGL CSS sliding capsule fallback */}
+            {prefs.reducedEffects && (
               <div
                 aria-hidden="true"
                 data-mobile-nav-indicator=""
@@ -2778,62 +3201,71 @@ export function App() {
                   } as React.CSSProperties
                 }
               >
-                <div className="h-full w-full rounded-[var(--r-tile)] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
+                <div className="h-full w-full rounded-[22px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
               </div>
+            )}
 
-              {navItems.map((item) => {
-                const Icon = item.icon
-                const active = activeTab === item.id
-                const isCompanionItem = item.id === 'companion'
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    data-mobile-nav-tab={item.id}
-                    onClick={() => navigateToTab(item.id)}
-                    aria-current={active ? 'page' : undefined}
-                    className="relative z-10 flex min-h-[48px] min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[var(--r-tile)] px-0 text-[10px] font-medium transition-[transform,color] duration-[140ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] sm:text-[11px]"
-                    style={active ? { color: accentHex } : { color: 'var(--prisme-ink-muted)' }}
-                  >
-                    {/* Fixed 22px icon slot eliminates the 3px baseline shift on Companion halo */}
-                    <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center">
-                      {isCompanionItem ? (
-                        <span
-                          data-companion-nav-halo="mobile"
-                          className={`inline-flex size-[22px] shrink-0 items-center justify-center rounded-full transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                            active ? '-translate-y-[1px] scale-[1.06]' : ''
-                          }`}
-                          style={
-                            active
-                              ? {
-                                  backgroundColor: accentHex,
-                                  color: isDark ? '#0b0e14' : '#ffffff',
-                                  boxShadow: `0 0 0 1px ${accentHex}, 0 4px 12px -3px color-mix(in srgb, ${accentHex} 75%, transparent)`,
-                                }
-                              : {
-                                  backgroundColor: 'var(--prisme-accent-soft)',
-                                  color: accentHex,
-                                  boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${accentHex} 38%, transparent)`,
-                                }
-                          }
-                        >
-                          <Icon className="size-3 shrink-0" />
-                        </span>
-                      ) : (
-                        <Icon
-                          className={`size-[18px] shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                            active ? '-translate-y-[1px] scale-[1.06]' : ''
-                          }`}
-                        />
-                      )}
-                    </span>
-                    <span className="max-w-full truncate whitespace-nowrap leading-tight tracking-tight [font-feature-settings:'palt']">
-                      {t(item.shortKey)}
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
+            {navItems.map((item) => {
+              const Icon = item.icon
+              const active = activeTab === item.id
+              const isCompanionItem = item.id === 'companion'
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-mobile-nav-tab={item.id}
+                  onClick={() => navigateToTab(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className="relative z-10 flex min-h-[48px] min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[22px] px-0 text-[10px] font-medium transition-[transform,color] duration-[140ms] ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] sm:text-[11px]"
+                  style={active ? { color: accentHex } : { color: 'var(--prisme-ink-muted)' }}
+                >
+                  {active && !prefs.reducedEffects && (
+                    <span
+                      aria-hidden="true"
+                      data-glass-highlight=""
+                      className="pointer-events-none absolute inset-[2px] rounded-[20px] border border-[color-mix(in_srgb,var(--prisme-accent)_32%,transparent)] bg-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_6px_-2px_rgba(24,20,16,0.08)] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0 dark:bg-[#242B3A] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_2px_8px_-2px_rgba(0,0,0,0.35)]"
+                    />
+                  )}
+                  {/* Fixed 22px icon slot eliminates the 3px baseline shift on Companion halo */}
+                  <span className="relative z-20 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center">
+                    {isCompanionItem ? (
+                      <span
+                        data-companion-nav-halo="mobile"
+                        className={`inline-flex size-[22px] shrink-0 items-center justify-center rounded-full transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                          active ? '-translate-y-[1px] scale-[1.06]' : ''
+                        }`}
+                        style={
+                          active
+                            ? {
+                                backgroundColor: accentHex,
+                                color: isDark ? '#0b0e14' : '#ffffff',
+                                boxShadow: `0 0 0 1px ${accentHex}, 0 4px 12px -3px color-mix(in srgb, ${accentHex} 75%, transparent)`,
+                              }
+                            : {
+                                backgroundColor: 'var(--prisme-accent-soft)',
+                                color: accentHex,
+                                boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${accentHex} 38%, transparent)`,
+                              }
+                        }
+                      >
+                        <Icon className="size-3 shrink-0" />
+                      </span>
+                    ) : (
+                      <Icon
+                        className={`size-[18px] shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                          active ? '-translate-y-[1px] scale-[1.06]' : ''
+                        }`}
+                      />
+                    )}
+                  </span>
+                  <span className="relative z-20 max-w-full truncate whitespace-nowrap leading-tight tracking-tight [font-feature-settings:'palt']">
+                    {t(item.shortKey)}
+                  </span>
+                </button>
+              )
+            })}
           </div>
         </nav>
       )}
@@ -2847,7 +3279,7 @@ export function App() {
           }
         }}
       >
-        <GlassDialogContent data-deeplink-confirm-dialog="">
+        <GlassDialogContent data-deeplink-confirm-dialog="" optics={MODAL_OPTICS}>
           <GlassDialogTitle>{t('profiles.confirmDeepLinkTitle')}</GlassDialogTitle>
           <GlassDialogDescription>{t('profiles.confirmDeepLinkDesc')}</GlassDialogDescription>
 

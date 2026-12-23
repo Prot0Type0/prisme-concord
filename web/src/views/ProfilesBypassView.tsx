@@ -1,10 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Copy,
   Download,
   EyeOff,
   FileUp,
@@ -32,13 +35,15 @@ import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassToggle } from '@/components/GlassToggle'
 import { concordRpc } from '@/lib/concord-rpc'
-import { formatBytes, formatRelativeTime } from '@/lib/format'
+import { formatBytes, formatRelativeTime, formatSubscriptionExpiry } from '@/lib/format'
+import { GLASS_TAB_HIGHLIGHT, MODAL_OPTICS } from '@/lib/glass-optics'
 import { useI18n } from '@/lib/i18n'
-import { notifyError } from '@/lib/notify'
+import { notifyError, notifySuccess } from '@/lib/notify'
 import type { BypassMode, CoreWarning, InstalledAppInfo, ProfileRecord, VpnState } from '@/lib/types'
 
 interface ProfilesBypassViewProps {
   isActive?: boolean
+  appHidden?: boolean
   profiles: ProfileRecord[]
   activeProfileId: string | null
   warnings: CoreWarning[]
@@ -56,11 +61,14 @@ interface ProfilesBypassViewProps {
   onPickNativeFile: () => Promise<void>
   onSelectProfile: (id: string) => void
   onRefreshProfile: (id: string) => Promise<void>
+  onRefreshAllProfiles?: () => Promise<void>
   onDeleteProfile: (id: string) => void
   /** May return `false` when the native write failed. */
   onToggleBypass: (pkg: string) => boolean | void
   /** Single atomic IPC clear for all selected bypass packages. */
   onClearBypass?: () => boolean | void
+  /** Bulk update for per-app split tunneling batch actions. */
+  onSetBypassPackagesBulk?: (nextPackages: string[]) => Promise<void>
   onChangeBypassMode: (mode: BypassMode) => void
   onRestartVpn: () => Promise<void>
 }
@@ -69,6 +77,35 @@ type AppFilter = 'all' | 'bypassed'
 
 const DISMISSED_WARNINGS_KEY = 'prisme-dismissed-warnings-v1'
 const APP_PAGE_SIZE = 48
+const ANDROID_PACKAGE_RE = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$/
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall back to execCommand when WebView clipboard API rejects.
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return ok
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
 
 function computeWarningFingerprint(warnings: CoreWarning[]): string {
   return warnings.map((w) => `${w.code || ''}|${w.path}|${w.message}`).join(';;')
@@ -97,6 +134,7 @@ function saveDismissedWarnings(map: Record<string, string>): void {
 
 export const ProfilesBypassView = memo(function ProfilesBypassView({
   isActive = true,
+  appHidden = false,
   profiles,
   activeProfileId,
   warnings,
@@ -113,16 +151,18 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   onPickNativeFile,
   onSelectProfile,
   onRefreshProfile,
+  onRefreshAllProfiles,
   onDeleteProfile,
   onToggleBypass,
   onClearBypass,
+  onSetBypassPackagesBulk,
   onChangeBypassMode,
   onRestartVpn,
 }: ProfilesBypassViewProps) {
   const { t, locale } = useI18n()
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
-  const [importingUrl, setImportingUrl] = useState(false)
+  const [, setImportingUrl] = useState(false)
   const [confirmClearSelected, setConfirmClearSelected] = useState(false)
   const importingUrlRef = useRef(false)
   const mountedRef = useRef(true)
@@ -130,6 +170,10 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const [appFilter, setAppFilter] = useState<AppFilter>('all')
   const [showSystemApps, setShowSystemApps] = useState(false)
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set())
+  const [refreshingAll, setRefreshingAll] = useState(false)
+  const refreshingAllRef = useRef(false)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const bulkBusyRef = useRef(false)
   const [pendingDelete, setPendingDelete] = useState<ProfileRecord | null>(null)
   const [warningsExpanded, setWarningsExpanded] = useState(false)
   const [dismissedWarnings, setDismissedWarnings] = useState<Record<string, string>>(
@@ -175,6 +219,8 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     if (!isActive) {
       setPendingDelete(null)
       setConfirmClearSelected(false)
+      // Release decoded offscreen /app-icon/ images beyond the initial page when hidden.
+      setVisibleAppCount(APP_PAGE_SIZE)
     }
     if (!prevActiveRef.current && isActive) {
       setSortSnapshot(new Set(bypassPackagesRef.current))
@@ -230,7 +276,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const hasMoreApps = visibleAppCount < filteredApps.length
 
   useEffect(() => {
-    if (!hasMoreApps) return
+    if (!isActive || appHidden || !hasMoreApps) return
     const sentinel = loadMoreRef.current
     const rootEl = appListRef.current
     if (!sentinel || typeof IntersectionObserver === 'undefined') return
@@ -244,7 +290,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     )
     io.observe(sentinel)
     return () => io.disconnect()
-  }, [hasMoreApps, filteredApps.length, visibleAppCount])
+  }, [isActive, appHidden, hasMoreApps, filteredApps.length, visibleAppCount])
 
   const handleLocalYamlPick = () => {
     if (isNative) {
@@ -317,6 +363,130 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     }
   }
 
+  const handleRefreshAll = async () => {
+    if (!onRefreshAllProfiles || refreshingAllRef.current || refreshingIds.size > 0) return
+    refreshingAllRef.current = true
+    setRefreshingAll(true)
+    try {
+      await onRefreshAllProfiles()
+    } catch {
+      // Per-profile refresh errors are already surfaced by handleRefreshProfile.
+    } finally {
+      refreshingAllRef.current = false
+      if (mountedRef.current) setRefreshingAll(false)
+    }
+  }
+
+  const handleCopyProfileUrl = async (url: string) => {
+    const ok = await copyTextToClipboard(url)
+    if (ok) {
+      notifySuccess(t('profiles.urlCopied'))
+    } else {
+      notifyError(t('errors.clipboardUnavailable'))
+    }
+  }
+
+  const handleSelectVisible = async () => {
+    if (!onSetBypassPackagesBulk || bulkBusyRef.current || filteredApps.length === 0) return
+    bulkBusyRef.current = true
+    setBulkBusy(true)
+    try {
+      const next = new Set(bypassPackagesRef.current)
+      for (const app of filteredApps) {
+        next.add(app.packageName)
+      }
+      await onSetBypassPackagesBulk(Array.from(next))
+    } catch {
+      // Error toast is already surfaced by onSetBypassPackagesBulk.
+    } finally {
+      bulkBusyRef.current = false
+      if (mountedRef.current) setBulkBusy(false)
+    }
+  }
+
+  const handleInvertVisible = async () => {
+    if (!onSetBypassPackagesBulk || bulkBusyRef.current || filteredApps.length === 0) return
+    bulkBusyRef.current = true
+    setBulkBusy(true)
+    try {
+      const next = new Set(bypassPackagesRef.current)
+      for (const app of filteredApps) {
+        if (next.has(app.packageName)) next.delete(app.packageName)
+        else next.add(app.packageName)
+      }
+      await onSetBypassPackagesBulk(Array.from(next))
+    } catch {
+      // Error toast is already surfaced by onSetBypassPackagesBulk.
+    } finally {
+      bulkBusyRef.current = false
+      if (mountedRef.current) setBulkBusy(false)
+    }
+  }
+
+  const handleCopyPackages = async () => {
+    if (bypassPackages.length === 0) return
+    const ok = await copyTextToClipboard(bypassPackages.join('\n'))
+    if (ok) {
+      notifySuccess(t('profiles.packagesCopied'))
+    } else {
+      notifyError(t('errors.clipboardUnavailable'))
+    }
+  }
+
+  const handlePastePackages = async () => {
+    if (!onSetBypassPackagesBulk || bulkBusyRef.current) return
+    bulkBusyRef.current = true
+    setBulkBusy(true)
+    try {
+      let text = ''
+      try {
+        text = (await concordRpc.readClipboardText()).trim()
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined
+        if (code === 'clipboard_unavailable') {
+          notifyError(t('errors.clipboardUnavailable'))
+        } else {
+          notifyError(t('errors.clipboardReadFailed'), {
+            description: err instanceof Error ? err.message : undefined,
+          })
+        }
+        return
+      }
+      if (!text) {
+        notifyError(t('errors.clipboardEmpty'))
+        return
+      }
+      const parsed = Array.from(
+        new Set(
+          text
+            .split(/[\s,;]+/)
+            .map((token) => token.trim())
+            .filter((token) => ANDROID_PACKAGE_RE.test(token) && token !== 'dev.prisme.concord')
+        )
+      )
+      if (parsed.length === 0) {
+        notifyError(t('errors.clipboardReadFailed'))
+        return
+      }
+      try {
+        await onSetBypassPackagesBulk(parsed)
+      } catch {
+        // Error toast is already surfaced by onSetBypassPackagesBulk.
+        return
+      }
+      if (mountedRef.current) {
+        setSortSnapshot(new Set(parsed))
+        notifySuccess(t('profiles.packagesImported'))
+      }
+    } finally {
+      bulkBusyRef.current = false
+      if (mountedRef.current) setBulkBusy(false)
+    }
+  }
+
   const handleClearSelected = () => {
     if (onClearBypass) {
       if (onClearBypass() !== false) {
@@ -341,6 +511,10 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     if (appListRef.current) appListRef.current.scrollTop = 0
   }
 
+  const remoteProfileCount = useMemo(
+    () => profiles.filter((p) => Boolean(p.sourceUrl)).length,
+    [profiles]
+  )
   const tunnelLive = vpnState === 'CONNECTED' || vpnState === 'STARTING'
   const pendingDeleteIsLive = Boolean(
     pendingDelete && pendingDelete.id === activeProfileId && tunnelLive
@@ -353,11 +527,25 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
       {/* Left column: Profiles & Syntax Warnings */}
       <div className="flex min-w-0 flex-col gap-4">
         <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight">{t('profiles.title')}</h1>
-            <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-              {t('profiles.sub')}
-            </p>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-lg font-semibold tracking-tight">{t('profiles.title')}</h1>
+              <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                {t('profiles.sub')}
+              </p>
+            </div>
+            {remoteProfileCount >= 2 && onRefreshAllProfiles && (
+              <GlassPillButton
+                size="sm"
+                data-profiles-update-all=""
+                disabled={refreshingAll || refreshingIds.size > 0}
+                className="shrink-0 whitespace-nowrap"
+                icon={<RefreshCw className={`size-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />}
+                onClick={() => void handleRefreshAll()}
+              >
+                {refreshingAll ? t('profiles.updatingAll') : t('profiles.updateAll')}
+              </GlassPillButton>
+            )}
           </div>
 
           {profiles.length === 0 && (
@@ -426,7 +614,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               size="lg"
               material={canImportUrl ? 'tinted' : 'clear'}
               resetAfter={1800}
-              disabled={!canImportUrl}
+              disabled={!canImportUrl || !isActive || appHidden}
               icon={<Download className="size-4" />}
               pendingLabel={t('profiles.fetching')}
               successLabel={t('profiles.imported')}
@@ -531,12 +719,36 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           <div className="flex flex-col gap-2.5">
             {profiles.map((prof) => {
               const active = prof.id === activeProfileId
-              const isRefreshing = refreshingIds.has(prof.id)
+              const isRefreshing = refreshingIds.has(prof.id) || refreshingAll
+              const hasQuota =
+                typeof prof.subscriptionTotal === 'number' && prof.subscriptionTotal > 0
+              const usedBytes = hasQuota
+                ? Math.max(0, (prof.subscriptionUpload ?? 0) + (prof.subscriptionDownload ?? 0))
+                : 0
+              const quotaPct = hasQuota
+                ? Math.min(100, Math.round((usedBytes / prof.subscriptionTotal!) * 100))
+                : 0
+              const quotaBarColor =
+                quotaPct >= 90 ? 'bg-rose-500' : quotaPct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'
+              const expiry = formatSubscriptionExpiry(prof.subscriptionExpire, locale)
+              const expiryText = expiry
+                ? expiry.expired
+                  ? `${t('profiles.quotaExpired')} · ${expiry.label}`
+                  : `${t('profiles.quotaExpires')} ${expiry.label}`
+                : prof.subscriptionExpire === 0
+                  ? t('profiles.quotaUnlimited')
+                  : null
+              const expiryToneClass = expiry?.expired
+                ? 'text-rose-600 dark:text-rose-300'
+                : expiry?.soon
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-[var(--prisme-ink-subtle)]'
+
               return (
                 <div
                   key={prof.id}
                   data-profile-card={prof.id}
-                  className="bento-subpanel flex items-start gap-2 rounded-[var(--r-tile)] py-2 pr-2 pl-3.5"
+                  className="bento-subpanel flex flex-col gap-2 rounded-[var(--r-tile)] py-2 pr-2 pl-3.5"
                   style={
                     active
                       ? {
@@ -546,60 +758,111 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                       : undefined
                   }
                 >
-                  <button
-                    type="button"
-                    aria-pressed={active}
-                    disabled={isRefreshing}
-                    onClick={() => onSelectProfile(prof.id)}
-                    className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center py-1 text-left transition-transform duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <div className="flex w-full items-center gap-2">
-                      <span className="truncate text-sm font-semibold">{prof.name}</span>
-                    </div>
-                    <div className="mt-0.5 flex w-full items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
-                      {active && (
-                        <span
-                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
-                          style={{ backgroundColor: accentHex }}
-                        >
-                          <Check className="size-2.5" />
-                          {t('profiles.active')}
-                        </span>
-                      )}
-                      <span className="min-w-0 truncate">
-                        {formatBytes(prof.sizeBytes)} · {t('profiles.updated')}{' '}
-                        {formatRelativeTime(prof.updatedAt, locale)} ·{' '}
-                        {prof.sourceUrl ? t('profiles.subscription') : t('profiles.localFile')}
-                      </span>
-                    </div>
-                  </button>
-
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    {prof.sourceUrl && (
-                      <button
-                        type="button"
-                        data-profile-refresh={prof.id}
-                        aria-label={`${t('profiles.refresh')} (${prof.name})`}
-                        title={t('profiles.refresh')}
-                        disabled={isRefreshing}
-                        onClick={() => void handleRefreshProfile(prof.id)}
-                        className="grid size-11 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.05] hover:text-[var(--prisme-ink)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-white/[0.08]"
-                      >
-                        <RefreshCw className={`size-4 ${isRefreshing ? 'animate-spin' : ''}`} />
-                      </button>
-                    )}
+                  <div className="flex items-start gap-1.5">
                     <button
                       type="button"
-                      data-profile-delete={prof.id}
-                      aria-label={`${t('profiles.delete')} (${prof.name})`}
-                      title={t('profiles.delete')}
+                      aria-pressed={active}
                       disabled={isRefreshing}
-                      onClick={() => setPendingDelete(prof)}
-                      className="grid size-11 cursor-pointer place-items-center rounded-full text-rose-600/80 transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-300/80 dark:hover:text-rose-300"
+                      onClick={() => onSelectProfile(prof.id)}
+                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center py-1 text-left transition-transform duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
                     >
-                      <Trash2 className="size-4" />
+                      <div className="flex w-full items-center gap-2">
+                        <span className="truncate text-sm font-semibold">{prof.name}</span>
+                      </div>
+                      <div className="mt-0.5 flex w-full items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
+                        {active && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
+                            style={{ backgroundColor: accentHex }}
+                          >
+                            <Check className="size-2.5" />
+                            {t('profiles.active')}
+                          </span>
+                        )}
+                        <span className="min-w-0 truncate">
+                          {formatBytes(prof.sizeBytes)} · {t('profiles.updated')}{' '}
+                          {formatRelativeTime(prof.updatedAt, locale)} ·{' '}
+                          {prof.sourceUrl ? t('profiles.subscription') : t('profiles.localFile')}
+                        </span>
+                      </div>
                     </button>
+
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {prof.sourceUrl && (
+                        <>
+                          <button
+                            type="button"
+                            data-profile-copy-url={prof.id}
+                            aria-label={`${t('profiles.copyUrl')} (${prof.name})`}
+                            title={t('profiles.copyUrl')}
+                            onClick={() => void handleCopyProfileUrl(prof.sourceUrl!)}
+                            className="grid h-11 w-10 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.05] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                          >
+                            <Copy className="size-4" />
+                          </button>
+                          <button
+                            type="button"
+                            data-profile-refresh={prof.id}
+                            aria-label={`${t('profiles.refresh')} (${prof.name})`}
+                            title={t('profiles.refresh')}
+                            disabled={isRefreshing}
+                            onClick={() => void handleRefreshProfile(prof.id)}
+                            className="grid h-11 w-10 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.05] hover:text-[var(--prisme-ink)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-white/[0.08]"
+                          >
+                            <RefreshCw className={`size-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        data-profile-delete={prof.id}
+                        aria-label={`${t('profiles.delete')} (${prof.name})`}
+                        title={t('profiles.delete')}
+                        disabled={isRefreshing}
+                        onClick={() => setPendingDelete(prof)}
+                        className="grid h-11 w-10 cursor-pointer place-items-center rounded-full text-rose-600/80 transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-300/80 dark:hover:text-rose-300"
+                      >
+                        <Trash2 className="size-4" />
+                      </button>
+                    </div>
                   </div>
+
+                  {hasQuota ? (
+                    <div
+                      data-profile-quota={prof.id}
+                      className="flex flex-col gap-1.5 border-t border-[var(--prisme-border)] pt-2 pr-1.5 pb-1"
+                    >
+                      <div
+                        role="progressbar"
+                        aria-valuenow={quotaPct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`${prof.name} ${t('profiles.quotaUsed')}`}
+                        className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.07] dark:bg-white/[0.1]"
+                      >
+                        <div
+                          className={`h-full rounded-full transition-[width] duration-300 ${quotaBarColor}`}
+                          style={{ width: `${quotaPct}%` }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                        <span className="text-[var(--prisme-ink-muted)]">
+                          {t('profiles.quotaUsed')} {formatBytes(usedBytes)} /{' '}
+                          {formatBytes(prof.subscriptionTotal!)}
+                        </span>
+                        {expiryText && (
+                          <span className={expiryToneClass}>{expiryText}</span>
+                        )}
+                      </div>
+                    </div>
+                  ) : expiryText ? (
+                    <div
+                      data-profile-quota={prof.id}
+                      className={`border-t border-[var(--prisme-border)] pt-1.5 pr-1.5 pb-0.5 text-[11px] tabular-nums ${expiryToneClass}`}
+                    >
+                      {expiryText}
+                    </div>
+                  ) : null}
                 </div>
               )
             })}
@@ -620,11 +883,12 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             <Smartphone className="mt-1 size-5 shrink-0 text-[var(--prisme-ink-muted)]" />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-col gap-2.5">
             <div data-bypass-mode-chips="" className="w-fit max-w-full">
               <GlassTabs<BypassMode>
                 aria-label={t('settings.vpn.routingTitle')}
                 size="md"
+                highlightClassName={GLASS_TAB_HIGHLIGHT}
                 className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
                 value={bypassMode}
                 onValueChange={(v) => {
@@ -640,17 +904,69 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               />
             </div>
 
-            {bypassPackages.length > 0 && (
-              <button
-                type="button"
-                data-bypass-clear-selected=""
-                aria-haspopup="dialog"
-                onClick={() => setConfirmClearSelected(true)}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
+            {(onSetBypassPackagesBulk || bypassPackages.length > 0) && (
+              <div
+                data-bypass-batch-tools=""
+                className="flex flex-wrap items-center gap-1.5"
               >
-                <XCircle className="size-3.5 shrink-0" />
-                <span>{t('profiles.clearSelected')}</span>
-              </button>
+                {onSetBypassPackagesBulk && (
+                  <>
+                    <button
+                      type="button"
+                      data-bypass-select-visible=""
+                      disabled={bulkBusy || filteredApps.length === 0}
+                      onClick={() => void handleSelectVisible()}
+                      className="prisme-chip !min-h-[38px] !px-2.5 text-[11px]"
+                    >
+                      <CheckSquare className="size-3.5 shrink-0" />
+                      <span>{t('profiles.selectVisible')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-bypass-invert-visible=""
+                      disabled={bulkBusy || filteredApps.length === 0}
+                      onClick={() => void handleInvertVisible()}
+                      className="prisme-chip !min-h-[38px] !px-2.5 text-[11px]"
+                    >
+                      <ArrowLeftRight className="size-3.5 shrink-0" />
+                      <span>{t('profiles.invertVisible')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-bypass-copy-packages=""
+                      disabled={bulkBusy || bypassPackages.length === 0}
+                      onClick={() => void handleCopyPackages()}
+                      className="prisme-chip !min-h-[38px] !px-2.5 text-[11px]"
+                    >
+                      <Copy className="size-3.5 shrink-0" />
+                      <span>{t('profiles.copyPackages')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-bypass-paste-packages=""
+                      disabled={bulkBusy}
+                      onClick={() => void handlePastePackages()}
+                      className="prisme-chip !min-h-[38px] !px-2.5 text-[11px]"
+                    >
+                      <ClipboardPaste className="size-3.5 shrink-0" />
+                      <span>{t('profiles.pastePackages')}</span>
+                    </button>
+                  </>
+                )}
+
+                {bypassPackages.length > 0 && (
+                  <button
+                    type="button"
+                    data-bypass-clear-selected=""
+                    aria-haspopup="dialog"
+                    onClick={() => setConfirmClearSelected(true)}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
+                  >
+                    <XCircle className="size-3.5 shrink-0" />
+                    <span>{t('profiles.clearSelected')}</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -828,7 +1144,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           if (!open) setPendingDelete(null)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent optics={MODAL_OPTICS}>
           {/* Deleting the profile that currently carries a live tunnel gets the stronger wording */}
           <GlassDialogTitle>
             {pendingDeleteIsLive ? t('profiles.confirmDeleteConnected') : t('profiles.deleteTitle')} (
@@ -860,7 +1176,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           if (!open) setConfirmClearSelected(false)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent optics={MODAL_OPTICS}>
           <GlassDialogTitle>{t('profiles.clearSelected')}</GlassDialogTitle>
           <GlassDialogDescription>{t('profiles.clearSelectedConfirm')}</GlassDialogDescription>
           <GlassDialogFooter>

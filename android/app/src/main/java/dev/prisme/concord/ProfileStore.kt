@@ -15,6 +15,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.UUID
 
@@ -26,6 +28,11 @@ data class ProfileMeta(
     val updatedAt: Long,
     val sizeBytes: Long,
     val active: Boolean,
+    val subscriptionUpload: Long? = null,
+    val subscriptionDownload: Long? = null,
+    val subscriptionTotal: Long? = null,
+    val subscriptionExpire: Long? = null,
+    val updateIntervalHours: Int? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -35,6 +42,13 @@ data class ProfileMeta(
         .put("updatedAt", updatedAt)
         .put("sizeBytes", sizeBytes)
         .put("active", active)
+        .apply {
+            if (subscriptionUpload != null) put("subscriptionUpload", subscriptionUpload)
+            if (subscriptionDownload != null) put("subscriptionDownload", subscriptionDownload)
+            if (subscriptionTotal != null) put("subscriptionTotal", subscriptionTotal)
+            if (subscriptionExpire != null) put("subscriptionExpire", subscriptionExpire)
+            if (updateIntervalHours != null) put("updateIntervalHours", updateIntervalHours)
+        }
 }
 
 data class DeleteProfileResult(
@@ -66,11 +80,287 @@ class ProfileStore internal constructor(
     private val bypassFile = File(rootDir, "bypass.json")
     private val lock = Any()
 
+    internal data class SubscriptionUserinfo(
+        val upload: Long? = null,
+        val download: Long? = null,
+        val total: Long? = null,
+        val expire: Long? = null,
+    )
+
+    internal data class SubscriptionMetadata(
+        val upload: Long? = null,
+        val download: Long? = null,
+        val total: Long? = null,
+        val expire: Long? = null,
+        val updateIntervalHours: Int? = null,
+    )
+
+    internal data class DownloadedSubscription(
+        val bytes: ByteArray,
+        val metadata: SubscriptionMetadata = SubscriptionMetadata(),
+        val suggestedName: String? = null,
+    )
+
     companion object {
         private const val MAX_PROFILE_BYTES = 16L * 1024L * 1024L // 16 MiB
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 25_000
+        private const val MAX_PROFILE_NAME_CHARS = 80
+        private const val MAX_SUBSCRIPTION_HEADER_CHARS = 4096
+        internal const val MIN_UPDATE_INTERVAL_HOURS = 1
+        internal const val MAX_UPDATE_INTERVAL_HOURS = 8760
         private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+
+        internal fun parseSubscriptionUserinfo(header: String?): SubscriptionUserinfo {
+            val raw = header?.trim().orEmpty()
+            if (raw.isEmpty() || raw.length > MAX_SUBSCRIPTION_HEADER_CHARS) {
+                return SubscriptionUserinfo()
+            }
+            var upload: Long? = null
+            var download: Long? = null
+            var total: Long? = null
+            var expire: Long? = null
+            for (part in raw.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val key = part.substring(0, eq).trim().lowercase(Locale.US)
+                val valueStr = part.substring(eq + 1).trim()
+                if (valueStr.isEmpty() || !valueStr.all { it in '0'..'9' }) continue
+                val parsed = valueStr.toLongOrNull() ?: continue
+                if (parsed < 0L) continue
+                when (key) {
+                    "upload" -> upload = parsed
+                    "download" -> download = parsed
+                    "total" -> total = parsed
+                    "expire" -> expire = parsed
+                }
+            }
+            return SubscriptionUserinfo(
+                upload = upload,
+                download = download,
+                total = total,
+                expire = expire,
+            )
+        }
+
+        internal fun parseProfileUpdateIntervalHours(header: String?): Int? {
+            val trimmed = header?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.length > 16 || !trimmed.all { it in '0'..'9' }) {
+                return null
+            }
+            val hours = trimmed.toIntOrNull() ?: return null
+            return hours.takeIf { it in MIN_UPDATE_INTERVAL_HOURS..MAX_UPDATE_INTERVAL_HOURS }
+        }
+
+        /**
+         * Parses `Content-Disposition` filename parameters per RFC 6266 / RFC 5987, preferring
+         * UTF-8 `filename*=` over `filename=` and strictly stripping path separators, traversal
+         * segments, ISO control characters, and Unicode BiDi override characters.
+         */
+        internal fun parseContentDispositionFilename(header: String?): String? {
+            val raw = header?.trim().orEmpty()
+            if (raw.isEmpty() || raw.length > MAX_SUBSCRIPTION_HEADER_CHARS) {
+                return null
+            }
+            var rawExtFilename: String? = null
+            var rawFilename: String? = null
+            val len = raw.length
+            var i = 0
+            while (i < len) {
+                while (i < len && (raw[i] == ';' || raw[i].isWhitespace())) i++
+                if (i >= len) break
+                val nameStart = i
+                while (i < len && raw[i] != '=' && raw[i] != ';') i++
+                val paramName = raw.substring(nameStart, i).trim().lowercase(Locale.US)
+                if (i >= len || raw[i] == ';') {
+                    continue
+                }
+                i++ // consume '='
+                while (i < len && raw[i].isWhitespace()) i++
+                if (i >= len) break
+
+                val value: String
+                if (raw[i] == '"') {
+                    i++ // consume opening quote
+                    val sb = StringBuilder()
+                    while (i < len) {
+                        val ch = raw[i]
+                        if (ch == '"') {
+                            i++
+                            break
+                        }
+                        if (ch == '\\' && i + 1 < len) {
+                            val next = raw[i + 1]
+                            if (next == '"' || next == '\\') {
+                                sb.append(next)
+                                i += 2
+                            } else {
+                                // Preserve literal backslash for non-compliant Windows paths so
+                                // sanitizeDispositionFilename() can strip the directory prefix.
+                                sb.append(ch)
+                                i++
+                            }
+                        } else {
+                            sb.append(ch)
+                            i++
+                        }
+                    }
+                    while (i < len && raw[i] != ';') i++
+                    value = sb.toString()
+                } else {
+                    val valStart = i
+                    while (i < len && raw[i] != ';') i++
+                    value = raw.substring(valStart, i).trim()
+                }
+
+                when (paramName) {
+                    "filename*" -> if (rawExtFilename == null) rawExtFilename = value
+                    "filename" -> if (rawFilename == null) rawFilename = value
+                }
+            }
+
+            if (rawExtFilename != null) {
+                val decoded = decodeRfc5987Utf8(rawExtFilename)
+                if (decoded != null) {
+                    val sanitized = sanitizeDispositionFilename(decoded)
+                    if (sanitized != null) return sanitized
+                }
+            }
+            if (rawFilename != null) {
+                val sanitized = sanitizeDispositionFilename(rawFilename)
+                if (sanitized != null) return sanitized
+            }
+            return null
+        }
+
+        private fun decodeRfc5987Utf8(rawExtValue: String): String? {
+            val trimmed = rawExtValue.trim()
+            val firstQuote = trimmed.indexOf('\'')
+            if (firstQuote <= 0) return null
+            val secondQuote = trimmed.indexOf('\'', firstQuote + 1)
+            if (secondQuote < 0) return null
+            val charset = trimmed.substring(0, firstQuote).trim().lowercase(Locale.US)
+            if (charset != "utf-8" && charset != "utf8") return null
+            val encoded = trimmed.substring(secondQuote + 1)
+            if (encoded.isEmpty()) return null
+            return percentDecodeUtf8Strict(encoded)
+        }
+
+        private fun percentDecodeUtf8Strict(raw: String): String? {
+            val len = raw.length
+            val out = ByteArrayOutputStream(len)
+            var i = 0
+            while (i < len) {
+                val ch = raw[i]
+                if (ch == '%') {
+                    if (i + 2 >= len) return null
+                    val hi = Character.digit(raw[i + 1], 16)
+                    val lo = Character.digit(raw[i + 2], 16)
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                } else if (ch.code < 0x80) {
+                    out.write(ch.code)
+                    i++
+                } else if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(raw[i + 1])) {
+                    out.write(raw.substring(i, i + 2).toByteArray(Charsets.UTF_8))
+                    i += 2
+                } else {
+                    out.write(ch.toString().toByteArray(Charsets.UTF_8))
+                    i++
+                }
+            }
+            return try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(out.toByteArray()))
+                    .toString()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun isBidiControlChar(ch: Char): Boolean {
+            return ch == '\u061C' ||
+                ch == '\u200E' || ch == '\u200F' ||
+                ch in '\u202A'..'\u202E' ||
+                ch in '\u2066'..'\u2069'
+        }
+
+        private fun truncateCodePointsSafe(s: String, maxChars: Int): String {
+            if (s.length <= maxChars) return s
+            var end = maxChars
+            if (end > 0 && Character.isHighSurrogate(s[end - 1])) {
+                end--
+            }
+            return s.substring(0, end)
+        }
+
+        private fun sanitizeDispositionFilename(raw: String): String? {
+            if (raw.isEmpty()) return null
+            val noControls = buildString(raw.length) {
+                for (ch in raw) {
+                    if (!ch.isISOControl() && !isBidiControlChar(ch)) {
+                        append(ch)
+                    }
+                }
+            }
+            val basename = noControls
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .trim()
+            if (basename.isEmpty() || basename == "." || basename == "..") {
+                return null
+            }
+            val withoutYamlExt = when {
+                basename.endsWith(".yaml", ignoreCase = true) -> basename.dropLast(5)
+                basename.endsWith(".yml", ignoreCase = true) -> basename.dropLast(4)
+                else -> basename
+            }.trim()
+            if (withoutYamlExt.isEmpty() || withoutYamlExt == "." || withoutYamlExt == ".." || withoutYamlExt.all { it == '.' }) {
+                return null
+            }
+            val capped = truncateCodePointsSafe(withoutYamlExt, MAX_PROFILE_NAME_CHARS).trim()
+            if (capped.isEmpty() || capped == "." || capped == ".." || capped.all { it == '.' }) {
+                return null
+            }
+            return capped
+        }
+
+        private fun JSONObject.optNonNegativeLongOrNull(key: String): Long? {
+            if (!has(key) || isNull(key)) return null
+            val parsed = when (val raw = opt(key)) {
+                is Long -> raw
+                is Int -> raw.toLong()
+                is Short -> raw.toLong()
+                is Byte -> raw.toLong()
+                is String -> raw.trim().takeIf { s -> s.isNotEmpty() && s.all { it in '0'..'9' } }?.toLongOrNull()
+                else -> null
+            } ?: return null
+            return parsed.takeIf { it >= 0L }
+        }
+
+        private fun JSONObject.optUpdateIntervalHoursOrNull(key: String): Int? {
+            if (!has(key) || isNull(key)) return null
+            val parsed = when (val raw = opt(key)) {
+                is Int -> raw
+                is Long -> if (raw in Int.MIN_VALUE..Int.MAX_VALUE) raw.toInt() else null
+                is Short -> raw.toInt()
+                is Byte -> raw.toInt()
+                is String -> raw.trim().takeIf { s -> s.isNotEmpty() && s.all { it in '0'..'9' } }?.toIntOrNull()
+                else -> null
+            } ?: return null
+            return parsed.takeIf { it in MIN_UPDATE_INTERVAL_HOURS..MAX_UPDATE_INTERVAL_HOURS }
+        }
+
+        private fun getHeaderIgnoreCase(conn: HttpURLConnection, name: String): String? {
+            conn.getHeaderField(name)?.let { return it }
+            return conn.headerFields.entries
+                .firstOrNull { (k, _) -> k != null && k.equals(name, ignoreCase = true) }
+                ?.value
+                ?.lastOrNull()
+        }
     }
 
     private fun readIndexLocked(): JSONObject {
@@ -136,6 +426,11 @@ class ProfileStore internal constructor(
                     updatedAt = item.optLong("updatedAt", file.lastModified()),
                     sizeBytes = file.length(),
                     active = id == activeId,
+                    subscriptionUpload = item.optNonNegativeLongOrNull("subscriptionUpload"),
+                    subscriptionDownload = item.optNonNegativeLongOrNull("subscriptionDownload"),
+                    subscriptionTotal = item.optNonNegativeLongOrNull("subscriptionTotal"),
+                    subscriptionExpire = item.optNonNegativeLongOrNull("subscriptionExpire"),
+                    updateIntervalHours = item.optUpdateIntervalHoursOrNull("updateIntervalHours"),
                 ),
             )
         }
@@ -169,6 +464,11 @@ class ProfileStore internal constructor(
         sourceUrl: String? = null,
         existingId: String? = null,
         requireExisting: Boolean = false,
+        subscriptionUpload: Long? = null,
+        subscriptionDownload: Long? = null,
+        subscriptionTotal: Long? = null,
+        subscriptionExpire: Long? = null,
+        updateIntervalHours: Int? = null,
     ): ProfileMeta {
         if (yamlContent.isEmpty()) {
             throw IllegalArgumentException("Profile YAML is empty")
@@ -176,7 +476,22 @@ class ProfileStore internal constructor(
         if (yamlContent.size.toLong() > MAX_PROFILE_BYTES) {
             throw IllegalArgumentException("Profile exceeds 16 MiB limit")
         }
-        val cleanName = name.trim().ifEmpty { "Profile" }.take(80)
+        val cleanName = truncateCodePointsSafe(name.trim().ifEmpty { "Profile" }, MAX_PROFILE_NAME_CHARS)
+        val cleanUpload = subscriptionUpload?.takeIf { it >= 0L }
+        val cleanDownload = subscriptionDownload?.takeIf { it >= 0L }
+        val cleanTotal = subscriptionTotal?.takeIf { it >= 0L }
+        val cleanExpire = subscriptionExpire?.takeIf { it >= 0L }
+        val cleanUpdateInterval = updateIntervalHours?.takeIf {
+            it in MIN_UPDATE_INTERVAL_HOURS..MAX_UPDATE_INTERVAL_HOURS
+        }
+
+        fun applySubscriptionMetadata(obj: JSONObject) {
+            if (cleanUpload != null) obj.put("subscriptionUpload", cleanUpload) else obj.remove("subscriptionUpload")
+            if (cleanDownload != null) obj.put("subscriptionDownload", cleanDownload) else obj.remove("subscriptionDownload")
+            if (cleanTotal != null) obj.put("subscriptionTotal", cleanTotal) else obj.remove("subscriptionTotal")
+            if (cleanExpire != null) obj.put("subscriptionExpire", cleanExpire) else obj.remove("subscriptionExpire")
+            if (cleanUpdateInterval != null) obj.put("updateIntervalHours", cleanUpdateInterval) else obj.remove("updateIntervalHours")
+        }
 
         return synchronized(lock) {
             val index = readIndexLocked()
@@ -214,19 +529,20 @@ class ProfileStore internal constructor(
                     obj.put("sourceType", sourceType)
                     obj.put("sourceUrl", sourceUrl ?: JSONObject.NULL)
                     obj.put("updatedAt", now)
+                    applySubscriptionMetadata(obj)
                     replaced = true
                     break
                 }
             }
             if (!replaced) {
-                arr.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("name", cleanName)
-                        .put("sourceType", sourceType)
-                        .put("sourceUrl", sourceUrl ?: JSONObject.NULL)
-                        .put("updatedAt", now),
-                )
+                val entry = JSONObject()
+                    .put("id", id)
+                    .put("name", cleanName)
+                    .put("sourceType", sourceType)
+                    .put("sourceUrl", sourceUrl ?: JSONObject.NULL)
+                    .put("updatedAt", now)
+                applySubscriptionMetadata(entry)
+                arr.put(entry)
             }
             index.put("profiles", arr)
 
@@ -245,6 +561,11 @@ class ProfileStore internal constructor(
                 updatedAt = now,
                 sizeBytes = file.length(),
                 active = id == activeId,
+                subscriptionUpload = cleanUpload,
+                subscriptionDownload = cleanDownload,
+                subscriptionTotal = cleanTotal,
+                subscriptionExpire = cleanExpire,
+                updateIntervalHours = cleanUpdateInterval,
             )
         }
     }
@@ -323,22 +644,29 @@ class ProfileStore internal constructor(
         localProxyBasicAuth: String? = null,
     ): ProfileMeta {
         val parsed = validateRemoteSubscriptionUrl(rawUrl)
-        val bytes = downloadProfileBytes(
+        val downloaded = downloadProfile(
             url = parsed,
             localHttpProxyPort = localHttpProxyPort,
             failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
             localProxyBasicAuth = localProxyBasicAuth,
         )
         val derivedName = name.trim().ifEmpty {
-            parsed.host?.ifEmpty { "Subscription" } ?: "Subscription"
+            downloaded.suggestedName
+                ?: parsed.host?.ifEmpty { "Subscription" }
+                ?: "Subscription"
         }
         return saveProfile(
             name = derivedName,
-            yamlContent = bytes,
+            yamlContent = downloaded.bytes,
             sourceType = "url",
             sourceUrl = rawUrl.trim(),
             existingId = existingId,
             requireExisting = requireExisting,
+            subscriptionUpload = downloaded.metadata.upload,
+            subscriptionDownload = downloaded.metadata.download,
+            subscriptionTotal = downloaded.metadata.total,
+            subscriptionExpire = downloaded.metadata.expire,
+            updateIntervalHours = downloaded.metadata.updateIntervalHours,
         )
     }
 
@@ -432,6 +760,9 @@ class ProfileStore internal constructor(
     private class SubscriptionHttpResponse(
         val statusCode: Int,
         val location: String?,
+        val subscriptionUserinfo: String? = null,
+        val profileUpdateInterval: String? = null,
+        val contentDisposition: String? = null,
         private val streamProvider: () -> InputStream,
         private val closeAction: () -> Unit,
     ) : Closeable {
@@ -444,7 +775,19 @@ class ProfileStore internal constructor(
         localHttpProxyPort: Int = 0,
         failClosedWhenProxyUnavailable: Boolean = false,
         localProxyBasicAuth: String? = null,
-    ): ByteArray {
+    ): ByteArray = downloadProfile(
+        url = url,
+        localHttpProxyPort = localHttpProxyPort,
+        failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
+        localProxyBasicAuth = localProxyBasicAuth,
+    ).bytes
+
+    internal fun downloadProfile(
+        url: URL,
+        localHttpProxyPort: Int = 0,
+        failClosedWhenProxyUnavailable: Boolean = false,
+        localProxyBasicAuth: String? = null,
+    ): DownloadedSubscription {
         if (failClosedWhenProxyUnavailable && localHttpProxyPort !in 1..65535) {
             throw IOException(
                 "Local VPN proxy is unavailable while tunnel is active (refusing direct subscription fetch to prevent IP leak)",
@@ -488,7 +831,7 @@ class ProfileStore internal constructor(
                 if (status !in 200..299) {
                     throw IllegalStateException("HTTP $status while downloading profile")
                 }
-                return resp.openInputStream().use { stream ->
+                val bytes = resp.openInputStream().use { stream ->
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
                     var total = 0L
@@ -503,6 +846,20 @@ class ProfileStore internal constructor(
                     }
                     out.toByteArray()
                 }
+                val userinfo = parseSubscriptionUserinfo(resp.subscriptionUserinfo)
+                val intervalHours = parseProfileUpdateIntervalHours(resp.profileUpdateInterval)
+                val suggestedName = parseContentDispositionFilename(resp.contentDisposition)
+                return DownloadedSubscription(
+                    bytes = bytes,
+                    metadata = SubscriptionMetadata(
+                        upload = userinfo.upload,
+                        download = userinfo.download,
+                        total = userinfo.total,
+                        expire = userinfo.expire,
+                        updateIntervalHours = intervalHours,
+                    ),
+                    suggestedName = suggestedName,
+                )
             } finally {
                 resp.close()
             }
@@ -552,7 +909,10 @@ class ProfileStore internal constructor(
                 val code = directConn.responseCode
                 return SubscriptionHttpResponse(
                     statusCode = code,
-                    location = directConn.getHeaderField("Location"),
+                    location = getHeaderIgnoreCase(directConn, "Location"),
+                    subscriptionUserinfo = getHeaderIgnoreCase(directConn, "Subscription-Userinfo"),
+                    profileUpdateInterval = getHeaderIgnoreCase(directConn, "Profile-Update-Interval"),
+                    contentDisposition = getHeaderIgnoreCase(directConn, "Content-Disposition"),
                     streamProvider = { directConn.inputStream },
                     closeAction = { directConn.disconnect() },
                 )
@@ -587,6 +947,9 @@ class ProfileStore internal constructor(
                 SubscriptionHttpResponse(
                     statusCode = resp.statusCode,
                     location = resp.header("Location"),
+                    subscriptionUserinfo = resp.header("Subscription-Userinfo"),
+                    profileUpdateInterval = resp.header("Profile-Update-Interval"),
+                    contentDisposition = resp.header("Content-Disposition"),
                     streamProvider = { resp.bodyStream },
                     closeAction = { resp.close() },
                 )
@@ -600,7 +963,10 @@ class ProfileStore internal constructor(
             val code = firstConn.responseCode
             return SubscriptionHttpResponse(
                 statusCode = code,
-                location = firstConn.getHeaderField("Location"),
+                location = getHeaderIgnoreCase(firstConn, "Location"),
+                subscriptionUserinfo = getHeaderIgnoreCase(firstConn, "Subscription-Userinfo"),
+                profileUpdateInterval = getHeaderIgnoreCase(firstConn, "Profile-Update-Interval"),
+                contentDisposition = getHeaderIgnoreCase(firstConn, "Content-Disposition"),
                 streamProvider = { firstConn.inputStream },
                 closeAction = { firstConn.disconnect() },
             )

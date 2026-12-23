@@ -63,7 +63,7 @@ object VpnIpcServer {
     private const val LOOPBACK_PROXY_PROVISION_ATTEMPTS = 3
     private const val LOOPBACK_TCP_PROBE_TIMEOUT_MS = 500
     private const val MAX_RPC_STRING_ID_CHARS = 512
-    private val QUEUE_POISON = String(charArrayOf('\u0000'))
+    private val QUEUE_POISON = ByteArray(0)
     private val VALID_TUNNEL_MODES = setOf("rule", "global", "direct")
     private val STAGED_PROFILE_FILE_REGEX = Regex("^profile_import_[a-fA-F0-9]{16,64}\\.tmp$")
     private val LOOPBACK_IPV4_BYTES = byteArrayOf(127, 0, 0, 1)
@@ -231,7 +231,7 @@ object VpnIpcServer {
         var preReadyDrainJob: Job? = null
         val pendingModePatches = ConcurrentHashMap<String, String>()
         var webSession: ConcordCore.WebRpcSession? = null
-        val sendQueue = LinkedBlockingQueue<String>(SEND_QUEUE_CAPACITY)
+        val sendQueue = LinkedBlockingQueue<ByteArray>(SEND_QUEUE_CAPACITY)
         var writerThread: Thread? = null
         var statePushJob: Job? = null
         var coreReadyPushJob: Job? = null
@@ -243,9 +243,9 @@ object VpnIpcServer {
             writerThread = Thread({
                 try {
                     while (!clientClosed.get()) {
-                        val frameStr = sendQueue.take()
-                        if (frameStr === QUEUE_POISON || clientClosed.get()) break
-                        VpnIpcProtocol.writeFrame(output, writeLock, frameStr)
+                        val frameBytes = sendQueue.take()
+                        if (frameBytes === QUEUE_POISON || clientClosed.get()) break
+                        VpnIpcProtocol.writeFrameBytes(output, writeLock, frameBytes)
                     }
                 } catch (_: Throwable) {
                     clientClosed.set(true)
@@ -260,8 +260,8 @@ object VpnIpcServer {
 
             fun sendEnvelope(obj: JSONObject): Boolean {
                 if (clientClosed.get()) return false
-                val encoded = encodeBoundedFrame(obj) ?: return true
-                if (!sendQueue.offer(encoded)) {
+                val encodedBytes = encodeBoundedFrameBytes(obj) ?: return true
+                if (!sendQueue.offer(encodedBytes)) {
                     Log.w(TAG, "IPC send queue saturated ($SEND_QUEUE_CAPACITY frames); disconnecting stalled peer")
                     if (clientClosed.compareAndSet(false, true)) {
                         sendQueue.clear()
@@ -1357,18 +1357,18 @@ object VpnIpcServer {
         return filtered
     }
 
-    internal fun encodeBoundedFrame(
+    internal fun encodeBoundedFrameBytes(
         obj: JSONObject,
         maxBytes: Int = VpnIpcProtocol.MAX_FRAME_BYTES,
-    ): String? {
-        val encoded = obj.toString()
-        if (encoded.toByteArray(Charsets.UTF_8).size <= maxBytes) {
-            return encoded
+    ): ByteArray? {
+        val encodedBytes = obj.toString().toByteArray(Charsets.UTF_8)
+        if (encodedBytes.size <= maxBytes) {
+            return encodedBytes
         }
         runCatching {
             Log.w(TAG, "IPC frame exceeded $maxBytes bytes; returning compact error frame without closing socket")
         }
-        return when (obj.optNullableString("type")) {
+        val fallback = when (obj.optNullableString("type")) {
             "ctlReply" -> JSONObject()
                 .put("type", "ctlReply")
                 .put("id", obj.optLong("id", 0L))
@@ -1394,8 +1394,15 @@ object VpnIpcServer {
                     .toString()
             }
             else -> null
-        }
+        } ?: return null
+        val fallbackBytes = fallback.toByteArray(Charsets.UTF_8)
+        return if (fallbackBytes.size <= VpnIpcProtocol.MAX_FRAME_BYTES) fallbackBytes else null
     }
+
+    internal fun encodeBoundedFrame(
+        obj: JSONObject,
+        maxBytes: Int = VpnIpcProtocol.MAX_FRAME_BYTES,
+    ): String? = encodeBoundedFrameBytes(obj, maxBytes)?.toString(Charsets.UTF_8)
 
     /**
      * Strict single-pass depth-1 JSON scanner that extracts ONLY a top-level `"id"` (string or

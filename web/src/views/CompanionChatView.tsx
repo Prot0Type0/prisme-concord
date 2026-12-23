@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  ArrowUpRight,
   CheckCircle2,
   MemoryStick,
   Plus,
@@ -11,6 +12,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  WifiOff,
   X,
 } from 'lucide-react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
@@ -23,7 +25,11 @@ import {
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { CompanionStage } from '@/components/CompanionStage'
+import {
+  CompanionStage,
+  type CompanionExternalImpulse,
+  type CompanionExternalMood,
+} from '@/components/CompanionStage'
 import {
   buildAiSystemPrompt,
   parseAiReplyWithActions,
@@ -31,13 +37,27 @@ import {
 } from '@/lib/ai-actions'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatSpeed } from '@/lib/format'
+import { MODAL_OPTICS } from '@/lib/glass-optics'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import {
+  buildLocalGreeting,
+  getAdaptiveQuickPrompts,
+  isLocalSlashCommand,
+  isLoopbackAiBaseUrl,
+  resolveCompanionEngineMode,
+  runLocalCompanionTurn,
+  type CompanionEngineMode,
+  type LocalCompanionContext,
+  type LocalNavChip,
+  type LocalSettingsCategory,
+} from '@/lib/local-companion'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { packHasCompanionVisual } from '@/lib/pack-loader'
 import type {
   AiActionProposal,
   AiChatMessage,
   InstalledPack,
+  NavTab,
   TrafficSample,
   TunnelMode,
   VpnSettings,
@@ -45,6 +65,7 @@ import type {
 } from '@/lib/types'
 
 const ZERO_TRAFFIC: TrafficSample = { up: 0, down: 0, totalUp: 0, totalDown: 0 }
+const MAX_CHAT_TURNS = 60
 
 const VPN_STATE_LABEL_KEY: Record<VpnState, MessageKey> = {
   OFF: 'vpn.state.OFF',
@@ -66,11 +87,16 @@ interface ChatTurn {
   id: string
   role: 'user' | 'assistant'
   text: string
+  source: 'local' | 'byok'
   actions?: AiActionProposal[]
+  navChips?: LocalNavChip[]
+  followUps?: string[]
+  offlineFallbackPrompt?: string
 }
 
 interface CompanionChatViewProps {
   isActive?: boolean
+  appHidden?: boolean
   activePack: InstalledPack | null
   vpnState: VpnState
   vpnSettings: VpnSettings
@@ -88,6 +114,8 @@ interface CompanionChatViewProps {
   fastestAltNode: { name: string; delayMs: number } | null
   bottomNavVisible?: boolean
   buildSnapshot: () => AiDiagnosticSnapshot
+  buildLocalContext?: () => LocalCompanionContext
+  onNavigateTab?: (tab: NavTab, settingsCategory?: LocalSettingsCategory) => void
   onComposerFocusChange?: (focused: boolean) => void
   onBack: () => void
   onOpenAiSettings: () => void
@@ -101,6 +129,7 @@ interface CompanionChatViewProps {
 
 export const CompanionChatView = memo(function CompanionChatView({
   isActive = true,
+  appHidden = false,
   activePack,
   vpnState,
   vpnSettings,
@@ -117,6 +146,8 @@ export const CompanionChatView = memo(function CompanionChatView({
   fastestAltNode,
   bottomNavVisible = false,
   buildSnapshot,
+  buildLocalContext,
+  onNavigateTab,
   onComposerFocusChange,
   onBack,
   onOpenAiSettings,
@@ -132,6 +163,9 @@ export const CompanionChatView = memo(function CompanionChatView({
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [replyPulse, setReplyPulse] = useState(false)
+  const [localStageMood, setLocalStageMood] = useState<CompanionExternalMood>(null)
+  const [stageImpulse, setStageImpulse] = useState<CompanionExternalImpulse | null>(null)
+  const [forceLocalMode, setForceLocalMode] = useState(false)
   const [composerFocused, setComposerFocused] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   const [confirmClearOpen, setConfirmClearOpen] = useState(false)
@@ -140,6 +174,7 @@ export const CompanionChatView = memo(function CompanionChatView({
   >({})
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const blurTimerRef = useRef<number | null>(null)
+  const localMoodTimerRef = useRef<number | null>(null)
   const composerBoxRef = useRef<HTMLDivElement | null>(null)
   const mountedRef = useRef(true)
   const clearGenRef = useRef(0)
@@ -147,6 +182,10 @@ export const CompanionChatView = memo(function CompanionChatView({
   const sendingRef = useRef(false)
   const inFlightActionsRef = useRef<Set<string>>(new Set())
   const inputFocusedRef = useRef(false)
+  const trafficRef = useRef(traffic)
+  trafficRef.current = traffic
+  const turnsRef = useRef(turns)
+  turnsRef.current = turns
   const onComposerFocusChangeRef = useRef(onComposerFocusChange)
   onComposerFocusChangeRef.current = onComposerFocusChange
 
@@ -155,9 +194,18 @@ export const CompanionChatView = memo(function CompanionChatView({
     return () => {
       mountedRef.current = false
       if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
+      if (localMoodTimerRef.current !== null) window.clearTimeout(localMoodTimerRef.current)
       onComposerFocusChangeRef.current?.(false)
     }
   }, [])
+
+  const canToggleEngine = vpnSettings.aiHasApiKey || isLoopbackAiBaseUrl(vpnSettings.aiBaseUrl)
+
+  useEffect(() => {
+    if (!canToggleEngine) {
+      setForceLocalMode(false)
+    }
+  }, [canToggleEngine])
 
   useEffect(() => {
     if (!isActive) {
@@ -165,10 +213,15 @@ export const CompanionChatView = memo(function CompanionChatView({
         window.clearTimeout(blurTimerRef.current)
         blurTimerRef.current = null
       }
+      if (localMoodTimerRef.current !== null) {
+        window.clearTimeout(localMoodTimerRef.current)
+        localMoodTimerRef.current = null
+      }
       inputFocusedRef.current = false
       setComposerFocused(false)
       setPlusMenuOpen(false)
       setConfirmClearOpen(false)
+      setLocalStageMood(null)
       onComposerFocusChangeRef.current?.(false)
     }
   }, [isActive])
@@ -194,6 +247,27 @@ export const CompanionChatView = memo(function CompanionChatView({
     const timer = window.setTimeout(() => setReplyPulse(false), 2200)
     return () => window.clearTimeout(timer)
   }, [replyPulse])
+
+  // Prune orphaned actionStates whenever turns are trimmed at MAX_CHAT_TURNS
+  useEffect(() => {
+    setActionStates((prev) => {
+      const keys = Object.keys(prev)
+      if (keys.length === 0) return prev
+      const validIds = new Set(turns.map((item) => item.id))
+      let pruned = false
+      const next: Record<string, 'running' | 'done' | 'dismissed'> = {}
+      for (const k of keys) {
+        const sep = k.indexOf(':')
+        const turnId = sep >= 0 ? k.slice(0, sep) : k
+        if (validIds.has(turnId)) {
+          next[k] = prev[k]
+        } else {
+          pruned = true
+        }
+      }
+      return pruned ? next : prev
+    })
+  }, [turns])
 
   useEffect(() => {
     if (!plusMenuOpen) return
@@ -225,6 +299,16 @@ export const CompanionChatView = memo(function CompanionChatView({
         : 'gpt-4o-mini')
 
   const modelPillText = isNative ? activeModelLabel : `${activeModelLabel} · Demo`
+  const engineMode: CompanionEngineMode = resolveCompanionEngineMode(vpnSettings, forceLocalMode)
+  const engineBadgeText =
+    engineMode === 'local'
+      ? t('companion.localBadge')
+      : engineMode === 'local-llm'
+        ? `${activeModelLabel} · ${t('companion.localLlmBadge')}`
+        : modelPillText
+
+  const privacyCaption =
+    engineMode === 'local' ? t('companion.localPrivacy') : t('companion.aiSub')
 
   const companionTitle =
     activePack?.manifest.companion?.displayName || activePack?.name || t('companion.aiTitle')
@@ -234,31 +318,159 @@ export const CompanionChatView = memo(function CompanionChatView({
   const hasPackVisual = packHasCompanionVisual(activePack)
   const canClearChat = turns.length > 0 || sending
 
+  const resolveLocalContext = useCallback(
+    (includeLiveTraffic: boolean): LocalCompanionContext => {
+      if (buildLocalContext) {
+        const provided = buildLocalContext()
+        return {
+          ...provided,
+          traffic: includeLiveTraffic ? (provided.traffic ?? trafficRef.current) : provided.traffic,
+          turnCount: provided.turnCount ?? turnsRef.current.length,
+        }
+      }
+      const snapshot = buildSnapshot()
+      const variantLabels = activePack?.live2dRig?.variants
+        ? Object.values(activePack.live2dRig.variants).map((v) => v.label)
+        : undefined
+      return {
+        locale,
+        snapshot,
+        traffic: includeLiveTraffic ? trafficRef.current : undefined,
+        selectableGroupName: snapshot.activeGroup || undefined,
+        selectableGroupNow: selectableGroupNow || undefined,
+        fastestAltNode,
+        favoriteNodes,
+        hasApiKey: vpnSettings.aiHasApiKey,
+        turnCount: turnsRef.current.length,
+        activePack: activePack
+          ? {
+              id: activePack.id,
+              name: activePack.name,
+              displayName: activePack.manifest.companion?.displayName,
+              personaHint,
+              dialogues:
+                activePack.live2dRig?.dialogues ?? activePack.manifest.companion?.dialogues,
+              hasVisual: hasPackVisual,
+              variantLabels,
+            }
+          : null,
+      }
+    },
+    [
+      buildLocalContext,
+      buildSnapshot,
+      locale,
+      selectableGroupNow,
+      fastestAltNode,
+      favoriteNodes,
+      vpnSettings.aiHasApiKey,
+      activePack,
+      personaHint,
+      hasPackVisual,
+    ]
+  )
+
+  const triggerLocalStageReaction = useCallback(
+    (mood: CompanionExternalMood, reaction?: 'headPat' | 'poke' | null) => {
+      if (localMoodTimerRef.current !== null) {
+        window.clearTimeout(localMoodTimerRef.current)
+        localMoodTimerRef.current = null
+      }
+      setLocalStageMood(mood)
+      setReplyPulse(true)
+      if (reaction === 'headPat' || reaction === 'poke') {
+        setStageImpulse((prev) => ({ kind: reaction, seq: (prev?.seq ?? 0) + 1 }))
+      }
+      localMoodTimerRef.current = window.setTimeout(() => {
+        localMoodTimerRef.current = null
+        setLocalStageMood(null)
+      }, 2600)
+    },
+    []
+  )
+
   const handleClearChat = () => {
     clearGenRef.current += 1
     sendGenRef.current += 1
     sendingRef.current = false
     inFlightActionsRef.current.clear()
+    if (localMoodTimerRef.current !== null) {
+      window.clearTimeout(localMoodTimerRef.current)
+      localMoodTimerRef.current = null
+    }
+    setLocalStageMood(null)
     setTurns([])
     setActionStates({})
     setSending(false)
   }
 
+  const handleOfflineFallback = (failedTurnId: string, promptText: string) => {
+    if (sendingRef.current || !promptText.trim()) return
+    const gen = ++sendGenRef.current
+    const ctx = resolveLocalContext(true)
+    const localReply = runLocalCompanionTurn(promptText, ctx)
+    const replyTurn: ChatTurn = {
+      id: `a-local-${gen}-${Date.now()}`,
+      role: 'assistant',
+      text: localReply.text,
+      source: 'local',
+      actions: localReply.actions,
+      navChips: localReply.navChips,
+      followUps: localReply.followUps,
+    }
+    setTurns((prev) =>
+      [
+        ...prev.map((item) =>
+          item.id === failedTurnId ? { ...item, offlineFallbackPrompt: undefined } : item
+        ),
+        replyTurn,
+      ].slice(-MAX_CHAT_TURNS)
+    )
+    triggerLocalStageReaction(localReply.stageMood, localReply.stageReaction)
+  }
+
   const handleSend = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? input).trim()
     if (!text || sendingRef.current) return
-    if (isNative && !vpnSettings.aiHasApiKey) {
-      notifyError(t('companion.aiNeedKey'))
+
+    const useLocal = engineMode === 'local' || isLocalSlashCommand(text)
+    const gen = ++sendGenRef.current
+    setPlusMenuOpen(false)
+    if (!overridePrompt) setInput('')
+
+    if (useLocal) {
+      const ctx = resolveLocalContext(true)
+      const localReply = runLocalCompanionTurn(text, ctx)
+      const nowTs = Date.now()
+      const userTurn: ChatTurn = {
+        id: `u-${gen}-${nowTs}`,
+        role: 'user',
+        text,
+        source: 'local',
+      }
+      const assistantTurn: ChatTurn = {
+        id: `a-${gen}-${nowTs + 1}`,
+        role: 'assistant',
+        text: localReply.text,
+        source: 'local',
+        actions: localReply.actions,
+        navChips: localReply.navChips,
+        followUps: localReply.followUps,
+      }
+      setTurns((prev) => [...prev, userTurn, assistantTurn].slice(-MAX_CHAT_TURNS))
+      triggerLocalStageReaction(localReply.stageMood, localReply.stageReaction)
       return
     }
 
-    const gen = ++sendGenRef.current
     sendingRef.current = true
-    setPlusMenuOpen(false)
-    const userTurn: ChatTurn = { id: `u-${gen}-${Date.now()}`, role: 'user', text }
-    const nextHistory = [...turns, userTurn]
+    const userTurn: ChatTurn = {
+      id: `u-${gen}-${Date.now()}`,
+      role: 'user',
+      text,
+      source: 'byok',
+    }
+    const nextHistory = [...turnsRef.current, userTurn].slice(-MAX_CHAT_TURNS)
     setTurns(nextHistory)
-    if (!overridePrompt) setInput('')
     setSending(true)
 
     try {
@@ -269,10 +481,14 @@ export const CompanionChatView = memo(function CompanionChatView({
         personaHint,
         locale
       )
-      const messages: AiChatMessage[] = nextHistory.slice(-10).map((item) => ({
-        role: item.role,
-        content: item.text,
-      }))
+      // Strict privacy barrier: exclude local-only diagnostic turns from outgoing BYOK / remote LLM history
+      const messages: AiChatMessage[] = nextHistory
+        .filter((item) => item.source !== 'local')
+        .slice(-10)
+        .map((item) => ({
+          role: item.role,
+          content: item.text,
+        }))
       const res = await concordRpc.aiCompanionChat({
         provider: vpnSettings.aiProvider,
         baseUrl: vpnSettings.aiBaseUrl,
@@ -283,19 +499,38 @@ export const CompanionChatView = memo(function CompanionChatView({
       })
       if (!mountedRef.current || gen !== sendGenRef.current) return
       const parsed = parseAiReplyWithActions(res.reply)
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: `a-${gen}-${Date.now()}`,
-          role: 'assistant',
-          text: parsed.text,
-          actions: parsed.actions,
-        },
-      ])
+      setTurns((prev) =>
+        [
+          ...prev,
+          {
+            id: `a-${gen}-${Date.now()}`,
+            role: 'assistant' as const,
+            text: parsed.text,
+            source: 'byok' as const,
+            actions: parsed.actions,
+          },
+        ].slice(-MAX_CHAT_TURNS)
+      )
       setReplyPulse(true)
     } catch (err) {
       if (!mountedRef.current || gen !== sendGenRef.current) return
-      notifyError(err instanceof Error ? err.message : t('errors.aiRequestFailed'))
+      const errMsg = err instanceof Error ? err.message : t('errors.aiRequestFailed')
+      notifyError(errMsg)
+      setTurns((prev) =>
+        [
+          ...prev.map((item) =>
+            item.id === userTurn.id ? { ...item, source: 'local' as const } : item
+          ),
+          {
+            id: `a-err-${gen}-${Date.now()}`,
+            role: 'assistant' as const,
+            text: `${t('errors.aiRequestFailed')}: ${errMsg}`,
+            source: 'local' as const,
+            offlineFallbackPrompt: text,
+          },
+        ].slice(-MAX_CHAT_TURNS)
+      )
+      triggerLocalStageReaction('alert', null)
     } finally {
       if (mountedRef.current && gen === sendGenRef.current) {
         sendingRef.current = false
@@ -351,25 +586,37 @@ export const CompanionChatView = memo(function CompanionChatView({
     }, 180)
   }
 
-  const quickPrompts = [
-    t('companion.aiQuickSlow'),
-    t('companion.aiQuickFastest'),
-    t('companion.aiQuickMemory'),
-  ]
+  const { emptyGreeting, quickPrompts } = useMemo(() => {
+    const ctx = resolveLocalContext(false)
+    return {
+      emptyGreeting: buildLocalGreeting(ctx),
+      quickPrompts: getAdaptiveQuickPrompts(ctx, engineMode),
+    }
+  }, [
+    resolveLocalContext,
+    engineMode,
+    vpnState,
+    mode,
+    activeNodeName,
+    activeDelayMs,
+    fastestAltNode,
+  ])
 
   const canSend = !sending && input.trim().length > 0
 
-  const stageMood: 'thinking' | 'interact' | null = sending
+  const stageMood: CompanionExternalMood = sending
     ? 'thinking'
-    : replyPulse
-      ? 'interact'
-      : null
+    : localStageMood
+      ? localStageMood
+      : replyPulse
+        ? 'interact'
+        : null
 
   return (
     <div
       data-companion-chat-page=""
       className={`relative z-10 flex h-dvh flex-col overflow-hidden ${
-        bottomNavVisible ? 'pb-[calc(var(--safe-bottom)+64px)] min-[720px]:pb-0' : ''
+        bottomNavVisible ? 'pb-[calc(var(--safe-bottom)+80px)] min-[720px]:pb-0' : ''
       }`}
     >
       {/* Desktop / Unfolded (>= 720px) Floating Rounded Header Bar */}
@@ -400,11 +647,37 @@ export const CompanionChatView = memo(function CompanionChatView({
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
                 <span
+                  data-chat-engine-badge={engineMode}
                   className="shrink-0 rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-medium"
                   style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                 >
-                  {modelPillText}
+                  {engineBadgeText}
                 </span>
+                {canToggleEngine && (
+                  <button
+                    type="button"
+                    data-chat-engine-toggle={engineMode}
+                    aria-pressed={forceLocalMode}
+                    onClick={() => setForceLocalMode((v) => !v)}
+                    className="inline-flex min-h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] px-2 py-0.5 text-[10px] font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                  >
+                    <span
+                      style={engineMode === 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
+                    >
+                      {t('companion.modeLocal')}
+                    </span>
+                    <span aria-hidden="true" className="opacity-45">
+                      /
+                    </span>
+                    <span
+                      style={engineMode !== 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
+                    >
+                      {vpnSettings.aiHasApiKey
+                        ? t('companion.modeCloud')
+                        : t('companion.localLlmBadge')}
+                    </span>
+                  </button>
+                )}
                 <span className="inline-flex min-w-0 items-center gap-1 truncate">
                   <Radio className="size-3 shrink-0" />
                   <span className="max-w-[180px] truncate">{activeNodeName}</span>
@@ -458,16 +731,18 @@ export const CompanionChatView = memo(function CompanionChatView({
         <button
           type="button"
           data-chat-back-btn=""
+          data-blur-chrome=""
           aria-label={t('companion.chatBack')}
           onClick={onBack}
-          className="bento-panel pointer-events-auto inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] shadow-[0_8px_24px_-8px_rgba(0,0,0,0.22)] transition-transform duration-150 active:scale-[0.97]"
+          className="prisme-chrome pointer-events-auto inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-transform duration-150 active:scale-[0.97]"
         >
           <ArrowLeft className="size-4.5" />
         </button>
 
         <div
           data-chat-right-capsule=""
-          className="bento-panel pointer-events-auto inline-flex items-center rounded-full p-0.5 shadow-[0_8px_24px_-8px_rgba(0,0,0,0.22)]"
+          data-blur-chrome=""
+          className="prisme-chrome pointer-events-auto inline-flex items-center rounded-full p-0.5"
         >
           <button
             type="button"
@@ -510,6 +785,7 @@ export const CompanionChatView = memo(function CompanionChatView({
         >
           {isActive && (
             <CompanionStage
+              isActive={isActive && !appHidden}
               activePack={activePack}
               vpnState={vpnState}
               accentHex={accentHex}
@@ -525,9 +801,10 @@ export const CompanionChatView = memo(function CompanionChatView({
               aiEnabled={false}
               chatMode
               companionTitle={companionTitle}
-              activeModelLabel={modelPillText}
+              activeModelLabel={engineBadgeText}
               medallionCollapsed={composerFocused}
               externalMood={stageMood}
+              externalImpulse={stageImpulse}
               compact={false}
               onOpenStudio={onOpenStudio}
               onToggleVpn={onToggleVpn}
@@ -541,7 +818,7 @@ export const CompanionChatView = memo(function CompanionChatView({
         {/* Frameless Full-Bleed Message Canvas + Muse Floating Pill Composer */}
         <section
           data-chat-section=""
-          className={`flex min-h-0 w-full flex-1 flex-col overflow-hidden ${
+          className={`flex min-h-0 w-full flex-1 flex-col overflow-x-clip ${
             hasPackVisual ? '' : 'min-[720px]:mx-auto min-[720px]:max-w-[720px]'
           }`}
         >
@@ -610,7 +887,15 @@ export const CompanionChatView = memo(function CompanionChatView({
                 data-chat-empty=""
                 className="my-auto flex flex-col items-center gap-3 py-4 text-center"
               >
-                {/* Quick diagnostic starter chips (title lives in the header / medallion only) */}
+                {/* Adaptive live-telemetry greeting bubble */}
+                <p
+                  data-chat-empty-greeting=""
+                  className="bento-panel max-w-md rounded-[22px] px-4 py-2.5 text-xs leading-relaxed text-[var(--prisme-ink)] sm:text-[13px]"
+                >
+                  {emptyGreeting}
+                </p>
+
+                {/* Adaptive quick diagnostic starter chips */}
                 <div className="flex max-w-md flex-wrap justify-center gap-2">
                   {quickPrompts.map((prompt) => (
                     <button
@@ -634,7 +919,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                 >
                   <span>
                     <ShieldCheck className="mr-1 inline-block size-3.5 align-[-0.2em] text-emerald-600/80 dark:text-emerald-400/80" />
-                    {t('companion.aiSub')}
+                    {privacyCaption}
                   </span>
                 </p>
               </div>
@@ -642,6 +927,7 @@ export const CompanionChatView = memo(function CompanionChatView({
               turns.map((turn) => (
                 <div
                   key={turn.id}
+                  data-chat-turn-source={turn.source}
                   className={`flex flex-col gap-2.5 ${
                     turn.role === 'user' ? 'items-end' : 'items-start'
                   }`}
@@ -656,6 +942,27 @@ export const CompanionChatView = memo(function CompanionChatView({
                   >
                     {turn.text}
                   </div>
+
+                  {/* Instant offline fallback CTA when a cloud/remote request fails */}
+                  {turn.role === 'assistant' && turn.offlineFallbackPrompt && (
+                    <button
+                      type="button"
+                      data-chat-offline-fallback=""
+                      disabled={sending}
+                      onClick={() =>
+                        handleOfflineFallback(turn.id, turn.offlineFallbackPrompt || '')
+                      }
+                      className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-[transform,opacity] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <WifiOff className="size-3.5 shrink-0" />
+                      <span>{t('companion.answerOffline')}</span>
+                    </button>
+                  )}
 
                   {/* Editorial Document Confirmation Cards (full non-truncated JSON & explicit manual confirmation preserved) */}
                   {turn.actions && turn.actions.length > 0 && (
@@ -733,6 +1040,47 @@ export const CompanionChatView = memo(function CompanionChatView({
                       })}
                     </div>
                   )}
+
+                  {/* Read-only UI navigation pills */}
+                  {turn.role === 'assistant' &&
+                    turn.navChips &&
+                    turn.navChips.length > 0 &&
+                    onNavigateTab && (
+                      <div className="flex max-w-[92%] flex-wrap gap-1.5">
+                        {turn.navChips.map((chip) => (
+                          <button
+                            key={`${chip.tab}:${chip.settingsCategory ?? ''}:${chip.label}`}
+                            type="button"
+                            data-chat-nav-chip={chip.tab}
+                            onClick={() => onNavigateTab(chip.tab, chip.settingsCategory)}
+                            className="inline-flex min-h-[38px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                          >
+                            <span>{chip.label}</span>
+                            <ArrowUpRight className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                  {/* Clickable follow-up suggestion chips */}
+                  {turn.role === 'assistant' && turn.followUps && turn.followUps.length > 0 && (
+                    <div className="flex max-w-[92%] flex-wrap gap-1.5">
+                      {turn.followUps.map((followUp) => (
+                        <button
+                          key={followUp}
+                          type="button"
+                          data-chat-followup=""
+                          disabled={sending}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onPointerDown={(e) => e.preventDefault()}
+                          onClick={() => void handleSend(followUp)}
+                          className="min-h-[36px] cursor-pointer rounded-full border border-[var(--prisme-border)] bg-black/[0.03] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.06] hover:text-[var(--prisme-ink)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-white/[0.05] dark:hover:bg-white/[0.1]"
+                        >
+                          {followUp}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -757,11 +1105,37 @@ export const CompanionChatView = memo(function CompanionChatView({
               >
                 <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
                   <span
+                    data-chat-plus-engine-badge={engineMode}
                     className="rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-semibold"
                     style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                   >
-                    {modelPillText}
+                    {engineBadgeText}
                   </span>
+                  {canToggleEngine && (
+                    <button
+                      type="button"
+                      data-chat-plus-engine-toggle={engineMode}
+                      aria-pressed={forceLocalMode}
+                      onClick={() => setForceLocalMode((v) => !v)}
+                      className="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-black/[0.03] px-2.5 py-0.5 text-[10px] font-medium text-[var(--prisme-ink)] dark:bg-white/[0.06]"
+                    >
+                      <span
+                        style={engineMode === 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
+                      >
+                        {t('companion.modeLocal')}
+                      </span>
+                      <span aria-hidden="true" className="opacity-45">
+                        /
+                      </span>
+                      <span
+                        style={engineMode !== 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
+                      >
+                        {vpnSettings.aiHasApiKey
+                          ? t('companion.modeCloud')
+                          : t('companion.localLlmBadge')}
+                      </span>
+                    </button>
+                  )}
                   <span className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 py-0.5">
                     <Radio className="size-3 shrink-0" style={{ color: accentHex }} />
                     <span className="max-w-[160px] truncate font-medium text-[var(--prisme-ink)]">
@@ -791,7 +1165,7 @@ export const CompanionChatView = memo(function CompanionChatView({
 
                 <p className="flex items-center gap-1.5 border-t border-[var(--prisme-border)] pt-2 text-[10px] leading-snug text-[var(--prisme-ink-subtle)]">
                   <ShieldCheck className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span>{t('companion.aiSub')}</span>
+                  <span>{privacyCaption}</span>
                 </p>
               </div>
             )}
@@ -839,8 +1213,16 @@ export const CompanionChatView = memo(function CompanionChatView({
                 <GlassInput
                   size="lg"
                   className="w-full"
-                  placeholder={t('companion.shortPlaceholder')}
-                  aria-label={t('companion.aiPlaceholder')}
+                  placeholder={
+                    engineMode === 'local'
+                      ? t('companion.localPlaceholder')
+                      : t('companion.shortPlaceholder')
+                  }
+                  aria-label={
+                    engineMode === 'local'
+                      ? t('companion.localPlaceholder')
+                      : t('companion.aiPlaceholder')
+                  }
                   value={input}
                   onValueChange={setInput}
                 />
@@ -882,7 +1264,7 @@ export const CompanionChatView = memo(function CompanionChatView({
           if (!open) setConfirmClearOpen(false)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent optics={MODAL_OPTICS}>
           <GlassDialogTitle>{t('companion.confirmClear')}</GlassDialogTitle>
           <GlassDialogDescription>{t('companion.confirmClearDesc')}</GlassDialogDescription>
           <GlassDialogFooter>

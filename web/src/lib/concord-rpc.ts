@@ -1434,6 +1434,36 @@ export class ConcordRpcClient {
     return this.demo.onVpnState(listener)
   }
 
+  async startVpn(): Promise<VpnStatus> {
+    const bridge = window.PrismeConcordBridge
+    const fallbackStatus: VpnStatus = this.lastVpnStatus ?? {
+      state: 'OFF',
+      error: null,
+      activeProfileId: null,
+      uptimeSec: 0,
+    }
+    if (bridge?.startVpn) {
+      bridge.startVpn()
+      return fallbackStatus
+    }
+    return this.demo.startVpn()
+  }
+
+  async stopVpn(): Promise<VpnStatus> {
+    const bridge = window.PrismeConcordBridge
+    const fallbackStatus: VpnStatus = this.lastVpnStatus ?? {
+      state: 'OFF',
+      error: null,
+      activeProfileId: null,
+      uptimeSec: 0,
+    }
+    if (bridge?.stopVpn) {
+      bridge.stopVpn()
+      return fallbackStatus
+    }
+    return this.demo.stopVpn()
+  }
+
   async toggleVpn(): Promise<VpnStatus> {
     const bridge = window.PrismeConcordBridge
     const fallbackStatus: VpnStatus = this.lastVpnStatus ?? {
@@ -1791,8 +1821,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.3.0',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 12,
+          versionName: parsed.versionName || '0.4.0',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 14,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -1803,8 +1833,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.3.0',
-      versionCode: 12,
+      versionName: '0.4.0',
+      versionCode: 14,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',

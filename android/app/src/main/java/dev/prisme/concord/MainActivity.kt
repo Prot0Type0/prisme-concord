@@ -3,6 +3,7 @@ package dev.prisme.concord
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -17,7 +18,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
-import android.util.LruCache
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
@@ -32,6 +32,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.collection.LruCache
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -59,7 +60,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private lateinit var bridge: PrismeConcordBridge
     private lateinit var assetLoader: WebViewAssetLoader
 
-    private val iconCache = LruCache<String, ByteArray>(128)
+    private val iconCache = createIconCache()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingProfilePickReqId: String? = null
     private var pendingPackPickReqId: String? = null
@@ -582,8 +583,28 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         ViewCompat.requestApplyInsets(webView)
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!shouldTrimUiMemory(level)) return
+        iconCache.evictAll()
+        val trimWebView = Runnable {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
+            runCatching { webView.clearCache(false) }
+            runCatching {
+                webView.evaluateJavascript(buildMemoryTrimJs(level), null)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            trimWebView.run()
+        } else {
+            mainHandler.post(trimWebView)
+        }
+    }
+
     override fun onDestroy() {
         cancelPendingBackEvaluation()
+        iconCache.evictAll()
         pendingWebFileChooserCallback?.onReceiveValue(null)
         pendingWebFileChooserCallback = null
         safPickerInFlight = false
@@ -929,23 +950,23 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             val pkg = percentDecodeRfc3986(raw)?.trim() ?: return null
             if (!SAFE_PACKAGE_REGEX.matches(pkg)) return null
 
-            val pngBytes = iconCache.get(pkg) ?: renderAppIconPng(pkg)?.also { iconCache.put(pkg, it) }
+            val webpBytes = iconCache.get(pkg) ?: renderAppIconWebp(pkg)?.also { iconCache.put(pkg, it) }
                 ?: return null
-            return WebResourceResponse("image/png", null, ByteArrayInputStream(pngBytes))
+            return WebResourceResponse(APP_ICON_MIME_TYPE, null, ByteArrayInputStream(webpBytes))
         }
 
-        private fun renderAppIconPng(pkg: String): ByteArray? {
+        private fun renderAppIconWebp(pkg: String): ByteArray? {
             return try {
                 val drawable = packageManager.getApplicationIcon(pkg)
-                val size = 96
+                val size = APP_ICON_SIZE_PX
                 val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 try {
                     val canvas = Canvas(bitmap)
                     drawable.setBounds(0, 0, size, size)
                     drawable.draw(canvas)
                     val out = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
-                    out.toByteArray()
+                    val ok = bitmap.compress(iconCompressFormat(), APP_ICON_WEBP_QUALITY, out)
+                    if (!ok || out.size() == 0) null else out.toByteArray()
                 } finally {
                     bitmap.recycle()
                 }
@@ -970,6 +991,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         private const val BACK_EVAL_TIMEOUT_MS = 400L
         private const val MAX_DEEP_LINK_URL_CHARS = 2048
         private const val MAX_DEEP_LINK_NAME_CHARS = 80
+        internal const val ICON_CACHE_MAX_BYTES = 512 * 1024
+        internal const val APP_ICON_SIZE_PX = 72
+        internal const val APP_ICON_WEBP_QUALITY = 80
+        internal const val APP_ICON_MIME_TYPE = "image/webp"
         private const val OPAQUE_BG_LIGHT = 0xFFF4EFE6.toInt()
         private const val OPAQUE_BG_DARK = 0xFF0B0E14.toInt()
         const val EXTRA_AUTO_START_VPN = "dev.prisme.concord.extra.AUTO_START_VPN"
@@ -984,6 +1009,32 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             "Unable to connect to :vpn IPC service",
             "IPC output stream unavailable",
         )
+
+        internal fun createIconCache(maxBytes: Int = ICON_CACHE_MAX_BYTES): LruCache<String, ByteArray> {
+            return object : LruCache<String, ByteArray>(maxBytes) {
+                override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        internal fun iconCompressFormat(sdkInt: Int = Build.VERSION.SDK_INT): Bitmap.CompressFormat {
+            return if (sdkInt >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        internal fun shouldTrimUiMemory(level: Int): Boolean {
+            return level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        }
+
+        internal fun buildMemoryTrimJs(level: Int): String {
+            return "window.__prismeMemoryTrim && window.__prismeMemoryTrim($level);"
+        }
 
         /**
          * RFC 3986 percent-decoder that decodes `%XX` UTF-8 byte sequences while strictly

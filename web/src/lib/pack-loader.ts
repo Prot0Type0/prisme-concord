@@ -234,7 +234,7 @@ function resolveRigWithResolver(
   }
 
   let variants: Record<string, Live2dVariantDef> | undefined
-  if (rigRaw.variants && typeof rigRaw.variants === 'object') {
+  if (rigRaw.variants && typeof rigRaw.variants === 'object' && !Array.isArray(rigRaw.variants)) {
     variants = {}
     for (const [vid, def] of Object.entries(rigRaw.variants)) {
       const resolvedOverrides: Live2dVariantDef['overrides'] = {}
@@ -435,9 +435,12 @@ export function parsePackZipBytes(
     if (resolvedAssets[safe]) return resolvedAssets[safe]
     const bytes = safeMap.get(safe)
     if (!bytes) return null
-    const copy = new Uint8Array(bytes.byteLength)
-    copy.set(bytes)
-    const blob = new Blob([copy], { type: mimeForPath(safe) })
+    const needsCopy =
+      !(bytes.buffer instanceof ArrayBuffer) ||
+      bytes.byteOffset !== 0 ||
+      bytes.byteLength !== bytes.buffer.byteLength
+    const payload = needsCopy ? new Uint8Array(bytes) : bytes
+    const blob = new Blob([payload as BlobPart], { type: mimeForPath(safe) })
     const url = URL.createObjectURL(blob)
     resolvedAssets[safe] = url
     return url

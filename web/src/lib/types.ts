@@ -6,6 +6,8 @@ export type ThemeMode = 'light' | 'dark' | 'system'
 
 export type NavTab = 'overview' | 'proxies' | 'profiles' | 'network' | 'companion' | 'settings'
 
+export type TabTransitionStyle = 'slide' | 'fade'
+
 export type LogLevel = 'debug' | 'info' | 'warning' | 'error' | 'silent'
 
 export type FindProcessMode = 'always' | 'strict' | 'off'
@@ -100,11 +102,14 @@ export interface AiChatResponse {
 export type AiActionType =
   | 'switch_proxy'
   | 'set_mode'
+  | 'toggle_vpn'
   | 'run_latency_test'
   | 'probe_services'
   | 'toggle_bypass_app'
   | 'toggle_tailscale'
   | 'release_memory'
+  | 'clear_dns_cache'
+  | 'update_geodb'
   | 'propose_compose_patch'
 
 export interface AiActionProposal {
@@ -531,6 +536,11 @@ export interface ProfileRecord {
   sizeBytes: number
   nodeCount?: number
   yamlPreview?: string
+  subscriptionUpload?: number | null
+  subscriptionDownload?: number | null
+  subscriptionTotal?: number | null
+  subscriptionExpire?: number | null
+  updateIntervalHours?: number | null
 }
 
 export interface InstalledAppInfo {
@@ -755,6 +765,7 @@ export interface OpticalPreferences {
   glassBlur: number
   backdropIntensity: number
   reducedEffects: boolean
+  tabTransition?: TabTransitionStyle
 }
 
 export interface NativePrismeBridge {
@@ -827,5 +838,7 @@ declare global {
     __prismeDeepLink?: (payloadJson: string) => void
     __prismeOpenTab?: (tabName: string) => void
     __prismeHandleBack?: () => boolean
+    __prismeMemoryTrim?: (level: number) => void
+    __prismeProgrammaticScrollAt?: number
   }
 }

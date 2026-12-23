@@ -49,7 +49,6 @@ class VpnIpcClient(
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
-    private val bound = AtomicBoolean(false)
     private val hasReadyOnce = AtomicBoolean(false)
     private val pendingRpcReset = AtomicBoolean(false)
     private val connectionGeneration = AtomicInteger(0)
@@ -89,29 +88,183 @@ class VpnIpcClient(
     var lastReadyGeneration: Int = 0
         private set
 
-    private val serviceConnectedSignal = CompletableDeferred<Unit>()
+    /**
+     * Generation-guarded `ServiceConnection` lifecycle coordinator.
+     *
+     * Uses a distinct `ServiceConnection` per bind attempt and checks both connection identity and
+     * bind generation so late `onServiceConnected`/`onServiceDisconnected`/`onBindingDied` callbacks
+     * arriving after `unbindService()` can never complete a newer binding's signal, corrupt an
+     * active socket, or leak a `BIND_AUTO_CREATE` hold while backgrounded.
+     */
+    internal class ServiceBindController(
+        private val bindFn: (ServiceConnection) -> Boolean,
+        private val unbindFn: (ServiceConnection) -> Unit,
+        private val onDisconnected: () -> Unit,
+        private val onBindingDiedWhileActive: () -> Unit,
+    ) {
+        private val lock = Any()
+        private var bound: Boolean = false
+        private var bindGeneration: Long = 0L
+        private var activeConnection: ServiceConnection? = null
+        private var connectedSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
-    private val serviceConnection: ServiceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            serviceConnectedSignal.complete(Unit)
-        }
+        fun isBound(): Boolean = synchronized(lock) { bound }
 
-        override fun onServiceDisconnected(name: ComponentName?) {
-            disconnectSocket()
-            notifyVpnProcessDisconnected()
-        }
+        fun currentBindGeneration(): Long = synchronized(lock) { bindGeneration }
 
-        override fun onBindingDied(name: ComponentName?) {
-            disconnectSocket()
-            notifyVpnProcessDisconnected()
-            if (bound.compareAndSet(true, false)) {
-                runCatching { appContext.unbindService(this) }
+        fun currentConnectedSignal(): CompletableDeferred<Unit> = synchronized(lock) { connectedSignal }
+
+        fun ensureBound(canBind: () -> Boolean): Boolean {
+            val conn: ServiceConnection
+            val gen: Long
+            synchronized(lock) {
+                if (bound) return true
+                if (!canBind()) return false
+                gen = ++bindGeneration
+                val signal = CompletableDeferred<Unit>()
+                conn = object : ServiceConnection {
+                    override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                        var staleToUnbind: ServiceConnection? = null
+                        synchronized(lock) {
+                            if (activeConnection === this && bindGeneration == gen && bound && canBind()) {
+                                signal.complete(Unit)
+                            } else if (activeConnection === this) {
+                                bound = false
+                                activeConnection = null
+                                bindGeneration++
+                                connectedSignal.complete(Unit)
+                                staleToUnbind = this
+                            }
+                        }
+                        if (staleToUnbind != null) {
+                            runCatching { unbindFn(staleToUnbind) }
+                        }
+                    }
+
+                    override fun onServiceDisconnected(name: ComponentName?) {
+                        val isCurrent = synchronized(lock) {
+                            activeConnection === this && bindGeneration == gen && bound
+                        }
+                        if (isCurrent) {
+                            onDisconnected()
+                        }
+                    }
+
+                    override fun onBindingDied(name: ComponentName?) {
+                        var connToUnbind: ServiceConnection? = null
+                        val shouldNotifyDisconnected: Boolean
+                        val shouldRebind: Boolean
+                        synchronized(lock) {
+                            if (activeConnection === this && bindGeneration == gen && bound) {
+                                bound = false
+                                activeConnection = null
+                                bindGeneration++
+                                connToUnbind = this
+                                connectedSignal.complete(Unit)
+                                shouldNotifyDisconnected = true
+                                shouldRebind = canBind()
+                            } else {
+                                shouldNotifyDisconnected = false
+                                shouldRebind = false
+                            }
+                        }
+                        if (shouldNotifyDisconnected) {
+                            onDisconnected()
+                        }
+                        if (connToUnbind != null) {
+                            runCatching { unbindFn(connToUnbind) }
+                        }
+                        if (shouldRebind) {
+                            onBindingDiedWhileActive()
+                        }
+                    }
+                }
+                activeConnection = conn
+                connectedSignal = signal
+                bound = true
             }
+
+            val ok = try {
+                bindFn(conn)
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) {
+                synchronized(lock) {
+                    if (activeConnection === conn && bindGeneration == gen) {
+                        bound = false
+                        activeConnection = null
+                        bindGeneration++
+                        connectedSignal.complete(Unit)
+                    }
+                }
+                runCatching { unbindFn(conn) }
+                return false
+            }
+
+            // Guard against pauseForBackground()/close() racing while bindFn(conn) was in flight.
+            var shouldUnbindStale = false
+            synchronized(lock) {
+                if (activeConnection !== conn || bindGeneration != gen) {
+                    shouldUnbindStale = true
+                } else if (!canBind()) {
+                    bound = false
+                    activeConnection = null
+                    bindGeneration++
+                    connectedSignal.complete(Unit)
+                    shouldUnbindStale = true
+                }
+            }
+            if (shouldUnbindStale) {
+                runCatching { unbindFn(conn) }
+                return false
+            }
+            return true
+        }
+
+        fun unbind(): Boolean {
+            val connToUnbind: ServiceConnection?
+            synchronized(lock) {
+                if (!bound) return false
+                bound = false
+                connToUnbind = activeConnection
+                activeConnection = null
+                bindGeneration++
+                connectedSignal.complete(Unit)
+            }
+            if (connToUnbind != null) {
+                runCatching { unbindFn(connToUnbind) }
+                return true
+            }
+            return false
+        }
+    }
+
+    private val bindController = ServiceBindController(
+        bindFn = { conn ->
+            val intent = Intent(appContext, PrismeVpnService::class.java).apply {
+                action = PrismeVpnService.ACTION_BIND_IPC
+            }
+            try {
+                appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            } catch (t: Throwable) {
+                Log.e(TAG, "bindService(ACTION_BIND_IPC) failed", t)
+                false
+            }
+        },
+        unbindFn = { conn ->
+            appContext.unbindService(conn)
+        },
+        onDisconnected = {
+            disconnectSocket()
+            notifyVpnProcessDisconnected()
+        },
+        onBindingDiedWhileActive = {
             if (!closed.get() && !paused.get()) {
                 bindVpnService()
             }
-        }
-    }
+        },
+    )
 
     private fun notifyVpnProcessDisconnected() {
         if (closed.get() || paused.get()) return
@@ -128,44 +281,43 @@ class VpnIpcClient(
     }
 
     private fun bindVpnService() {
-        val intent = Intent(appContext, PrismeVpnService::class.java).apply {
-            action = PrismeVpnService.ACTION_BIND_IPC
-        }
-        try {
-            val ok = appContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-            bound.set(ok)
-        } catch (t: Throwable) {
-            Log.e(TAG, "bindService(ACTION_BIND_IPC) failed", t)
-        }
+        bindController.ensureBound(canBind = { !closed.get() && !paused.get() })
+    }
+
+    private suspend fun awaitServiceBound(timeoutMs: Long) {
+        if (closed.get() || paused.get()) return
+        val signal = bindController.currentConnectedSignal()
+        runCatching { withTimeout(timeoutMs) { signal.await() } }
     }
 
     fun start() {
         bindVpnService()
 
         clientScope.launch {
-            runCatching { withTimeout(3_000L) { serviceConnectedSignal.await() } }
+            awaitServiceBound(SERVICE_CONNECT_TIMEOUT_MS)
             connectionLoop()
         }
     }
 
     /**
-     * Releases the LocalSocket while the UI Activity is backgrounded so Android Cached App
-     * Freezer cannot freeze an active socket reader and `:vpn` can trim background memory.
+     * Releases the LocalSocket and unbinds `ACTION_BIND_IPC` while the UI Activity is backgrounded
+     * so Android Cached App Freezer cannot freeze an active socket reader, `:vpn` can trim memory
+     * while VPN is active, and `:vpn` is free to exit cleanly when VPN is OFF.
      */
     fun pauseForBackground() {
         if (closed.get()) return
         synchronized(pauseLock) {
             if (paused.getAndSet(true)) return
-            if (resumeSignal.isCompleted) {
-                resumeSignal = CompletableDeferred()
-            }
+            resumeSignal = CompletableDeferred()
         }
         disconnectSocket()
+        bindController.unbind()
         failAllPendingCtl("UI process paused in background")
     }
 
     /**
-     * Re-enables the LocalSocket reconnect loop when the UI Activity returns to foreground.
+     * Re-binds `ACTION_BIND_IPC` and re-enables the LocalSocket reconnect loop when the UI
+     * Activity returns to foreground.
      */
     fun resumeFromBackground() {
         if (closed.get()) return
@@ -176,12 +328,14 @@ class VpnIpcClient(
             sig = resumeSignal
         }
         if (wasPaused) {
-            if (!bound.get()) {
+            if (!bindController.isBound()) {
                 bindVpnService()
             }
             sig.complete(Unit)
         }
     }
+
+    internal fun isBound(): Boolean = bindController.isBound()
 
     private suspend fun connectionLoop() {
         var backoffMs = INITIAL_BACKOFF_MS
@@ -194,11 +348,19 @@ class VpnIpcClient(
                     runCatching { sig.await() }
                 }
                 backoffMs = INITIAL_BACKOFF_MS
+                if (!closed.get() && !paused.get()) {
+                    if (!bindController.isBound()) {
+                        bindVpnService()
+                    }
+                    awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                }
                 continue
             }
 
-            if (!bound.get()) {
+            if (!bindController.isBound()) {
                 bindVpnService()
+                awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                if (closed.get() || paused.get()) continue
             }
 
             var socket: LocalSocket? = null
@@ -553,9 +715,7 @@ class VpnIpcClient(
         }
         disconnectSocket()
         failAllPendingCtl("IPC client closed")
-        if (bound.compareAndSet(true, false)) {
-            runCatching { appContext.unbindService(serviceConnection) }
-        }
+        bindController.unbind()
         clientScope.cancel()
     }
 
@@ -564,5 +724,7 @@ class VpnIpcClient(
         private const val INITIAL_BACKOFF_MS = 80L
         private const val MAX_BACKOFF_MS = 2_000L
         private const val STABLE_CONNECTION_MS = 3_000L
+        private const val SERVICE_CONNECT_TIMEOUT_MS = 3_000L
+        private const val SERVICE_REBIND_WAIT_MS = 1_500L
     }
 }
