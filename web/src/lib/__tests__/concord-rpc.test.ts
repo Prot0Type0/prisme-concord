@@ -567,17 +567,35 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
 
     const w = (globalThis as unknown as { window: Window }).window
     let exportedPayload = ''
+    let cancelNextPick = false
     w.PrismeConcordBridge = {
       ...w.PrismeConcordBridge,
       exportPreferencesJson: (jsonText: string) => {
         exportedPayload = jsonText
         return JSON.stringify({ ok: true, path: 'Downloads/prisme-concord-preferences.json' })
       },
+      pickPreferencesJson: (reqId: string) => {
+        if (cancelNextPick) {
+          w.__prismeBridgeCallback?.(reqId, false, JSON.stringify({ error: 'Selection cancelled' }))
+        } else {
+          w.__prismeBridgeCallback?.(
+            reqId,
+            true,
+            JSON.stringify({ jsonText: '{"schemaVersion":1,"language":"zh-CN"}', displayName: 'prefs.json' })
+          )
+        }
+      },
     }
     const nativeClient = new ConcordRpcClient()
     const exportRes = nativeClient.exportPreferencesJson('{"schemaVersion":1}')
     expect(exportRes).toEqual({ ok: true, path: 'Downloads/prisme-concord-preferences.json' })
     expect(exportedPayload).toBe('{"schemaVersion":1}')
+
+    const pickedJson = await nativeClient.pickNativePreferencesJson()
+    expect(pickedJson).toBe('{"schemaVersion":1,"language":"zh-CN"}')
+    cancelNextPick = true
+    const cancelledJson = await nativeClient.pickNativePreferencesJson()
+    expect(cancelledJson).toBeNull()
 
     // Demo mode checks (no native bridge)
     w.PrismeConcordBridge = undefined

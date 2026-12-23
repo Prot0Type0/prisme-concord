@@ -145,7 +145,6 @@ export function applyOpticalSurfaceVars(
   if (typeof document === 'undefined' || !document.body) return
   const body = document.body
   const tintAlpha = Math.max(0.18, Math.min(0.92, prefs.glassTint / 100))
-  const wallpaperPanelAlpha = Math.max(0.55, tintAlpha)
   const elevatedAlpha = Math.min(0.95, tintAlpha + 0.14)
   const subpanelAlpha = isDark
     ? Math.max(0.04, tintAlpha * 0.22)
@@ -153,7 +152,6 @@ export function applyOpticalSurfaceVars(
   const blurPx = Math.round(Math.max(0, Math.min(12, prefs.glassBlur)) * 2)
   const wallpaperOpacity = Math.max(0, Math.min(1, prefs.backdropIntensity / 100))
   const scrimTop = 0.06 + (1 - wallpaperOpacity) * 0.14
-  const scrimTopWallpaper = Math.max(0.18, scrimTop)
   const scrimMid = 0.10 + (1 - wallpaperOpacity) * 0.16
   const scrimBottom = 0.18 + (1 - wallpaperOpacity) * 0.22
 
@@ -162,12 +160,6 @@ export function applyOpticalSurfaceVars(
     isDark
       ? `rgba(18, 23, 33, ${tintAlpha.toFixed(2)})`
       : `rgba(255, 251, 244, ${tintAlpha.toFixed(2)})`
-  )
-  body.style.setProperty(
-    '--prisme-bg-panel-wallpaper',
-    isDark
-      ? `rgba(18, 23, 33, ${wallpaperPanelAlpha.toFixed(2)})`
-      : `rgba(255, 251, 244, ${wallpaperPanelAlpha.toFixed(2)})`
   )
   body.style.setProperty(
     '--prisme-bg-elevated',
@@ -183,7 +175,6 @@ export function applyOpticalSurfaceVars(
   body.style.setProperty('--prisme-backdrop-strength', wallpaperOpacity.toFixed(2))
   body.style.setProperty('--prisme-wallpaper-opacity', wallpaperOpacity.toFixed(2))
   body.style.setProperty('--prisme-scrim-top', scrimTop.toFixed(2))
-  body.style.setProperty('--prisme-scrim-top-wallpaper', scrimTopWallpaper.toFixed(2))
   body.style.setProperty('--prisme-scrim-mid', scrimMid.toFixed(2))
   body.style.setProperty('--prisme-scrim-bottom', scrimBottom.toFixed(2))
   body.dataset.blurZero = blurPx === 0 ? 'true' : 'false'

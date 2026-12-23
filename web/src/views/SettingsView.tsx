@@ -23,7 +23,6 @@ import {
   Upload,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
@@ -33,10 +32,10 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
-import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { GlassToggle } from '@/components/GlassToggle'
 import { ScrollSafeSlider } from '@/components/ScrollSafeSlider'
 import { concordRpc, isPublicHttpUrl, validateAiBaseUrl } from '@/lib/concord-rpc'
@@ -139,6 +138,7 @@ interface SettingsViewProps {
   onRefreshMemory: () => void
   onExportPreferences: () => void
   onImportPreferences: (jsonText: string) => void
+  onPickNativePreferencesJson?: () => Promise<void>
   onImportPackZipFile: (file: File) => Promise<void>
   onPickNativePackZip: () => Promise<void>
   onActivatePack: (packId: string | null) => void
@@ -182,6 +182,7 @@ export const SettingsView = memo(function SettingsView({
   onRefreshMemory,
   onExportPreferences,
   onImportPreferences,
+  onPickNativePreferencesJson,
   onImportPackZipFile,
   onPickNativePackZip,
   onActivatePack,
@@ -700,8 +701,7 @@ export const SettingsView = memo(function SettingsView({
       {category === 'general' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
           <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
-            {/* One label only: the popover's own label doubles as the card heading */}
-            <GlassPopoverSelect
+            <GlassSelect
               label={t('settings.general.langTitle')}
               className="w-full"
               value={langPref}
@@ -751,7 +751,13 @@ export const SettingsView = memo(function SettingsView({
                 <GlassPillButton
                   size="md"
                   icon={<Upload className="size-4" />}
-                  onClick={() => jsonInputRef.current?.click()}
+                  onClick={() => {
+                    if (onPickNativePreferencesJson) {
+                      void onPickNativePreferencesJson()
+                    } else {
+                      jsonInputRef.current?.click()
+                    }
+                  }}
                 >
                   {t('settings.general.importJson')}
                 </GlassPillButton>
@@ -778,7 +784,7 @@ export const SettingsView = memo(function SettingsView({
           <section data-delay-settings-card="" className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
             <h2 className="text-base font-semibold">{t('settings.general.delayTitle')}</h2>
 
-            <GlassPopoverSelect
+            <GlassSelect
               label={t('settings.general.delayPreset')}
               className="w-full"
               value={delayPresetSelectValue}
@@ -984,7 +990,7 @@ export const SettingsView = memo(function SettingsView({
 
                     {fetchedModels.length > 0 && (
                       <div data-ai-model-select-wrap="">
-                        <GlassPopoverSelect
+                        <GlassSelect
                           label={t('settings.ai.modelSelectLabel')}
                           className="w-full"
                           value={
@@ -1271,32 +1277,22 @@ export const SettingsView = memo(function SettingsView({
                 <Shield className="size-4" style={{ color: accentHex }} />
                 {t('settings.vpn.routingTitle')}
               </h2>
-              <div
-                role="group"
-                aria-label={t('settings.vpn.routingTitle')}
-                data-settings-bypass-mode=""
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                {(
-                  [
-                    { value: 'blacklist' as BypassMode, label: t('profiles.blacklistAction') },
-                    { value: 'whitelist' as BypassMode, label: t('profiles.whitelistAction') },
-                  ]
-                ).map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={vpnSettings.bypassMode === opt.value}
-                    onClick={() => {
-                      if (vpnSettings.bypassMode !== opt.value) {
-                        void commitVpnSettings({ bypassMode: opt.value })
-                      }
-                    }}
-                    className="prisme-chip !min-h-[44px] !px-3.5"
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div data-settings-bypass-mode="" className="w-fit max-w-full">
+                <GlassTabs<BypassMode>
+                  aria-label={t('settings.vpn.routingTitle')}
+                  size="md"
+                  className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
+                  value={vpnSettings.bypassMode}
+                  onValueChange={(v) => {
+                    if (v && v !== vpnSettings.bypassMode) {
+                      void commitVpnSettings({ bypassMode: v })
+                    }
+                  }}
+                  options={[
+                    { value: 'blacklist', label: t('profiles.blacklistAction') },
+                    { value: 'whitelist', label: t('profiles.whitelistAction') },
+                  ]}
+                />
               </div>
 
               {vpnSettings.bypassMode === 'whitelist' && bypassCount === 0 && (
@@ -1324,7 +1320,7 @@ export const SettingsView = memo(function SettingsView({
               )}
             </div>
 
-            <GlassPopoverSelect
+            <GlassSelect
               label={t('settings.vpn.mtuLabel')}
               className="w-full"
               value={String(vpnSettings.mtu)}
@@ -1364,7 +1360,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
 
             <div className="flex flex-col gap-2.5 border-t border-[var(--prisme-border)] pt-4">
-              <GlassPopoverSelect
+              <GlassSelect
                 label={t('settings.vpn.mixedPort')}
                 className="w-full"
                 value={
@@ -1443,80 +1439,75 @@ export const SettingsView = memo(function SettingsView({
               {t('settings.vpn.maintTitle')}
             </h2>
 
-            {/* Expert maintenance as tappable rows with a one-line plain-language hint each */}
-            <div className="flex flex-col gap-2">
-              {(
-                [
-                  {
-                    key: 'dns' as MaintenanceKey,
-                    label: t('settings.vpn.clearDns'),
-                    hint: helpCopy.dns,
-                    icon: Eraser,
-                    busyLabel: undefined,
-                    doneLabel: undefined,
-                    action: onClearDnsCache,
-                  },
-                  {
-                    key: 'fakeIp' as MaintenanceKey,
-                    label: t('settings.vpn.flushFakeIp'),
-                    hint: helpCopy.fakeIp,
-                    icon: RefreshCw,
-                    busyLabel: undefined,
-                    doneLabel: undefined,
-                    action: onFlushFakeIp,
-                  },
-                  {
-                    key: 'geo' as MaintenanceKey,
-                    label: t('settings.vpn.updateGeo'),
-                    hint: helpCopy.geo,
-                    icon: Globe,
-                    busyLabel: t('settings.vpn.updatingGeo'),
-                    doneLabel: t('settings.vpn.updatedGeo'),
-                    action: onUpdateGeoDb,
-                  },
-                ]
-              ).map((row) => {
-                const state = maintenance[row.key]
-                const Icon = row.icon
-                return (
-                  <button
-                    key={row.key}
-                    type="button"
-                    data-maintenance-action={row.key}
-                    data-maintenance-state={state}
-                    aria-busy={state === 'busy'}
-                    disabled={state === 'busy'}
-                    onClick={() => void runMaintenance(row.key, row.action)}
-                    className="bento-subpanel flex min-h-[56px] w-full cursor-pointer items-center gap-3 rounded-[var(--r-tile)] px-3.5 py-2.5 text-left transition-[transform,background-color] duration-150 hover:bg-black/[0.03] active:scale-[0.99] disabled:cursor-wait dark:hover:bg-white/[0.05]"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="grid size-9 shrink-0 place-items-center rounded-full"
-                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                    >
-                      {state === 'busy' ? (
-                        <Loader2 className="size-4 animate-spin" />
-                      ) : state === 'done' ? (
-                        <Check className="size-4" />
-                      ) : (
-                        <Icon className="size-4" />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-medium text-[var(--prisme-ink)]">
-                        {state === 'busy' && row.busyLabel
-                          ? row.busyLabel
-                          : state === 'done' && row.doneLabel
-                            ? row.doneLabel
-                            : row.label}
-                      </span>
-                      <span className="block text-[11px] leading-snug text-[var(--prisme-ink-muted)]">
-                        {row.hint}
-                      </span>
-                    </span>
-                  </button>
-                )
-              })}
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <GlassPillButton
+                  size="lg"
+                  data-maintenance-action="dns"
+                  data-maintenance-state={maintenance.dns}
+                  disabled={maintenance.dns === 'busy'}
+                  icon={
+                    maintenance.dns === 'busy' ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : maintenance.dns === 'done' ? (
+                      <Check className="size-4" />
+                    ) : (
+                      <Eraser className="size-4" />
+                    )
+                  }
+                  onClick={() => void runMaintenance('dns', onClearDnsCache)}
+                >
+                  {t('settings.vpn.clearDns')}
+                </GlassPillButton>
+
+                <GlassPillButton
+                  size="lg"
+                  data-maintenance-action="fakeIp"
+                  data-maintenance-state={maintenance.fakeIp}
+                  disabled={maintenance.fakeIp === 'busy'}
+                  icon={
+                    maintenance.fakeIp === 'busy' ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : maintenance.fakeIp === 'done' ? (
+                      <Check className="size-4" />
+                    ) : (
+                      <RefreshCw className="size-4" />
+                    )
+                  }
+                  onClick={() => void runMaintenance('fakeIp', onFlushFakeIp)}
+                >
+                  {t('settings.vpn.flushFakeIp')}
+                </GlassPillButton>
+
+                <GlassActionButton
+                  size="lg"
+                  material="tinted"
+                  resetAfter={1800}
+                  icon={<Globe className="size-4" />}
+                  data-maintenance-action="geo"
+                  pendingLabel={t('settings.vpn.updatingGeo')}
+                  successLabel={t('settings.vpn.updatedGeo')}
+                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                  onAction={onUpdateGeoDb}
+                >
+                  {t('settings.vpn.updateGeo')}
+                </GlassActionButton>
+              </div>
+
+              <div className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
+                <p>
+                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.clearDns')}:</strong>{' '}
+                  {helpCopy.dns}
+                </p>
+                <p>
+                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.flushFakeIp')}:</strong>{' '}
+                  {helpCopy.fakeIp}
+                </p>
+                <p>
+                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.updateGeo')}:</strong>{' '}
+                  {helpCopy.geo}
+                </p>
+              </div>
             </div>
           </section>
         </div>
@@ -1531,7 +1522,7 @@ export const SettingsView = memo(function SettingsView({
               {t('settings.core.runtimeTitle')}
             </h2>
 
-            <GlassPopoverSelect
+            <GlassSelect
               label={t('settings.core.logLevel')}
               className="w-full"
               value={vpnSettings.logLevel}
@@ -1547,7 +1538,7 @@ export const SettingsView = memo(function SettingsView({
               ]}
             />
 
-            <GlassPopoverSelect
+            <GlassSelect
               label={t('settings.core.findProcess')}
               className="w-full"
               value={vpnSettings.findProcessMode}
@@ -1638,7 +1629,7 @@ export const SettingsView = memo(function SettingsView({
             )}
 
             <div className="flex flex-col gap-1.5">
-              <GlassPopoverSelect
+              <GlassSelect
                 label={stripRpcSuffix(t('settings.core.pressureLabel'))}
                 className="w-full"
                 value={pressureLevel}
@@ -1877,21 +1868,23 @@ export const SettingsView = memo(function SettingsView({
               </h2>
 
               <div className="flex flex-wrap items-center gap-3">
-                <GlassButton
+                <GlassActionButton
                   size="lg"
                   material={importingPack ? 'clear' : 'tinted'}
+                  resetAfter={1800}
                   disabled={importingPack}
-                  icon={importingPack ? <Loader2 className="animate-spin" /> : <Upload />}
-                  iconPosition="start"
-                  className={`transition-transform duration-150 active:scale-[0.97] ${
+                  icon={<Upload className="size-4" />}
+                  pendingLabel={t('studio.importing')}
+                  successLabel={t('studio.ready')}
+                  className={
                     importingPack
-                      ? '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
+                      ? '!text-[var(--prisme-ink-subtle)]'
                       : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                  }`}
-                  onClick={() => void handleImportPack()}
+                  }
+                  onAction={handleImportPack}
                 >
-                  {importingPack ? t('studio.importing') : t('studio.importPack')}
-                </GlassButton>
+                  {t('studio.importPack')}
+                </GlassActionButton>
 
                 <input
                   ref={zipInputRef}

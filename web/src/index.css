@@ -14,9 +14,8 @@
   --r-tile: 16px;
   --r-inset: 12px;
   --prisme-bg: #efe8dc;
-  --prisme-bg-elevated: rgba(248, 244, 236, 0.78);
-  --prisme-bg-panel: rgba(255, 251, 244, 0.66);
-  --prisme-bg-panel-wallpaper: rgba(255, 251, 244, 0.66);
+  --prisme-bg-elevated: rgba(248, 244, 236, 0.76);
+  --prisme-bg-panel: rgba(255, 251, 244, 0.62);
   --prisme-bg-subpanel: rgba(255, 255, 255, 0.42);
   --prisme-panel-blur: 6px;
   --prisme-border: rgba(45, 36, 26, 0.12);
@@ -40,10 +39,9 @@
 :root.dark {
   color-scheme: dark;
   --prisme-bg: #0b0e14;
-  --prisme-bg-elevated: rgba(14, 18, 27, 0.78);
-  --prisme-bg-panel: rgba(18, 23, 33, 0.64);
-  --prisme-bg-panel-wallpaper: rgba(18, 23, 33, 0.64);
-  --prisme-bg-subpanel: rgba(255, 255, 255, 0.065);
+  --prisme-bg-elevated: rgba(14, 18, 27, 0.76);
+  --prisme-bg-panel: rgba(18, 23, 33, 0.62);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.08);
   --prisme-panel-blur: 6px;
   --prisme-border: rgba(240, 234, 224, 0.1);
   --prisme-border-strong: rgba(240, 234, 224, 0.18);
@@ -123,18 +121,6 @@ body {
   backdrop-filter: blur(var(--prisme-panel-blur, 6px));
   -webkit-backdrop-filter: blur(var(--prisme-panel-blur, 6px));
   contain: layout style;
-}
-
-body[data-wallpaper='on'] {
-  --prisme-scrim-top: var(--prisme-scrim-top-wallpaper, 0.18);
-}
-
-body[data-wallpaper='on'] .bento-panel {
-  background: var(--prisme-bg-panel-wallpaper, rgba(255, 251, 244, 0.62));
-}
-
-:root.dark body[data-wallpaper='on'] .bento-panel {
-  background: var(--prisme-bg-panel-wallpaper, rgba(18, 23, 33, 0.62));
 }
 
 body[data-blur-zero='true'] .bento-panel,

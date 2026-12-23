@@ -1939,6 +1939,24 @@ export class ConcordRpcClient {
     }
   }
 
+  async pickNativePreferencesJson(): Promise<string | null> {
+    const bridge = window.PrismeConcordBridge
+    if (!bridge?.pickPreferencesJson) return null
+    try {
+      const res = await this.callBridgeAsync<{ jsonText?: string; displayName?: string }>(
+        (reqId) => {
+          bridge.pickPreferencesJson!(reqId)
+        },
+        120_000
+      )
+      return typeof res?.jsonText === 'string' && res.jsonText.trim().length > 0 ? res.jsonText : null
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (/cancel/i.test(msg)) return null
+      throw err
+    }
+  }
+
   openCaCertificateSettings(): { ok: boolean; error?: string } {
     const bridge = window.PrismeConcordBridge
     if (bridge?.openCaCertificateSettings) {

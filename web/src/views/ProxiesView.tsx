@@ -832,7 +832,7 @@ export const ProxiesView = memo(function ProxiesView({
       {activeGroup && !canSelectInActiveGroup && (
         <div
           data-proxies-auto-group-banner=""
-          className="bento-tile flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs text-[var(--prisme-ink-muted)]"
+          className="bento-panel flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] px-3.5 py-2 text-xs text-[var(--prisme-ink-muted)]"
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <Info className="size-3.5 shrink-0" style={{ color: accentHex }} />
@@ -850,7 +850,7 @@ export const ProxiesView = memo(function ProxiesView({
         </div>
       )}
 
-      {/* Node Cards: High-Density Multi-Column Zero-Blur `.bento-tile` Grid OR Detailed List */}
+      {/* Node Cards: High-Density Multi-Column Frosted Glass `.bento-panel` Grid OR Detailed List */}
       {filteredMembers.length === 0 ? (
         <div className="bento-panel rounded-[var(--r-panel)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
           {t('proxies.empty')}
@@ -877,7 +877,7 @@ export const ProxiesView = memo(function ProxiesView({
               <div
                 key={nodeName}
                 data-proxy-card="compact"
-                className="bento-tile group prisme-cv-proxy relative flex min-h-[58px] select-none flex-col justify-between px-2.5 py-2 transition-[transform,border-color,background-color] duration-150 active:scale-[0.97]"
+                className="bento-panel group prisme-cv-proxy relative flex min-h-[58px] select-none flex-col justify-between rounded-[var(--r-tile)] px-2.5 py-2 transition-[transform,border-color,background-color] duration-150 active:scale-[0.97]"
                 style={
                   isSelected
                     ? {
@@ -1047,7 +1047,7 @@ export const ProxiesView = memo(function ProxiesView({
               <div
                 key={nodeName}
                 data-proxy-card="list"
-                className="bento-tile prisme-cv-proxy flex items-center justify-between gap-2.5 px-3.5 py-2.5 transition-[transform,border-color,background-color] duration-150 active:scale-[0.97]"
+                className="bento-panel prisme-cv-proxy flex items-center justify-between gap-2.5 rounded-[var(--r-tile)] px-3.5 py-2.5 transition-[transform,border-color,background-color] duration-150 active:scale-[0.97]"
                 style={
                   isSelected
                     ? {

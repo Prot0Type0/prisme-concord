@@ -25,7 +25,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
+import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -1375,48 +1375,49 @@ export const OverviewView = memo(function OverviewView({
 
                 <div className="pt-0.5">
                   {needsProfile ? (
-                    <GlassButton
+                    <GlassActionButton
                       size="sm"
                       material="tinted"
+                      resetAfter={900}
+                      icon={<FolderPlus className="size-3.5" />}
                       data-overview-add-profile-cta=""
-                      className="w-full bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                      onClick={() => onOpenProfiles?.()}
+                      className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                      onAction={() => onOpenProfiles?.()}
                     >
-                      <span className="inline-flex items-center gap-1.5">
-                        <FolderPlus className="size-3.5" />
-                        <span className="truncate">{t('overview.addProfileToStart')}</span>
-                      </span>
-                    </GlassButton>
+                      {t('overview.addProfileToStart')}
+                    </GlassActionButton>
                   ) : (
-                    <GlassButton
+                    <GlassActionButton
                       size="sm"
                       material={isBusy ? 'clear' : 'tinted'}
+                      resetKey={vpn.state}
+                      resetAfter={900}
                       disabled={isBusy}
+                      icon={
+                        isBusy ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Power className="size-3.5" />
+                        )
+                      }
+                      pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
+                      successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
                       data-overview-vpn-cta={vpn.state}
-                      className={`w-full ${
+                      className={
                         isBusy
                           ? ''
                           : isConnected
                             ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
                             : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                      }`}
-                      onClick={() => void onToggleVpn()}
+                      }
+                      onAction={onToggleVpn}
                     >
-                      <span className="inline-flex items-center gap-1.5">
-                        {isBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Power className="size-3.5" />
-                        )}
-                        <span>
-                          {vpn.state === 'STARTING'
-                            ? t('vpn.starting')
-                            : vpn.state === 'STOPPING'
-                              ? t('vpn.stopping')
-                              : compactActionLabel}
-                        </span>
-                      </span>
-                    </GlassButton>
+                      {vpn.state === 'STARTING'
+                        ? t('vpn.starting')
+                        : vpn.state === 'STOPPING'
+                          ? t('vpn.stopping')
+                          : compactActionLabel}
+                    </GlassActionButton>
                   )}
                 </div>
 
@@ -1506,64 +1507,65 @@ export const OverviewView = memo(function OverviewView({
                     </button>
                   </div>
 
-                  <div className="pt-0.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
                     {needsProfile ? (
-                      <GlassButton
+                      <GlassActionButton
                         size="lg"
                         material="tinted"
+                        resetAfter={900}
+                        icon={<FolderPlus className="size-4" />}
                         data-overview-add-profile-cta=""
-                        className="w-full bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] min-[720px]:w-auto min-[720px]:min-w-[200px]"
-                        onClick={() => onOpenProfiles?.()}
+                        className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                        onAction={() => onOpenProfiles?.()}
                       >
-                        <span className="inline-flex items-center gap-2">
-                          <FolderPlus className="size-4" />
-                          <span>{t('overview.addProfileToStart')}</span>
-                        </span>
-                      </GlassButton>
+                        {t('overview.addProfileToStart')}
+                      </GlassActionButton>
                     ) : (
-                      <GlassButton
+                      <GlassActionButton
                         size="lg"
                         material={isBusy ? 'clear' : 'tinted'}
+                        resetKey={vpn.state}
+                        resetAfter={900}
                         disabled={isBusy}
+                        icon={
+                          isBusy ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <Power className="size-4" />
+                          )
+                        }
+                        pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
+                        successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
                         data-overview-vpn-cta={vpn.state}
-                        className={`w-full min-[720px]:w-auto min-[720px]:min-w-[200px] ${
+                        className={
                           isBusy
                             ? ''
                             : isConnected
                               ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
                               : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                        }`}
-                        onClick={() => void onToggleVpn()}
+                        }
+                        onAction={onToggleVpn}
                       >
-                        <span className="inline-flex items-center gap-2">
-                          {isBusy ? (
-                            <Loader2 className="size-4 animate-spin" />
-                          ) : (
-                            <Power className="size-4" />
-                          )}
-                          <span>
-                            {vpn.state === 'STARTING'
-                              ? t('vpn.starting')
-                              : vpn.state === 'STOPPING'
-                                ? t('vpn.stopping')
-                                : isConnected
-                                  ? t('vpn.disconnect')
-                                  : t('vpn.connect')}
-                          </span>
-                        </span>
-                      </GlassButton>
+                        {vpn.state === 'STARTING'
+                          ? t('vpn.starting')
+                          : vpn.state === 'STOPPING'
+                            ? t('vpn.stopping')
+                            : isConnected
+                              ? t('vpn.disconnect')
+                              : t('vpn.connect')}
+                      </GlassActionButton>
                     )}
-                  </div>
 
-                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-subtle)]">
-                    <Shield className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span>
-                      TUN{' '}
-                      <span className="font-mono font-medium text-[var(--prisme-ink-muted)]">
-                        {tunMtu}
-                      </span>{' '}
-                      MTU
-                    </span>
+                    <div className="flex items-center gap-1.5 text-xs text-[var(--prisme-ink-subtle)]">
+                      <Shield className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                      <span>
+                        TUN{' '}
+                        <span className="font-mono font-medium text-[var(--prisme-ink-muted)]">
+                          {tunMtu}
+                        </span>{' '}
+                        MTU
+                      </span>
+                    </div>
                   </div>
                 </div>
 

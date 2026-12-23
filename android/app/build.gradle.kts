@@ -17,8 +17,8 @@ android {
         applicationId = "dev.prisme.concord"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.3.0"
+        versionCode = 13
+        versionName = "0.3.1"
 
         val githubRepoProp = providers.gradleProperty("prismeGithubRepo")
             .orElse("Prot0Type0/prisme-concord")

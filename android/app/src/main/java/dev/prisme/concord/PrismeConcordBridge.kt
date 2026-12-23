@@ -52,6 +52,7 @@ class PrismeConcordBridge(
         fun requestStartVpnWithPermission()
         fun requestPickProfileFile(reqId: String)
         fun requestPickPackZip(reqId: String)
+        fun requestPickPreferencesJson(reqId: String)
         fun applySystemBarStyle(isDark: Boolean)
         fun openSystemIntent(intent: Intent): Boolean
         fun isForeground(): Boolean
@@ -910,6 +911,18 @@ class PrismeConcordBridge(
                 .put("ok", false)
                 .put("error", t.message ?: "Failed to export preferences")
                 .toString()
+        }
+    }
+
+    /**
+     * Opens Android's native SAF document picker to import a preferences JSON file.
+     */
+    @JavascriptInterface
+    fun pickPreferencesJson(reqId: String) {
+        mainHandler.post {
+            if (!destroyed) {
+                host.requestPickPreferencesJson(reqId)
+            }
         }
     }
 

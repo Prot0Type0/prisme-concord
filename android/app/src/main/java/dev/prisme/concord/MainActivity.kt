@@ -20,6 +20,7 @@ import android.util.Log
 import android.util.LruCache
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -62,6 +63,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingProfilePickReqId: String? = null
     private var pendingPackPickReqId: String? = null
+    private var pendingPrefsPickReqId: String? = null
+    private var pendingWebFileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var safPickerInFlight: Boolean = false
     private var vpnPrepareInFlight: Boolean = false
     private var notificationPermissionRequested: Boolean = false
@@ -252,6 +255,48 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }
     }
 
+    private val pickPrefsJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        safPickerInFlight = false
+        val reqId = pendingPrefsPickReqId
+        pendingPrefsPickReqId = null
+        if (reqId == null) return@registerForActivityResult
+        if (uri == null) {
+            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", "Selection cancelled"))
+            return@registerForActivityResult
+        }
+        val displayName = queryDisplayName(uri)
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val jsonText = readContentUriUtf8(uri, MAX_PREFS_IMPORT_BYTES)
+                val payload = JSONObject()
+                    .put("jsonText", jsonText)
+                    .apply {
+                        if (!displayName.isNullOrBlank()) {
+                            put("displayName", displayName)
+                        }
+                    }
+                bridge.completeAsyncCallback(reqId, true, payload)
+            } catch (t: Throwable) {
+                bridge.completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to read preferences JSON"),
+                )
+            }
+        }
+    }
+
+    private val webFileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        safPickerInFlight = false
+        val callback = pendingWebFileChooserCallback
+        pendingWebFileChooserCallback = null
+        callback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -349,7 +394,33 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             displayZoomControls = false
         }
 
-        view.webChromeClient = WebChromeClient()
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                if (filePathCallback == null) return false
+                if (safPickerInFlight) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
+                pendingWebFileChooserCallback?.onReceiveValue(null)
+                pendingWebFileChooserCallback = filePathCallback
+                safPickerInFlight = true
+                val mimeTypes = buildFileChooserMimeTypes(fileChooserParams?.acceptTypes)
+                return try {
+                    webFileChooserLauncher.launch(mimeTypes)
+                    true
+                } catch (t: Throwable) {
+                    Log.w(TAG, "WebView file chooser launch failed: ${t.message}")
+                    safPickerInFlight = false
+                    pendingWebFileChooserCallback = null
+                    filePathCallback.onReceiveValue(null)
+                    true
+                }
+            }
+        }
         view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView,
@@ -513,6 +584,9 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
     override fun onDestroy() {
         cancelPendingBackEvaluation()
+        pendingWebFileChooserCallback?.onReceiveValue(null)
+        pendingWebFileChooserCallback = null
+        safPickerInFlight = false
         val app = applicationContext as PrismeApp
         if (app.activeUiIpcClient === ipcClient) {
             app.activeUiIpcClient = null
@@ -670,6 +744,26 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }
     }
 
+    override fun requestPickPreferencesJson(reqId: String) {
+        if (safPickerInFlight) {
+            bridge.completeAsyncCallback(
+                reqId,
+                false,
+                JSONObject().put("error", "File picker is already open"),
+            )
+            return
+        }
+        safPickerInFlight = true
+        pendingPrefsPickReqId = reqId
+        try {
+            pickPrefsJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        } catch (t: Throwable) {
+            safPickerInFlight = false
+            pendingPrefsPickReqId = null
+            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open JSON file picker"))
+        }
+    }
+
     override fun applySystemBarStyle(isDark: Boolean) {
         val bgColor = if (isDark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
         window.decorView.setBackgroundColor(bgColor)
@@ -698,6 +792,30 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull()
+    }
+
+    private fun readContentUriUtf8(uri: Uri, maxBytes: Long): String {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to open selected file")
+        val out = ByteArrayOutputStream()
+        input.use { stream ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("Selected file exceeds ${maxBytes / (1024 * 1024)} MiB limit")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        val text = out.toString(Charsets.UTF_8.name()).removePrefix("\uFEFF").trim()
+        if (text.isEmpty()) {
+            throw IllegalArgumentException("Selected JSON file is empty")
+        }
+        return text
     }
 
     private fun cleanupStaleStagedProfileFiles(excludeFileName: String? = null) {
@@ -847,6 +965,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         private const val APP_DOMAIN = "localhost"
         private const val APP_ENTRY_URL = "https://localhost/index.html"
         private const val MAX_PROFILE_IMPORT_BYTES = 16L * 1024L * 1024L
+        private const val MAX_PREFS_IMPORT_BYTES = 2L * 1024L * 1024L
         private const val STALE_STAGED_FILE_AGE_MS = 10L * 60L * 1000L
         private const val BACK_EVAL_TIMEOUT_MS = 400L
         private const val MAX_DEEP_LINK_URL_CHARS = 2048
@@ -905,6 +1024,32 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 ch == '\u200E' || ch == '\u200F' ||
                 ch in '\u202A'..'\u202E' ||
                 ch in '\u2066'..'\u2069'
+        }
+
+        internal fun buildFileChooserMimeTypes(acceptTypes: Array<String>?): Array<String> {
+            val out = LinkedHashSet<String>()
+            acceptTypes?.forEach { raw ->
+                raw.split(',').forEach { entry ->
+                    val token = entry.trim().lowercase(Locale.US)
+                    if (token.contains('/') && !token.contains(' ')) {
+                        out.add(token)
+                    } else if (token == ".json") {
+                        out.add("application/json")
+                        out.add("text/plain")
+                    } else if (token == ".yaml" || token == ".yml") {
+                        out.add("text/yaml")
+                        out.add("application/x-yaml")
+                        out.add("text/plain")
+                    } else if (token == ".zip") {
+                        out.add("application/zip")
+                        out.add("application/x-zip-compressed")
+                    }
+                }
+            }
+            // Always include "*/*" so Android document providers that tag .json/.yaml as
+            // application/octet-stream never grey out valid user files.
+            out.add("*/*")
+            return out.toTypedArray()
         }
 
         internal fun parseInstallConfigDeepLink(rawUri: String?): InstallConfigDeepLink? {

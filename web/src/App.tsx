@@ -793,7 +793,7 @@ export function App() {
       if (typeof document !== 'undefined') {
         const overlays = Array.from(
           document.querySelectorAll<HTMLElement>(
-            '[role="dialog"]:not([hidden]):not([data-ending-style]), [role="alertdialog"]:not([hidden]):not([data-ending-style]), [data-glass-popover-menu]:not([hidden]):not([data-ending-style]), [data-chat-plus-popover]:not([hidden]):not([data-ending-style]), [data-chat-medallion-popover]:not([hidden]):not([data-ending-style])'
+            '[role="dialog"]:not([hidden]):not([data-ending-style]), [role="alertdialog"]:not([hidden]):not([data-ending-style]), [data-glass-popup]:not([hidden]):not([data-ending-style]), [data-glass-popover-menu]:not([hidden]):not([data-ending-style]), [data-chat-plus-popover]:not([hidden]):not([data-ending-style]), [data-chat-medallion-popover]:not([hidden]):not([data-ending-style])'
           )
         ).filter((el) => {
           if (el.closest('[hidden]')) return false
@@ -2081,6 +2081,20 @@ export function App() {
     [setLangPref, updatePrefs, handleUpdateVpnSettings, handleChangeHomeLayout]
   )
 
+  const handlePickNativePreferencesJson = useCallback(async () => {
+    try {
+      const jsonText = await concordRpc.pickNativePreferencesJson()
+      if (!jsonText) return
+      await handleImportPreferences(jsonText)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (/cancel/i.test(msg)) return
+      notifyError(tRef.current('toast.settingsInvalid'), {
+        description: msg || undefined,
+      })
+    }
+  }, [handleImportPreferences])
+
   const handleImportPackZipFile = useCallback(async (file: File) => {
     try {
       const parsed = await parseBrowserPackZip(file)
@@ -2722,6 +2736,9 @@ export function App() {
                 onRefreshMemory={handleRefreshMemory}
                 onExportPreferences={handleExportPreferences}
                 onImportPreferences={handleImportPreferences}
+                onPickNativePreferencesJson={
+                  concordRpc.isNative ? handlePickNativePreferencesJson : undefined
+                }
                 onImportPackZipFile={handleImportPackZipFile}
                 onPickNativePackZip={handlePickNativePackZip}
                 onActivatePack={handleActivatePack}

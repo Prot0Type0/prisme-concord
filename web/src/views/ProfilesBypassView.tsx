@@ -18,7 +18,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
+import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -27,6 +27,7 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassToggle } from '@/components/GlassToggle'
@@ -290,6 +291,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
       notifyError(t('errors.urlImportFailed'), {
         description: err instanceof Error ? err.message : String(err),
       })
+      throw err
     } finally {
       importingUrlRef.current = false
       if (mountedRef.current) setImportingUrl(false)
@@ -402,7 +404,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault()
-                    void handleImportUrl()
+                    void handleImportUrl().catch(() => {})
                   }
                 }}
                 clearable
@@ -419,34 +421,29 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <GlassButton
+          <div className="flex flex-wrap items-center gap-3">
+            <GlassActionButton
               size="lg"
               material={canImportUrl ? 'tinted' : 'clear'}
-              data-profiles-import-url=""
-              aria-busy={importingUrl}
+              resetAfter={1800}
               disabled={!canImportUrl}
-              icon={
-                importingUrl ? (
-                  <Loader2 className="animate-spin" />
-                ) : (
-                  <Download />
-                )
-              }
-              iconPosition="start"
-              className={`min-w-[140px] flex-1 !px-4 transition-transform duration-150 active:scale-[0.97] ${
+              icon={<Download className="size-4" />}
+              pendingLabel={t('profiles.fetching')}
+              successLabel={t('profiles.imported')}
+              data-profiles-import-url=""
+              className={
                 canImportUrl
                   ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                  : '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
-              }`}
-              onClick={() => void handleImportUrl()}
+                  : '!text-[var(--prisme-ink-subtle)]'
+              }
+              onAction={handleImportUrl}
             >
-              {importingUrl ? t('profiles.fetching') : t('profiles.importUrl')}
-            </GlassButton>
+              {t('profiles.importUrl')}
+            </GlassActionButton>
 
             <GlassPillButton
               size="lg"
-              className="!min-h-12 min-w-[140px] flex-1 whitespace-nowrap !px-3.5"
+              className="!min-h-12 whitespace-nowrap !px-4"
               icon={<FileUp className="size-4" />}
               onClick={handleLocalYamlPick}
             >
@@ -624,33 +621,23 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="group"
-              aria-label={t('settings.vpn.routingTitle')}
-              data-bypass-mode-chips=""
-              className="inline-flex flex-wrap items-center gap-1.5"
-            >
-              {(
-                [
-                  { value: 'blacklist' as BypassMode, label: t('profiles.blacklistAction') },
-                  { value: 'whitelist' as BypassMode, label: t('profiles.whitelistAction') },
-                ]
-              ).map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  data-bypass-mode={opt.value}
-                  aria-pressed={bypassMode === opt.value}
-                  onClick={() => {
-                    if (bypassMode === opt.value) return
+            <div data-bypass-mode-chips="" className="w-fit max-w-full">
+              <GlassTabs<BypassMode>
+                aria-label={t('settings.vpn.routingTitle')}
+                size="md"
+                className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
+                value={bypassMode}
+                onValueChange={(v) => {
+                  if (v && v !== bypassMode) {
                     resetAppListScroll()
-                    onChangeBypassMode(opt.value)
-                  }}
-                  className="prisme-chip !min-h-[44px] !px-3.5"
-                >
-                  {opt.label}
-                </button>
-              ))}
+                    onChangeBypassMode(v)
+                  }
+                }}
+                options={[
+                  { value: 'blacklist', label: t('profiles.blacklistAction') },
+                  { value: 'whitelist', label: t('profiles.whitelistAction') },
+                ]}
+              />
             </div>
 
             {bypassPackages.length > 0 && (
@@ -777,7 +764,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                     <div
                       key={app.packageName}
                       data-bypass-app-row={app.packageName}
-                      className="bento-tile prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 px-3.5 py-2"
+                      className="bento-subpanel prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-2"
                     >
                       <div className="flex min-w-0 items-center gap-3">
                         {app.iconUrl ? (

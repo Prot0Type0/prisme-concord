@@ -1,12 +1,12 @@
 # Prisme Concord — Engineering Progress (SSOT)
 
 ## Current Milestone
-**v0.3.0 (`versionCode = 12`) IMPLEMENTATION & 3-ROUND MULTI-AGENT SWARM AUDIT COMPLETE (LOCAL VERIFICATION 100% GREEN: 70 JUnit + 56 Vitest + 12 Pack CLI + 80/80 RPC Schema + `lintVitalRelease` + 11-Screen Visual QA `CONSOLE_ERRORS = 0`; READY FOR USER COMMIT / PUSH / APK DEPLOYMENT)**
+**v0.3.1 (`versionCode = 13`) — PERMANENT RELEASE SIGNING, NATIVE SAF PREFERENCES JSON IMPORT & FULL LIQUID GLASS RESTORATION (LOCAL SIGNED RELEASE APK VERIFIED & INSTALLED IN-PLACE ON GALAXY Z FOLD 7; PUSHING TO MAIN / CI / RELEASE)**
 
 ## Architecture Decisions
 - **Official Public Repository**: `Prot0Type0/prisme-concord` (`https://github.com/Prot0Type0/prisme-concord`, `PUBLIC`, configurable for forks via `-PprismeGithubRepo=<owner/repo>`).
 - **License**: `GPL-3.0-or-later` (aligned with `third_party/concord`; GPL-3.0 §5(d) notice & OSS credits displayed in Settings).
-- **Package ID**: `dev.prisme.concord` (`versionCode = 12`, `versionName = "0.3.0"`; always install via `--user 0` on multi-user/Dual-Messenger devices).
+- **Package ID**: `dev.prisme.concord` (`versionCode = 13`, `versionName = "0.3.1"`; signed with permanent 4096-bit RSA release keystore `SHA-256: 20:40:60:B8:F1:59:F3:CC:BF:17:E4:79:74:7C:82:E6:D4:61:36:03:66:8F:85:F2:E1:02:05:C1:40:19:A3:5C`; always install via `--user 0` on multi-user/Dual-Messenger devices).
 - **Multi-Process `:vpn` Architecture & Security Boundaries**:
   - `PrismeVpnService` & `PrismeTileService` run in isolated `android:process=":vpn"` (`PrismeApp.onCreate` gates native core loading strictly to `:vpn`).
   - UI ↔ `:vpn` communicate over app-private `Namespace.FILESYSTEM` Unix socket (`noBackupFilesDir/vpn.ipc.sock`, dir `0700`, socket `0600`, stale unlink on start) with **bidirectional `SO_PEERCRED` UID validation**, `20 MiB` frame cap, transactional rollback on live-apply failure, and reconnect generation signaling (`window.__prismeIpcReconnected`).
@@ -100,7 +100,20 @@
   - **Failed**: None.
   - **Untested**: Full bundled-GeoDB `assembleDebug`/`assembleRelease` APK packaging + `zipalign -c -P 16` (pending GeoDB fetch & git commit/push to trigger Linux `Android CI`), and physical Galaxy Z Fold 7 / S25 Ultra device verification.
 
+### Milestone 2.13 — Permanent Release Signing (`d87e5d9`) & v0.3.1 Native SAF JSON Import + Full Liquid Glass Restoration (COMPLETE)
+- [x] **Permanent Release Keystore & Signed CI Pipeline (`d87e5d9`, CI `#51409446748`, Release `#51411123660`)**:
+  - Configured permanent 4096-bit RSA PKCS12 signing (`PRISME_KEYSTORE_*` GitHub Secrets; safe unsigned fallback for external fork PRs), `apksigner verify --print-certs` + 16 KB `zipalign` verification in `android-build.yml`, and signed `arm64-release.apk` publishing in `release.yml` + `GitHubReleaseChecker.kt`.
+- [x] **Native Android SAF Preferences JSON Import (`MainActivity.kt`, `PrismeConcordBridge.kt`, `concord-rpc.ts`, `App.tsx`, `SettingsView.tsx`, `MainActivityFileChooserTest.kt`)**:
+  - Added `pickPreferencesJson` Android SAF (`OpenDocument`) bridge with bounded 2 MiB UTF-8 BOM-safe streaming read (`application/json`, `text/plain`, `*/*`) and implemented `WebChromeClient.onShowFileChooser` with MIME expansion + destroy cleanup so Settings **Import JSON** works reliably on Android WebView.
+- [x] **Full Liquid Glass Restoration (`OverviewView.tsx`, `ProxiesView.tsx`, `ProfilesBypassView.tsx`, `SettingsView.tsx`, `theme.ts`, `index.css`)**:
+  - Restored WebGL2 gooey droplet `<GlassActionButton>` on Overview VPN CTA (preserving emerald green connected color), Profiles URL import, Settings GeoDB update, and Companion Pack import.
+  - Restored all 8 WebGL2 3D refractive `<GlassSelect>` controls in Settings (with Android Back-gesture dismissal via `[data-glass-popup]`) and WebGL2 sliding lens `<GlassTabs>` for per-app VPN mode in Profiles and Settings.
+  - Restored `.bento-panel` frosted glass proxy cards (auto-disabled under Battery Saver / 0px blur), `.bento-subpanel` per-app rows, and removed the `>= 55%` wallpaper opacity clamp so the Card Glass Opacity slider operates freely across `18%–92%`.
+- [x] **v0.3.1 Local & Real-Device Verification**:
+  - **Passed**: Android `testDebugUnitTest` + `lintVitalRelease` (**11 suites / 73 JUnit tests**, `-Werror` 0 warnings), Web `tsc --noEmit` + Vitest + `vite build` (**8 suites / 56 tests**), Python `check_rpc_schema.py` (`80/80`) + `test_pack_cli.py` (`12/12`), 8-screen Headless Chrome Liquid Glass QA (`CONSOLE_ERRORS = 0`), local bundled-GeoDB signed `assembleRelease` (`66,616,867 B`, `apksigner verify` + `zipalign -c -P 16 4` PASS), and direct in-place upgrade over `v0.3.0` on Galaxy Z Fold 7 (`--user 0`, `versionCode = 13`).
+  - **Failed**: None.
+
 ### Milestone 3 — Release & Field Verification
-- [x] Initial public `main` push (`c2cb99e`), `v0.2.8` & `v0.2.9` & `v0.2.10` (`8190daf`, CI `#51369356074`) GitHub Releases, trilingual README (`6da467d`), and reusable `release.yml` publisher.
-- [ ] Commit & push `v0.3.0` (`versionCode = 12`) to `main` (upon user approval), verify green GitHub Actions `Android CI` (Debug + Release + 16 KB `zipalign`), and publish `v0.3.0` GitHub Release.
-- [ ] Real-world field checks on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): Back gesture priority, `clash://` Deep Link confirmation, native Paste button, 0-profile onboarding, bulk per-app clear, rapid STOP/START/profile switching, authenticated proxy 407 tunnel, BYOK AI chat, Tailscale OAuth, and 120Hz `gfxinfo` / `:vpn` PSS check.
+- [x] Initial public `main` push (`c2cb99e`), `v0.2.8`, `v0.2.9`, `v0.2.10` (`8190daf`), and permanently-signed `v0.3.0` (`a885dc5` / `d87e5d9`, CI `#51409446748`) GitHub Releases.
+- [ ] Push `v0.3.1` (`versionCode = 13`) to `main`, verify green signed GitHub Actions `Android CI`, and publish `v0.3.1` GitHub Release.
+- [ ] Optional field checks on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): Back gesture priority, `clash://` Deep Link confirmation, native Paste & JSON import, authenticated proxy 407 tunnel, BYOK AI chat, Tailscale OAuth, and 120Hz `gfxinfo`.

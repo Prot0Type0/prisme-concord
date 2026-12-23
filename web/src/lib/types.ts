@@ -807,6 +807,8 @@ export interface NativePrismeBridge {
   consumePendingOpenTab?: () => string
   // v9 Bridge Contract: Foreground-only native clipboard read
   readClipboardText?: () => string
+  // v10 Bridge Contract: Native preferences JSON import via Android SAF
+  pickPreferencesJson?: (reqId: string) => void
 }
 
 export interface DeepLinkPayload {
