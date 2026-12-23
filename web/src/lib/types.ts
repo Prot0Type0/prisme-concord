@@ -256,6 +256,29 @@ export interface TrafficSample {
   totalDown: number
 }
 
+export interface DelayRecord {
+  time: number
+  delay: number
+}
+
+export interface UrlHealth {
+  url: string
+  alive: boolean
+  history: DelayRecord[]
+}
+
+export interface ProxyState {
+  name: string
+  udp: boolean
+  alive: boolean
+  history: DelayRecord[]
+  extra: UrlHealth[]
+}
+
+export interface ProxyStates {
+  proxies: ProxyState[]
+}
+
 export interface GroupInfo {
   name: string
   type: string
@@ -267,12 +290,16 @@ export interface GroupInfo {
   hidden: boolean
   icon: string
   emptyFallback: string
+  history?: DelayRecord[]
+  extra?: UrlHealth[]
 }
 
 export interface NodeInfo {
   name: string
   type: string
   provider?: string | null
+  history?: DelayRecord[]
+  extra?: UrlHealth[]
 }
 
 export interface ProxyGroups {

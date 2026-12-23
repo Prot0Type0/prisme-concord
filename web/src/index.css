@@ -11,8 +11,10 @@
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --prisme-bg: #f4efe6;
-  --prisme-bg-elevated: rgba(248, 244, 236, 0.86);
-  --prisme-bg-panel: rgba(255, 251, 244, 0.78);
+  --prisme-bg-elevated: rgba(248, 244, 236, 0.76);
+  --prisme-bg-panel: rgba(255, 251, 244, 0.62);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.38);
+  --prisme-panel-blur: 6px;
   --prisme-border: rgba(45, 36, 26, 0.1);
   --prisme-border-strong: rgba(45, 36, 26, 0.16);
   --prisme-ink: #1e1914;
@@ -20,15 +22,21 @@
   --prisme-ink-subtle: #8b7f71;
   --prisme-accent: #a67c46;
   --prisme-accent-soft: rgba(166, 124, 70, 0.14);
-  --prisme-backdrop-strength: 0.7;
+  --prisme-backdrop-strength: 0.82;
+  --prisme-wallpaper-opacity: 0.82;
+  --prisme-scrim-top: 0.08;
+  --prisme-scrim-mid: 0.13;
+  --prisme-scrim-bottom: 0.22;
   --glass-surface: #f4efe6;
 }
 
 :root.dark {
   color-scheme: dark;
   --prisme-bg: #0b0e14;
-  --prisme-bg-elevated: rgba(14, 18, 27, 0.88);
-  --prisme-bg-panel: rgba(18, 23, 33, 0.78);
+  --prisme-bg-elevated: rgba(14, 18, 27, 0.76);
+  --prisme-bg-panel: rgba(18, 23, 33, 0.62);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.12);
+  --prisme-panel-blur: 6px;
   --prisme-border: rgba(240, 234, 224, 0.1);
   --prisme-border-strong: rgba(240, 234, 224, 0.18);
   --prisme-ink: #f3eee6;
@@ -36,7 +44,11 @@
   --prisme-ink-subtle: #78736b;
   --prisme-accent: #d8b47e;
   --prisme-accent-soft: rgba(216, 180, 126, 0.18);
-  --prisme-backdrop-strength: 0.7;
+  --prisme-backdrop-strength: 0.82;
+  --prisme-wallpaper-opacity: 0.82;
+  --prisme-scrim-top: 0.08;
+  --prisme-scrim-mid: 0.13;
+  --prisme-scrim-bottom: 0.22;
   --glass-surface: #0b0e14;
 }
 
@@ -49,7 +61,6 @@ body,
   margin: 0;
   padding: 0;
   overflow-x: clip;
-  background-color: var(--prisme-bg);
   color: var(--prisme-ink);
   font-family:
     'Inter', 'SF Pro Display', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
@@ -59,20 +70,47 @@ body,
   text-rendering: optimizeLegibility;
 }
 
+html,
+body {
+  background-color: var(--prisme-bg);
+}
+
+#root {
+  background-color: transparent;
+}
+
 body {
   position: relative;
   overscroll-behavior-y: none;
 }
 
-/* Bento surfaces: crisp translucent editorial panels (plain DOM, never GlassCard layout wrappers) */
+/* Bento surfaces: crisp translucent editorial panels synced live to user opacity & blur sliders */
 .bento-panel {
   background: var(--prisme-bg-panel);
   border: 1px solid var(--prisme-border);
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.45) inset,
     0 10px 30px -18px rgba(30, 22, 14, 0.16);
-  backdrop-filter: blur(16px) saturate(135%);
-  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(var(--prisme-panel-blur, 6px));
+  -webkit-backdrop-filter: blur(var(--prisme-panel-blur, 6px));
+  contain: layout style;
+}
+
+body[data-blur-zero='true'] .bento-panel,
+body[data-lite-mode='true'] .bento-panel,
+body[data-lite-mode='true'] [data-blur-chrome] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.prisme-cv-proxy {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 74px;
+}
+
+.prisme-cv-app {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
 }
 
 :root.dark .bento-panel {
@@ -82,12 +120,12 @@ body {
 }
 
 .bento-subpanel {
-  background: rgba(255, 255, 255, 0.46);
+  background: var(--prisme-bg-subpanel);
   border: 1px solid var(--prisme-border);
 }
 
 :root.dark .bento-subpanel {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--prisme-bg-subpanel);
   border: 1px solid var(--prisme-border);
 }
 
@@ -128,46 +166,55 @@ body {
   }
 }
 
-@keyframes prisme-aura-breathe {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-    opacity: 0.72;
-  }
-  50% {
-    transform: translate3d(0, -4px, 0) scale(1.06);
-    opacity: 0.96;
-  }
+/* 60fps GPU Sliding Nav Indicators (Mobile Bottom Dock & Desktop Side Rail) */
+.prisme-nav-indicator {
+  transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
+  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
 }
 
-@keyframes prisme-mote-drift {
-  0% {
-    transform: translate3d(0, 8px, 0) scale(0.85);
+.prisme-rail-indicator {
+  transform: translate3d(0, calc(var(--active-idx, 0) * 100%), 0);
+  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
+}
+
+/* Crisp 150ms Directional Page Transitions — ends strictly at transform: none so fixed GlassDialog & sticky headers are never trapped */
+@keyframes prisme-page-enter-right {
+  from {
     opacity: 0;
+    transform: translate3d(8px, 0, 0);
   }
-  25% {
-    opacity: 0.65;
+  to {
+    opacity: 1;
+    transform: none;
   }
-  75% {
-    opacity: 0.45;
-  }
-  100% {
-    transform: translate3d(6px, -26px, 0) scale(1.1);
+}
+
+@keyframes prisme-page-enter-left {
+  from {
     opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 
-.prisme-stage-aura {
-  animation: prisme-aura-breathe var(--aura-speed, 6.5s) ease-in-out infinite;
-  will-change: transform, opacity;
+.prisme-page-enter-right {
+  animation: prisme-page-enter-right 150ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-.prisme-stage-mote {
-  animation: prisme-mote-drift var(--mote-dur, 7s) ease-in-out var(--mote-delay, 0s) infinite;
-  will-change: transform, opacity;
+.prisme-page-enter-left {
+  animation: prisme-page-enter-left 150ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .prisme-page-enter-right,
+  .prisme-page-enter-left {
+    animation: none !important;
+  }
   *,
   *::before,
   *::after {

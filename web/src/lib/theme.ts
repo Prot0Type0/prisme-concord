@@ -58,9 +58,9 @@ const THEME_KEY = 'prisme-theme-mode'
 export const DEFAULT_OPTICAL_PREFS: OpticalPreferences = {
   themeMode: 'light',
   accentId: 'champagne',
-  glassTint: 78,
+  glassTint: 62,
   glassBlur: 3,
-  backdropIntensity: 70,
+  backdropIntensity: 82,
   reducedEffects: false,
 }
 
@@ -104,17 +104,70 @@ export function isValidHexColor(hex?: string | null): hex is string {
   return typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex.trim())
 }
 
+/**
+ * Writes optical surface CSS custom properties strictly to `document.body.style` (NEVER
+ * `document.documentElement.style`) so dragging Appearance sliders never triggers the
+ * `MutationObserver(invalidateAll)` on `documentElement.style` in `liquid-glass/engine.ts`.
+ */
+export function applyOpticalSurfaceVars(
+  isDark: boolean,
+  prefs: Pick<OpticalPreferences, 'glassTint' | 'glassBlur' | 'backdropIntensity'>
+): void {
+  if (typeof document === 'undefined' || !document.body) return
+  const body = document.body
+  const tintAlpha = Math.max(0.18, Math.min(0.92, prefs.glassTint / 100))
+  const elevatedAlpha = Math.min(0.95, tintAlpha + 0.14)
+  const subpanelAlpha = isDark
+    ? Math.max(0.04, tintAlpha * 0.22)
+    : Math.max(0.16, tintAlpha * 0.62)
+  const blurPx = Math.round(Math.max(0, Math.min(12, prefs.glassBlur)) * 2)
+  const wallpaperOpacity = Math.max(0, Math.min(1, prefs.backdropIntensity / 100))
+  const scrimTop = 0.06 + (1 - wallpaperOpacity) * 0.14
+  const scrimMid = 0.10 + (1 - wallpaperOpacity) * 0.16
+  const scrimBottom = 0.18 + (1 - wallpaperOpacity) * 0.22
+
+  body.style.setProperty(
+    '--prisme-bg-panel',
+    isDark
+      ? `rgba(18, 23, 33, ${tintAlpha.toFixed(2)})`
+      : `rgba(255, 251, 244, ${tintAlpha.toFixed(2)})`
+  )
+  body.style.setProperty(
+    '--prisme-bg-elevated',
+    isDark
+      ? `rgba(14, 18, 27, ${elevatedAlpha.toFixed(2)})`
+      : `rgba(248, 244, 236, ${elevatedAlpha.toFixed(2)})`
+  )
+  body.style.setProperty(
+    '--prisme-bg-subpanel',
+    `rgba(255, 255, 255, ${subpanelAlpha.toFixed(2)})`
+  )
+  body.style.setProperty('--prisme-panel-blur', `${blurPx}px`)
+  body.style.setProperty('--prisme-backdrop-strength', wallpaperOpacity.toFixed(2))
+  body.style.setProperty('--prisme-wallpaper-opacity', wallpaperOpacity.toFixed(2))
+  body.style.setProperty('--prisme-scrim-top', scrimTop.toFixed(2))
+  body.style.setProperty('--prisme-scrim-mid', scrimMid.toFixed(2))
+  body.style.setProperty('--prisme-scrim-bottom', scrimBottom.toFixed(2))
+  body.dataset.blurZero = blurPx === 0 ? 'true' : 'false'
+}
+
+export function applyLiteMode(reducedEffects: boolean): void {
+  if (typeof document === 'undefined' || !document.body) return
+  document.body.dataset.liteMode = reducedEffects ? 'true' : 'false'
+}
+
 export function applyThemeToDocument(
-  prefs: OpticalPreferences,
+  prefs: Pick<OpticalPreferences, 'themeMode' | 'accentId'>,
   overrideAccentHex?: string | null
 ): { isDark: boolean; accentHex: string } {
   const isDark = resolveIsDark(prefs.themeMode)
   const root = document.documentElement
 
   // Strict explicit color-scheme sync prevents light-mode dark tone inversion in Liquid Glass.
-  root.classList.toggle('dark', isDark)
-  root.dataset.theme = isDark ? 'dark' : 'light'
-  root.style.colorScheme = isDark ? 'dark' : 'light'
+  const nextTheme = isDark ? 'dark' : 'light'
+  if (root.classList.contains('dark') !== isDark) root.classList.toggle('dark', isDark)
+  if (root.dataset.theme !== nextTheme) root.dataset.theme = nextTheme
+  if (root.style.colorScheme !== nextTheme) root.style.colorScheme = nextTheme
 
   const preset = ACCENT_PRESETS.find((a) => a.id === prefs.accentId) ?? ACCENT_PRESETS[0]
   const accentHex = isValidHexColor(overrideAccentHex)
@@ -123,10 +176,17 @@ export function applyThemeToDocument(
       ? preset.darkHex
       : preset.lightHex
 
-  root.style.setProperty('--prisme-accent', accentHex)
-  root.style.setProperty('--prisme-accent-soft', isDark ? preset.softDark : preset.softLight)
-  root.style.setProperty('--prisme-backdrop-strength', `${(prefs.backdropIntensity / 100).toFixed(2)}`)
-  root.style.setProperty('--glass-surface', isDark ? '#0D1017' : '#F4EFE6')
+  const softAccent = isDark ? preset.softDark : preset.softLight
+  const glassSurface = isDark ? '#0D1017' : '#F4EFE6'
+  if (root.style.getPropertyValue('--prisme-accent') !== accentHex) {
+    root.style.setProperty('--prisme-accent', accentHex)
+  }
+  if (root.style.getPropertyValue('--prisme-accent-soft') !== softAccent) {
+    root.style.setProperty('--prisme-accent-soft', softAccent)
+  }
+  if (root.style.getPropertyValue('--glass-surface') !== glassSurface) {
+    root.style.setProperty('--glass-surface', glassSurface)
+  }
 
   return { isDark, accentHex }
 }

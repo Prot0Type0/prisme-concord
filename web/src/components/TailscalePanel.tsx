@@ -17,8 +17,6 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react'
-import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -27,8 +25,10 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { GlassSelect } from '@/components/liquid-glass/glass-select'
+import { GlassField } from '@/components/GlassField'
+import { GlassPillButton } from '@/components/GlassPillButton'
+import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
+import { GlassToggle } from '@/components/GlassToggle'
 import { concordRpc, validateExternalUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -378,19 +378,18 @@ export function TailscalePanel({
                   : t('tailscale.memUnloaded')}
             </span>
 
-            <GlassButton
+            <GlassPillButton
               size="sm"
               icon={<RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
-              iconPosition="start"
               onClick={() => void handleRefreshStatus()}
             >
               {t('tailscale.refresh')}
-            </GlassButton>
+            </GlassPillButton>
           </div>
         </div>
 
         <div className="bento-subpanel rounded-2xl p-4">
-          <Switch
+          <GlassToggle
             label={t('tailscale.enable')}
             description={t('tailscale.enableDesc')}
             color={accentHex}
@@ -405,9 +404,9 @@ export function TailscalePanel({
               <AlertCircle className="size-4 shrink-0" />
               <span>{t('tailscale.reconnectHint')}</span>
             </span>
-            <GlassButton size="sm" onClick={() => void onRestartVpn()}>
+            <GlassPillButton size="sm" tone="warning" onClick={() => void onRestartVpn()}>
               {t('bypass.reconnect')}
-            </GlassButton>
+            </GlassPillButton>
           </div>
         )}
 
@@ -471,36 +470,37 @@ export function TailscalePanel({
                         {mesh.login.url}
                       </p>
                       <div className="flex flex-wrap gap-2">
-                        <GlassButton
+                        <GlassPillButton
                           size="md"
+                          tone="accent"
+                          accentHex={accentHex}
                           icon={<ExternalLink className="size-4" />}
-                          iconPosition="start"
                           onClick={() => {
                             if (mesh.login.state === 'ready') handleOpenOAuthUrl(mesh.login.url)
                           }}
                         >
                           {t('tailscale.openBrowser')}
-                        </GlassButton>
-                        <GlassButton
+                        </GlassPillButton>
+                        <GlassPillButton
                           size="md"
                           disabled={busyAuthAction}
                           onClick={() => void handleNewLoginLink()}
                         >
                           {t('tailscale.newLink')}
-                        </GlassButton>
+                        </GlassPillButton>
                       </div>
                     </>
                   )}
 
                   {mesh.login.state !== 'ready' && (
                     <div>
-                      <GlassButton
+                      <GlassPillButton
                         size="md"
                         disabled={busyAuthAction}
                         onClick={() => void handleNewLoginLink()}
                       >
                         {t('tailscale.newLink')}
-                      </GlassButton>
+                      </GlassPillButton>
                     </div>
                   )}
                 </div>
@@ -517,15 +517,14 @@ export function TailscalePanel({
                         {mesh.name || 'tailscale'}
                       </p>
                     </div>
-                    <GlassButton
+                    <GlassPillButton
                       size="sm"
                       disabled={busyAuthAction}
                       icon={<LogOut className="size-3.5" />}
-                      iconPosition="start"
                       onClick={() => void handleLogout()}
                     >
                       {t('tailscale.logout')}
-                    </GlassButton>
+                    </GlassPillButton>
                   </div>
 
                   {mesh.own && (
@@ -569,16 +568,16 @@ export function TailscalePanel({
                     </p>
                   </div>
                   {(activeExitPeer || vpnSettings.tailscaleExitNode) && (
-                    <GlassButton
+                    <GlassPillButton
                       size="sm"
                       onClick={() => onUpdateVpnSettings({ tailscaleExitNode: '' })}
                     >
                       {t('tailscale.clearExitNode')}
-                    </GlassButton>
+                    </GlassPillButton>
                   )}
                 </div>
 
-                <Switch
+                <GlassToggle
                   label={t('tailscale.exitAllowLan')}
                   description={t('tailscale.exitAllowLanDesc')}
                   color={accentHex}
@@ -648,7 +647,7 @@ export function TailscalePanel({
                   </span>
                 </div>
 
-                <GlassInput
+                <GlassField
                   id="ts-auth-key-input"
                   type="password"
                   autoComplete="off"
@@ -660,23 +659,22 @@ export function TailscalePanel({
                 />
 
                 <div className="flex flex-wrap gap-2">
-                  <GlassButton
+                  <GlassPillButton
                     size="sm"
                     disabled={savingAuthKey || !draftAuthKey.trim()}
                     onClick={() => void handleSaveAuthKey(draftAuthKey)}
                   >
                     {t('tailscale.authKeySave')}
-                  </GlassButton>
+                  </GlassPillButton>
                   {vpnSettings.tailscaleHasAuthKey && (
-                    <GlassButton
+                    <GlassPillButton
                       size="sm"
                       disabled={savingAuthKey}
                       icon={<Trash2 className="size-3.5" />}
-                      iconPosition="start"
                       onClick={() => void handleSaveAuthKey('')}
                     >
                       {t('tailscale.authKeyClear')}
-                    </GlassButton>
+                    </GlassPillButton>
                   )}
                 </div>
 
@@ -691,7 +689,7 @@ export function TailscalePanel({
                   <label htmlFor="ts-hostname-input" className="text-xs font-medium">
                     {t('tailscale.hostnameLabel')}
                   </label>
-                  <GlassInput
+                  <GlassField
                     id="ts-hostname-input"
                     size="md"
                     className="w-full"
@@ -705,7 +703,7 @@ export function TailscalePanel({
                   <label htmlFor="ts-control-url-input" className="text-xs font-medium">
                     {t('tailscale.controlUrlLabel')}
                   </label>
-                  <GlassInput
+                  <GlassField
                     id="ts-control-url-input"
                     size="md"
                     className="w-full"
@@ -716,14 +714,14 @@ export function TailscalePanel({
                 </div>
 
                 <div>
-                  <GlassButton size="sm" onClick={handleSaveMeshTextConfig}>
+                  <GlassPillButton size="sm" onClick={handleSaveMeshTextConfig}>
                     {t('tailscale.saveConfig')}
-                  </GlassButton>
+                  </GlassPillButton>
                 </div>
               </div>
 
               {/* Dialer Proxy (excluding TAILSCALE) */}
-              <GlassSelect
+              <GlassPopoverSelect
                 label={t('tailscale.dialerProxyLabel')}
                 className="w-full"
                 value={vpnSettings.tailscaleDialerProxy}
@@ -737,14 +735,14 @@ export function TailscalePanel({
 
               {/* Accept Routes & Ephemeral */}
               <div className="flex flex-col gap-3.5 border-t border-[var(--prisme-border)] pt-3">
-                <Switch
+                <GlassToggle
                   label={t('tailscale.acceptRoutes')}
                   description={t('tailscale.acceptRoutesDesc')}
                   color={accentHex}
                   checked={vpnSettings.tailscaleAcceptRoutes}
                   onChange={(checked) => onUpdateVpnSettings({ tailscaleAcceptRoutes: checked })}
                 />
-                <Switch
+                <GlassToggle
                   label={t('tailscale.ephemeral')}
                   description={t('tailscale.ephemeralDesc')}
                   color={accentHex}

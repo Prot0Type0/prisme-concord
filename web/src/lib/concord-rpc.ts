@@ -10,6 +10,7 @@ import type {
   ConnectionInfo,
   CoreStats,
   CoreWarning,
+  DelayRecord,
   DelayResult,
   DelayRunEvent,
   DnsQueryResult,
@@ -33,11 +34,13 @@ import type {
   ProfileRecord,
   ProxyDelta,
   ProxyGroups,
+  ProxyStates,
   RuleEntry,
   ServiceProbeItem,
   TrafficSample,
   TunnelMode,
   UpdateCheckResult,
+  UrlHealth,
   VpnSettings,
   VpnStatus,
 } from './types'
@@ -368,7 +371,7 @@ export class ConcordRpcClient {
       'core.hello',
       {
         protocol: { min: 1, max: 1 },
-        client: { name: 'prisme-concord', version: '0.2.8' },
+        client: { name: 'prisme-concord', version: '0.2.9' },
       },
       true
     )
@@ -555,7 +558,7 @@ export class ConcordRpcClient {
         }
         return {
           platform: 'android',
-          version: parsed.version || '0.2.8',
+          version: parsed.version || '0.2.9',
           rpcReady: parsed.rpcReady ?? true,
           vpnState: parsed.vpnState ?? 'OFF',
           vpnError: parsed.vpnError ?? null,
@@ -570,7 +573,7 @@ export class ConcordRpcClient {
     const vpn = this.demo.getVpnState()
     return {
       platform: this.isNative ? 'android' : 'demo',
-      version: '0.2.8-demo',
+      version: '0.2.9-demo',
       rpcReady: true,
       vpnState: vpn.state,
       vpnError: vpn.error,
@@ -851,8 +854,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.2.8',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 9,
+          versionName: parsed.versionName || '0.2.9',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 10,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -863,8 +866,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.2.8',
-      versionCode: 9,
+      versionName: '0.2.9',
+      versionCode: 10,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',
@@ -1071,6 +1074,13 @@ export class ConcordRpcClient {
     return this.demo.getProxyGroups()
   }
 
+  async getProxyStates(names?: string[]): Promise<ProxyStates> {
+    if (this.isNative) {
+      return this.rpcRaw<ProxyStates>('proxy.states', names && names.length > 0 ? { names } : {})
+    }
+    return this.demo.getProxyStates(names)
+  }
+
   async selectProxy(group: string, proxy: string): Promise<{ changed: boolean; seq: number }> {
     if (this.isNative) {
       return this.rpcRaw<{ changed: boolean; seq: number }>('proxy.select', { group, proxy })
@@ -1078,34 +1088,50 @@ export class ConcordRpcClient {
     return this.demo.selectProxy(group, proxy)
   }
 
-  async testDelay(proxy: string, url?: string, timeoutMs = 5000): Promise<DelayResult> {
+  async testDelay(
+    proxy: string,
+    url?: string,
+    timeoutMs = 8000,
+    expected?: string | null
+  ): Promise<DelayResult> {
+    const cleanUrl = url?.trim() || ''
+    const cleanExpected = expected?.trim() || ''
     if (this.isNative) {
-      return this.rpcRaw<DelayResult>('delay.test', {
-        proxy,
-        url: url || 'https://www.gstatic.com/generate_204',
-        timeout: timeoutMs,
-      })
+      const params: Record<string, unknown> = { proxy }
+      if (cleanUrl) params.url = cleanUrl
+      if (timeoutMs > 0) params.timeout = timeoutMs
+      if (cleanExpected) params.expected = cleanExpected
+      const rpcTimeoutMs = Math.max(timeoutMs + 5_000, 15_000)
+      return this.rpcRaw<DelayResult>('delay.test', params, false, rpcTimeoutMs)
     }
-    return this.demo.testDelay(proxy, url)
+    return this.demo.testDelay(proxy, cleanUrl || undefined)
   }
 
   runDelayBatch(
     proxies: string[],
     onResult: (result: DelayResult) => void,
     onDone: () => void,
-    url = 'https://www.gstatic.com/generate_204',
-    timeoutMs = 5000,
-    concurrency = 6
+    url = '',
+    timeoutMs = 8000,
+    concurrency = 6,
+    expected?: string | null
   ): () => void {
     if (proxies.length === 0) {
       onDone()
       return () => {}
     }
+    const cleanUrl = url.trim()
+    const cleanExpected = expected?.trim() || ''
     if (this.isNative) {
       let finished = false
+      const params: Record<string, unknown> = { proxies }
+      if (cleanUrl) params.url = cleanUrl
+      if (timeoutMs > 0) params.timeout = timeoutMs
+      if (concurrency > 0) params.concurrency = concurrency
+      if (cleanExpected) params.expected = cleanExpected
       const unsub = this.subscribeNativeStream<Record<string, never>, DelayRunEvent>(
         'delay.run',
-        { proxies, url, timeout: timeoutMs, concurrency },
+        params,
         () => {},
         (events) => {
           for (const ev of events) {
@@ -1128,7 +1154,7 @@ export class ConcordRpcClient {
     let cancelled = false
     Promise.all(
       proxies.map(async (name) => {
-        const res = await this.demo.testDelay(name, url)
+        const res = await this.demo.testDelay(name, cleanUrl || undefined)
         if (!cancelled) onResult(res)
       })
     ).finally(() => {
@@ -1673,6 +1699,59 @@ export class ConcordRpcClient {
       return { ok: false, error: 'Failed to delete pack' }
     }
   }
+}
+
+export interface DelayHistoryCarrier {
+  name: string
+  history?: DelayRecord[]
+  extra?: UrlHealth[]
+}
+
+/**
+ * Extracts latest per-node delay values (ms > 0, or -1 for failed/0ms records) from
+ * Concord `proxy.states` (or any `GroupInfo`/`NodeInfo` carrying `history`/`extra`).
+ * Prefers `extra` matching `preferredUrl` when present; otherwise falls back to `history` tail.
+ */
+export function extractDelaysFromHistory(
+  entries: ReadonlyArray<DelayHistoryCarrier>,
+  preferredUrl?: string
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  const targetUrl = preferredUrl?.trim() || ''
+
+  for (const entry of entries) {
+    if (!entry?.name) continue
+    let picked: DelayRecord | null = null
+
+    if (targetUrl && Array.isArray(entry.extra)) {
+      const matched = entry.extra.find(
+        (item) => item?.url === targetUrl && Array.isArray(item.history) && item.history.length > 0
+      )
+      if (matched) {
+        picked = matched.history[matched.history.length - 1] ?? null
+      }
+    }
+
+    if (!picked && Array.isArray(entry.history) && entry.history.length > 0) {
+      picked = entry.history[entry.history.length - 1] ?? null
+    }
+
+    if (!picked && Array.isArray(entry.extra)) {
+      for (const item of entry.extra) {
+        if (!Array.isArray(item?.history) || item.history.length === 0) continue
+        const last = item.history[item.history.length - 1]
+        if (last && (!picked || last.time > picked.time)) {
+          picked = last
+        }
+      }
+    }
+
+    if (picked && typeof picked.delay === 'number' && Number.isFinite(picked.delay)) {
+      out[entry.name] = picked.delay > 0 ? picked.delay : -1
+    }
+  }
+
+  return out
 }
 
 export const concordRpc = new ConcordRpcClient()

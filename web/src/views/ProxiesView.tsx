@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import {
   ArrowDownUp,
   Check,
@@ -6,11 +6,13 @@ import {
   Gauge,
   LayoutGrid,
   List,
+  Loader2,
   Search,
   Star,
+  X,
   Zap,
 } from 'lucide-react'
-import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { latencyTone } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
@@ -21,9 +23,20 @@ interface ProxiesViewProps {
   delays: Record<string, number>
   pinnedNodes: string[]
   accentHex: string
+  batchTesting: boolean
+  unifiedDelay: boolean
   onSelectProxy: (group: string, proxy: string) => Promise<void>
-  onTestSingle: (proxy: string) => Promise<void>
-  onTestGroup: (proxies: string[]) => Promise<void>
+  onTestSingle: (
+    proxy: string,
+    groupTestUrl?: string,
+    expectedStatus?: string | null
+  ) => Promise<void>
+  onTestGroup: (
+    proxies: string[],
+    groupTestUrl?: string,
+    expectedStatus?: string | null
+  ) => void
+  onCancelTestGroup: () => void
   onTogglePin: (nodeName: string) => void
 }
 
@@ -91,14 +104,17 @@ function loadSort(): ProxySortMode {
 
 const SORT_CYCLE: ProxySortMode[] = ['default', 'latency', 'name']
 
-export function ProxiesView({
+export const ProxiesView = memo(function ProxiesView({
   proxyGroups,
   delays,
   pinnedNodes,
   accentHex,
+  batchTesting,
+  unifiedDelay,
   onSelectProxy,
   onTestSingle,
   onTestGroup,
+  onCancelTestGroup,
   onTogglePin,
 }: ProxiesViewProps) {
   const { t } = useI18n()
@@ -288,18 +304,39 @@ export function ProxiesView({
           </div>
 
           <div className="shrink-0">
-            <GlassActionButton
+            <GlassButton
               size="md"
               material="tinted"
-              resetAfter={1600}
-              icon={<Zap className="size-3.5" />}
-              pendingLabel={t('proxies.testing')}
-              successLabel={t('proxies.tested')}
-              className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
-              onAction={() => onTestGroup(testableMembers)}
+              data-proxy-batch-btn={batchTesting ? 'running' : 'idle'}
+              aria-label={batchTesting ? t('proxies.cancelTest') : t('proxies.testLatency')}
+              className={
+                batchTesting
+                  ? 'min-h-[44px] bg-rose-600 text-white dark:bg-rose-500 dark:text-neutral-950'
+                  : 'min-h-[44px] bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
+              }
+              onClick={() => {
+                if (batchTesting) {
+                  onCancelTestGroup()
+                } else {
+                  onTestGroup(testableMembers, activeGroup?.testUrl, activeGroup?.expectedStatus)
+                }
+              }}
             >
-              {t('proxies.testShort')}
-            </GlassActionButton>
+              <span className="inline-flex items-center gap-1.5">
+                {batchTesting ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    <span>{t('proxies.cancelTest')}</span>
+                    <X className="size-3.5" />
+                  </>
+                ) : (
+                  <>
+                    <Zap className="size-3.5" />
+                    <span>{t('proxies.testShort')}</span>
+                  </>
+                )}
+              </span>
+            </GlassButton>
           </div>
         </div>
 
@@ -458,9 +495,20 @@ export function ProxiesView({
             </button>
           </div>
 
-          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
-            {filteredMembers.length}/{allMembers.length}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {unifiedDelay && (
+              <span
+                data-unified-delay-badge=""
+                className="inline-flex items-center rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono text-[10px] font-medium"
+                style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+              >
+                {t('proxies.unifiedBadge')}
+              </span>
+            )}
+            <span className="font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
+              {filteredMembers.length}/{allMembers.length}
+            </span>
+          </div>
         </div>
       </section>
 
@@ -492,7 +540,7 @@ export function ProxiesView({
               <div
                 key={nodeName}
                 data-proxy-card="compact"
-                className="bento-panel relative flex min-h-[58px] flex-col justify-between rounded-[16px] px-2.5 py-2 transition-colors"
+                className="bento-panel prisme-cv-proxy relative flex min-h-[58px] flex-col justify-between rounded-[16px] px-2.5 py-2 transition-colors"
                 style={
                   isSelected
                     ? {
@@ -574,7 +622,11 @@ export function ProxiesView({
                       e.stopPropagation()
                       setTestingNode(nodeName)
                       try {
-                        await onTestSingle(nodeName)
+                        await onTestSingle(
+                          nodeName,
+                          activeGroup?.testUrl,
+                          activeGroup?.expectedStatus
+                        )
                       } finally {
                         setTestingNode(null)
                       }
@@ -608,7 +660,7 @@ export function ProxiesView({
               <div
                 key={nodeName}
                 data-proxy-card="list"
-                className="bento-panel flex items-center justify-between gap-2.5 rounded-[18px] px-3.5 py-2.5 transition-colors"
+                className="bento-panel prisme-cv-proxy flex items-center justify-between gap-2.5 rounded-[18px] px-3.5 py-2.5 transition-colors"
                 style={
                   isSelected
                     ? {
@@ -669,7 +721,11 @@ export function ProxiesView({
                     onClick={async () => {
                       setTestingNode(nodeName)
                       try {
-                        await onTestSingle(nodeName)
+                        await onTestSingle(
+                          nodeName,
+                          activeGroup?.testUrl,
+                          activeGroup?.expectedStatus
+                        )
                       } finally {
                         setTestingNode(null)
                       }
@@ -695,4 +751,4 @@ export function ProxiesView({
       )}
     </div>
   )
-}
+})

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -15,7 +15,6 @@ import {
   Trash2,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -24,9 +23,10 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
-import { Switch } from '@/components/liquid-glass/controls/Switch'
+import { GlassField } from '@/components/GlassField'
+import { GlassPillButton } from '@/components/GlassPillButton'
+import { GlassToggle } from '@/components/GlassToggle'
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import type { BypassMode, CoreWarning, InstalledAppInfo, ProfileRecord, VpnState } from '@/lib/types'
@@ -56,6 +56,7 @@ interface ProfilesBypassViewProps {
 type AppFilter = 'all' | 'bypassed'
 
 const DISMISSED_WARNINGS_KEY = 'prisme-dismissed-warnings-v1'
+const APP_PAGE_SIZE = 48
 
 function computeWarningFingerprint(warnings: CoreWarning[]): string {
   return warnings.map((w) => `${w.code || ''}|${w.path}|${w.message}`).join(';;')
@@ -82,7 +83,7 @@ function saveDismissedWarnings(map: Record<string, string>): void {
   }
 }
 
-export function ProfilesBypassView({
+export const ProfilesBypassView = memo(function ProfilesBypassView({
   profiles,
   activeProfileId,
   warnings,
@@ -115,7 +116,10 @@ export function ProfilesBypassView({
   const [dismissedWarnings, setDismissedWarnings] = useState<Record<string, string>>(
     loadDismissedWarnings
   )
+  const [visibleAppCount, setVisibleAppCount] = useState(APP_PAGE_SIZE)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const appListRef = useRef<HTMLDivElement | null>(null)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
 
   const profileKey = activeProfileId || '__default__'
   const warningFingerprint = useMemo(() => computeWarningFingerprint(warnings), [warnings])
@@ -151,6 +155,10 @@ export function ProfilesBypassView({
     setSortSnapshot(new Set(bypassPackagesRef.current))
   }, [appFilter, bypassMode, showSystemApps])
 
+  useEffect(() => {
+    setVisibleAppCount(APP_PAGE_SIZE)
+  }, [appQuery, appFilter, bypassMode, showSystemApps])
+
   const bypassSet = useMemo(() => new Set(bypassPackages), [bypassPackages])
 
   const filteredApps = useMemo(() => {
@@ -174,6 +182,29 @@ export function ProfilesBypassView({
       })
   }, [apps, appQuery, appFilter, showSystemApps, sortSnapshot, bypassSet])
 
+  const visibleApps = useMemo(
+    () => filteredApps.slice(0, visibleAppCount),
+    [filteredApps, visibleAppCount]
+  )
+  const hasMoreApps = visibleAppCount < filteredApps.length
+
+  useEffect(() => {
+    if (!hasMoreApps) return
+    const sentinel = loadMoreRef.current
+    const rootEl = appListRef.current
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleAppCount((prev) => Math.min(filteredApps.length, prev + APP_PAGE_SIZE))
+        }
+      },
+      { root: rootEl, rootMargin: '400px' }
+    )
+    io.observe(sentinel)
+    return () => io.disconnect()
+  }, [hasMoreApps, filteredApps.length])
+
   const handleLocalYamlPick = () => {
     if (isNative) {
       void onPickNativeFile()
@@ -193,14 +224,15 @@ export function ProfilesBypassView({
           </div>
 
           <div className="flex flex-col gap-2.5">
-            <GlassInput
+            <GlassField
               size="lg"
               className="w-full"
               placeholder={t('profiles.namePlaceholder')}
               value={subName}
               onValueChange={setSubName}
+              clearable
             />
-            <GlassInput
+            <GlassField
               size="lg"
               className="w-full"
               type="url"
@@ -208,6 +240,7 @@ export function ProfilesBypassView({
               start={<Link2 className="size-4 opacity-60" />}
               value={subUrl}
               onValueChange={setSubUrl}
+              clearable
             />
           </div>
 
@@ -229,14 +262,13 @@ export function ProfilesBypassView({
               {t('profiles.importUrl')}
             </GlassActionButton>
 
-            <GlassButton
+            <GlassPillButton
               size="lg"
               icon={<FileUp className="size-4" />}
-              iconPosition="start"
               onClick={handleLocalYamlPick}
             >
               {t('profiles.localYaml')}
-            </GlassButton>
+            </GlassPillButton>
 
             <input
               ref={fileInputRef}
@@ -361,10 +393,9 @@ export function ProfilesBypassView({
 
                   <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--prisme-border)] pt-2.5">
                     {prof.sourceUrl && (
-                      <GlassButton
+                      <GlassPillButton
                         size="sm"
                         icon={<RefreshCw className={isRefreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
-                        iconPosition="start"
                         disabled={isRefreshing}
                         onClick={async () => {
                           setRefreshingId(prof.id)
@@ -376,18 +407,17 @@ export function ProfilesBypassView({
                         }}
                       >
                         {t('profiles.refresh')}
-                      </GlassButton>
+                      </GlassPillButton>
                     )}
 
-                    <GlassButton
+                    <GlassPillButton
                       size="sm"
                       icon={<Trash2 className="size-3.5" />}
-                      iconPosition="start"
                       disabled={profiles.length <= 1}
                       onClick={() => setPendingDelete(prof)}
                     >
                       {t('profiles.delete')}
-                    </GlassButton>
+                    </GlassPillButton>
                   </div>
                 </div>
               )
@@ -431,116 +461,144 @@ export function ProfilesBypassView({
                 <ShieldAlert className="size-4 shrink-0" />
                 {t('bypass.reconnectBanner')}
               </span>
-              <GlassButton
+              <GlassPillButton
                 size="sm"
-                material="tinted"
-                className="bg-amber-600 text-white"
+                tone="warning"
                 icon={<RotateCcw className="size-3.5" />}
-                iconPosition="start"
                 onClick={() => void onRestartVpn()}
               >
                 {t('bypass.reconnect')}
-              </GlassButton>
+              </GlassPillButton>
             </div>
           )}
 
-          <GlassInput
+          <GlassField
             size="lg"
             className="w-full"
             placeholder={t('bypass.searchPlaceholder')}
             start={<Search className="size-4 opacity-60" />}
             value={appQuery}
             onValueChange={setAppQuery}
+            clearable
           />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="w-fit max-w-full">
-              <GlassTabs<AppFilter>
-                aria-label={t('bypass.title')}
-                size="md"
-                value={appFilter}
-                onValueChange={(v) => {
-                  if (v) setAppFilter(v)
-                }}
-                options={[
-                  { value: 'all', label: `${t('bypass.tabAll')} (${apps.length})` },
-                  { value: 'bypassed', label: `${t('bypass.tabSelected')} (${bypassPackages.length})` },
-                ]}
-              />
+            <div className="inline-flex flex-wrap items-center gap-1.5" role="group" aria-label={t('bypass.title')}>
+              {(
+                [
+                  { value: 'all' as AppFilter, label: `${t('bypass.tabAll')} (${apps.length})` },
+                  { value: 'bypassed' as AppFilter, label: `${t('bypass.tabSelected')} (${bypassPackages.length})` },
+                ]
+              ).map((tab) => {
+                const active = appFilter === tab.value
+                return (
+                  <button
+                    key={tab.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setAppFilter(tab.value)}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border px-3.5 text-xs font-medium transition-colors"
+                    style={
+                      active
+                        ? {
+                            borderColor: accentHex,
+                            backgroundColor: 'var(--prisme-accent-soft)',
+                            color: accentHex,
+                          }
+                        : {
+                            borderColor: 'var(--prisme-border)',
+                            color: 'var(--prisme-ink-muted)',
+                          }
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
             </div>
 
-            <Switch
-              size="sm"
-              label={t('bypass.systemApps')}
-              color={accentHex}
-              checked={showSystemApps}
-              onChange={setShowSystemApps}
-            />
+            <div className="min-w-[160px]">
+              <GlassToggle
+                label={t('bypass.systemApps')}
+                color={accentHex}
+                checked={showSystemApps}
+                onChange={setShowSystemApps}
+              />
+            </div>
           </div>
 
-          <div data-bypass-app-list="" className="flex max-h-[460px] flex-col gap-2 overflow-y-auto pr-0.5">
-            {filteredApps.length === 0 ? (
+          <div
+            ref={appListRef}
+            data-bypass-app-list=""
+            data-total-filtered={filteredApps.length}
+            data-rendered-apps={visibleApps.length}
+            className="flex max-h-[460px] flex-col gap-2 overflow-y-auto pr-0.5"
+          >
+            {visibleApps.length === 0 ? (
               <p className="py-6 text-center text-xs text-[var(--prisme-ink-muted)]">
                 {t('bypass.empty')}
               </p>
             ) : (
-              filteredApps.map((app) => {
-                const selected = bypassSet.has(app.packageName)
-                const initials = app.label.slice(0, 2).toUpperCase()
-                return (
-                  <div
-                    key={app.packageName}
-                    data-bypass-app-row={app.packageName}
-                    className="bento-subpanel flex min-h-[56px] items-center justify-between gap-3 rounded-2xl px-3.5 py-2"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      {app.iconUrl ? (
-                        <img
-                          src={app.iconUrl}
-                          alt=""
-                          loading="lazy"
-                          className="size-9 shrink-0 rounded-xl object-cover"
-                        />
-                      ) : (
-                        <div
-                          className="grid size-9 shrink-0 place-items-center rounded-xl border border-[var(--prisme-border)] text-xs font-semibold"
-                          style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                        >
-                          {initials}
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-medium">{app.label}</p>
-                        <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
-                          {app.packageName}
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={selected}
-                      aria-label={`${app.label} (${app.packageName})`}
-                      onClick={() => onToggleBypass(app.packageName)}
-                      className="relative inline-flex min-h-[44px] min-w-[54px] shrink-0 cursor-pointer items-center justify-end"
+              <>
+                {visibleApps.map((app) => {
+                  const selected = bypassSet.has(app.packageName)
+                  const initials = app.label.slice(0, 2).toUpperCase()
+                  return (
+                    <div
+                      key={app.packageName}
+                      data-bypass-app-row={app.packageName}
+                      className="bento-subpanel prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 rounded-2xl px-3.5 py-2"
                     >
-                      <span
-                        className="relative inline-flex h-7 w-12 items-center rounded-full p-0.5 transition-colors"
-                        style={{
-                          backgroundColor: selected ? accentHex : 'rgba(128, 128, 128, 0.28)',
-                        }}
+                      <div className="flex min-w-0 items-center gap-3">
+                        {app.iconUrl ? (
+                          <img
+                            src={app.iconUrl}
+                            alt=""
+                            loading="lazy"
+                            className="size-9 shrink-0 rounded-xl object-cover"
+                          />
+                        ) : (
+                          <div
+                            className="grid size-9 shrink-0 place-items-center rounded-xl border border-[var(--prisme-border)] text-xs font-semibold"
+                            style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                          >
+                            {initials}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium">{app.label}</p>
+                          <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
+                            {app.packageName}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={selected}
+                        aria-label={`${app.label} (${app.packageName})`}
+                        onClick={() => onToggleBypass(app.packageName)}
+                        className="relative inline-flex min-h-[44px] min-w-[54px] shrink-0 cursor-pointer items-center justify-end"
                       >
                         <span
-                          className={`inline-block size-6 rounded-full bg-white shadow-sm transition-transform ${
-                            selected ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </span>
-                    </button>
-                  </div>
-                )
-              })
+                          className="relative inline-flex h-7 w-12 items-center rounded-full p-0.5 transition-colors"
+                          style={{
+                            backgroundColor: selected ? accentHex : 'rgba(128, 128, 128, 0.28)',
+                          }}
+                        >
+                          <span
+                            className={`inline-block size-6 rounded-full bg-white shadow-sm transition-transform ${
+                              selected ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    </div>
+                  )
+                })}
+                {hasMoreApps && <div ref={loadMoreRef} data-bypass-load-more="" className="h-4 shrink-0" />}
+              </>
             )}
           </div>
         </section>
@@ -574,4 +632,4 @@ export function ProfilesBypassView({
       </GlassDialog>
     </div>
   )
-}
+})

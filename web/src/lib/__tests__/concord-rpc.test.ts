@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ConcordRpcClient,
+  extractDelaysFromHistory,
   sanitizeVpnSettingsForExport,
   validateAiBaseUrl,
   validateExternalUrl,
@@ -186,8 +187,8 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
   it('enforces strict GitHub HTTPS whitelist in openExternalUrl and exposes getAppMeta defaults', () => {
     const client = new ConcordRpcClient()
     const meta = client.getAppMeta()
-    expect(meta.versionName).toBe('0.2.8')
-    expect(meta.versionCode).toBe(9)
+    expect(meta.versionName).toBe('0.2.9')
+    expect(meta.versionCode).toBe(10)
     expect(meta.githubRepo).toBe('Prot0Type0/prisme-concord')
 
     expect(client.openExternalUrl('https://github.com/Prot0Type0/prisme-concord').ok).toBe(true)
@@ -333,5 +334,133 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
     expect(validateAiBaseUrl('http://evil.example.com/v1').ok).toBe(false)
     expect(validateAiBaseUrl('https://169.254.169.254/latest').ok).toBe(false)
     expect(validateAiBaseUrl('https://user@api.openai.com/v1').ok).toBe(false)
+  })
+
+  it('omits empty url in delay.test / delay.run, defaults timeout to 8000ms, and hydrates proxy delay history', async () => {
+    expect(DEFAULT_VPN_SETTINGS.testTimeoutMs).toBe(8000)
+
+    const client = new ConcordRpcClient()
+    const w = (globalThis as unknown as { window: Window }).window
+    const sent: Array<{ id?: number; method: string; params?: Record<string, unknown> }> = []
+
+    w.PrismeConcordBridge = {
+      sendRpc: (frameJson: string) => {
+        const frame = JSON.parse(frameJson) as {
+          id?: number
+          method: string
+          params?: Record<string, unknown>
+        }
+        sent.push(frame)
+        if (frame.method === 'core.hello' && frame.id !== undefined) {
+          queueMicrotask(() => {
+            w.__prismeRpcMessage?.(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { protocol: 1, server: { name: 'concord', version: 'test' }, methods: [] },
+              })
+            )
+          })
+        } else if (frame.method === 'delay.test' && frame.id !== undefined) {
+          queueMicrotask(() => {
+            w.__prismeRpcMessage?.(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { name: String(frame.params?.proxy || ''), url: '', value: 129 },
+              })
+            )
+          })
+        } else if (frame.method === 'delay.run' && frame.id !== undefined) {
+          queueMicrotask(() => {
+            w.__prismeRpcMessage?.(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: { sub: 77, snapshot: {} },
+              })
+            )
+            queueMicrotask(() => {
+              w.__prismeRpcMessage?.(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: '$/event',
+                  params: {
+                    sub: 77,
+                    data: [
+                      { type: 'result', name: 'JP-01', url: '', value: 88 },
+                      { type: 'done' },
+                    ],
+                  },
+                })
+              )
+            })
+          })
+        } else if (frame.method === 'proxy.states' && frame.id !== undefined) {
+          queueMicrotask(() => {
+            w.__prismeRpcMessage?.(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: frame.id,
+                result: {
+                  proxies: [
+                    {
+                      name: 'JP-01',
+                      udp: true,
+                      alive: true,
+                      history: [{ time: 1000, delay: 145 }],
+                      extra: [
+                        {
+                          url: 'http://www.gstatic.com/generate_204',
+                          alive: true,
+                          history: [{ time: 2000, delay: 92 }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              })
+            )
+          })
+        }
+        return ''
+      },
+    }
+
+    // 1. Empty url must be omitted from delay.test params, with 8000ms default timeout
+    const d1 = await client.testDelay('JP-01', '')
+    expect(d1.value).toBe(129)
+    const testFrame = sent.find((f) => f.method === 'delay.test')
+    expect(testFrame?.params).toEqual({ proxy: 'JP-01', timeout: 8000 })
+    expect('url' in (testFrame?.params ?? {})).toBe(false)
+
+    // 2. Empty url must also be omitted from delay.run params
+    const batchResults: number[] = []
+    await new Promise<void>((resolve) => {
+      client.runDelayBatch(
+        ['JP-01'],
+        (r) => batchResults.push(r.value),
+        resolve,
+        '   '
+      )
+    })
+    expect(batchResults).toEqual([88])
+    const runFrame = sent.find((f) => f.method === 'delay.run')
+    expect(runFrame?.params).toMatchObject({ proxies: ['JP-01'], timeout: 8000, concurrency: 6 })
+    expect('url' in (runFrame?.params ?? {})).toBe(false)
+
+    // 3. proxy.states + extractDelaysFromHistory prioritizes matching extra URL, falls back to history tail, and maps 0 -> -1
+    const states = await client.getProxyStates()
+    expect(extractDelaysFromHistory(states.proxies, 'http://www.gstatic.com/generate_204')).toEqual({
+      'JP-01': 92,
+    })
+    expect(extractDelaysFromHistory(states.proxies, 'https://other.example.com')).toEqual({
+      'JP-01': 145,
+    })
+    expect(
+      extractDelaysFromHistory([
+        { name: 'Dead-Node', history: [{ time: 10, delay: 50 }, { time: 20, delay: 0 }] },
+      ])
+    ).toEqual({ 'Dead-Node': -1 })
   })
 })

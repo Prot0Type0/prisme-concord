@@ -163,12 +163,19 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             .addPathHandler("/", WwwAssetsPathHandler())
             .build()
 
+        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val initialDark = nightMask == Configuration.UI_MODE_NIGHT_YES
+        val initialBg = if (initialDark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
+        window.decorView.setBackgroundColor(initialBg)
+
         webView = WebView(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(Color.TRANSPARENT)
+            // Keep WebView opaque so Android SurfaceFlinger uses the fast HWC non-alpha path
+            // and never flashes white/black on cold start.
+            setBackgroundColor(initialBg)
             overScrollMode = WebView.OVER_SCROLL_NEVER
         }
 
@@ -253,8 +260,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         setupInsetsListener()
         ipcClient.start()
 
-        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        applySystemBarStyle(isDark = nightMask == Configuration.UI_MODE_NIGHT_YES)
+        applySystemBarStyle(isDark = initialDark)
 
         webView.loadUrl(APP_ENTRY_URL)
 
@@ -368,6 +374,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun applySystemBarStyle(isDark: Boolean) {
+        val bgColor = if (isDark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
+        window.decorView.setBackgroundColor(bgColor)
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(bgColor)
+        }
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = !isDark
         controller.isAppearanceLightNavigationBars = !isDark
@@ -503,6 +514,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         private const val APP_DOMAIN = "localhost"
         private const val APP_ENTRY_URL = "https://localhost/index.html"
         private const val MAX_PROFILE_IMPORT_BYTES = 16L * 1024L * 1024L
+        private const val OPAQUE_BG_LIGHT = 0xFFF4EFE6.toInt()
+        private const val OPAQUE_BG_DARK = 0xFF0B0E14.toInt()
         const val EXTRA_AUTO_START_VPN = "dev.prisme.concord.extra.AUTO_START_VPN"
         private val SAFE_PACKAGE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 

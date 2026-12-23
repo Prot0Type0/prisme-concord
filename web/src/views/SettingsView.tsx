@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   Check,
   Cpu,
@@ -19,7 +19,6 @@ import {
   Upload,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
@@ -29,16 +28,18 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
-import { Switch } from '@/components/liquid-glass/controls/Switch'
+import { GlassField } from '@/components/GlassField'
+import { GlassPillButton } from '@/components/GlassPillButton'
+import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
+import { GlassToggle } from '@/components/GlassToggle'
 import { ScrollSafeSlider } from '@/components/ScrollSafeSlider'
 import { concordRpc, validateAiBaseUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
 import { useI18n, type LanguagePreference } from '@/lib/i18n'
 import { notifyError, notifySuccess } from '@/lib/notify'
-import { ACCENT_PRESETS } from '@/lib/theme'
+import { ACCENT_PRESETS, applyLiteMode, applyOpticalSurfaceVars } from '@/lib/theme'
 import type {
   AiProvider,
   AppMetaInfo,
@@ -57,6 +58,7 @@ export type SettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
 interface SettingsViewProps {
   initialCategory?: SettingsCategory
+  categorySignal?: { category: SettingsCategory; seq: number }
   prefs: OpticalPreferences
   vpnSettings: VpnSettings
   processMem: ProcessMemoryInfo | null
@@ -84,14 +86,18 @@ interface SettingsViewProps {
   onDeletePack: (packId: string) => void
 }
 
+const FOLLOW_DEFAULT_URL_SENTINEL = '__follow__'
+
 const DELAY_URL_PRESETS = [
-  { value: 'https://www.gstatic.com/generate_204', label: 'Google gstatic (204)' },
-  { value: 'https://cp.cloudflare.com/generate_204', label: 'Cloudflare (204)' },
+  { value: 'https://www.gstatic.com/generate_204', label: 'Google gstatic (HTTPS 204 · FlClash)' },
+  { value: 'http://www.gstatic.com/generate_204', label: 'Google gstatic (HTTP 204 · CMFA)' },
+  { value: 'https://cp.cloudflare.com/generate_204', label: 'Cloudflare (HTTPS 204)' },
   { value: 'https://captive.apple.com/hotspot-detect.html', label: 'Apple Captive' },
 ]
 
-export function SettingsView({
+export const SettingsView = memo(function SettingsView({
   initialCategory = 'general',
+  categorySignal,
   prefs,
   vpnSettings,
   processMem,
@@ -119,7 +125,16 @@ export function SettingsView({
   onDeletePack,
 }: SettingsViewProps) {
   const { t, langPref, setLangPref } = useI18n()
-  const [category, setCategory] = useState<SettingsCategory>(initialCategory)
+  const renderCountRef = useRef(0)
+  renderCountRef.current += 1
+  const [category, setCategory] = useState<SettingsCategory>(
+    categorySignal?.category ?? initialCategory
+  )
+  useEffect(() => {
+    if (categorySignal && categorySignal.seq > 0) {
+      setCategory(categorySignal.category)
+    }
+  }, [categorySignal])
   const [pressureLevel, setPressureLevel] = useState<'0' | '1' | '2' | '3'>('0')
   const [pendingDeletePack, setPendingDeletePack] = useState<InstalledPack | null>(null)
   const [showSavedBadge, setShowSavedBadge] = useState(false)
@@ -177,7 +192,7 @@ export function SettingsView({
   useEffect(() => setDraftAiModel(vpnSettings.aiModel), [vpnSettings.aiModel])
   useEffect(() => setDraftAiPrompt(vpnSettings.aiSystemPrompt), [vpnSettings.aiSystemPrompt])
   useEffect(() => {
-    setFetchedModels([])
+    setFetchedModels((prev) => (prev.length === 0 ? prev : []))
     setCustomModelMode(false)
   }, [vpnSettings.aiProvider])
 
@@ -313,10 +328,21 @@ export function SettingsView({
     { id: 'appearance', label: t('settings.cat.appearance'), icon: Palette },
   ]
 
-  const isPresetDelayUrl = DELAY_URL_PRESETS.some((p) => p.value === vpnSettings.testUrl)
+  const trimmedTestUrl = vpnSettings.testUrl.trim()
+  const isPresetDelayUrl = DELAY_URL_PRESETS.some((p) => p.value === trimmedTestUrl)
+  const delayPresetSelectValue =
+    trimmedTestUrl === ''
+      ? FOLLOW_DEFAULT_URL_SENTINEL
+      : isPresetDelayUrl
+        ? trimmedTestUrl
+        : 'custom'
 
   return (
-    <div className="flex flex-col gap-4">
+    <div
+      data-settings-view=""
+      data-render-count={renderCountRef.current}
+      className="flex flex-col gap-4"
+    >
       {/* FlClash-style clear category header */}
       <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
         <div className="flex items-start justify-between gap-3">
@@ -397,14 +423,14 @@ export function SettingsView({
             />
 
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
-              <Switch
+              <GlassToggle
                 label={t('settings.general.autoConnect')}
                 description={t('settings.general.autoConnectDesc')}
                 color={accentHex}
                 checked={vpnSettings.autoConnect}
                 onChange={(checked) => onUpdateVpnSettings({ autoConnect: checked })}
               />
-              <Switch
+              <GlassToggle
                 label={t('settings.general.notifSpeed')}
                 description={t('settings.general.notifSpeedDesc')}
                 color={accentHex}
@@ -421,22 +447,20 @@ export function SettingsView({
                 </p>
               </div>
               <div className="flex flex-wrap gap-2.5">
-                <GlassButton
+                <GlassPillButton
                   size="md"
                   icon={<Download className="size-4" />}
-                  iconPosition="start"
                   onClick={onExportPreferences}
                 >
                   {t('settings.general.exportJson')}
-                </GlassButton>
-                <GlassButton
+                </GlassPillButton>
+                <GlassPillButton
                   size="md"
                   icon={<Upload className="size-4" />}
-                  iconPosition="start"
                   onClick={() => jsonInputRef.current?.click()}
                 >
                   {t('settings.general.importJson')}
-                </GlassButton>
+                </GlassPillButton>
                 <input
                   ref={jsonInputRef}
                   type="file"
@@ -457,17 +481,24 @@ export function SettingsView({
             </div>
           </section>
 
-          <section className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
+          <section data-delay-settings-card="" className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
             <h2 className="text-base font-semibold">{t('settings.general.delayTitle')}</h2>
 
             <GlassSelect
               label={t('settings.general.delayPreset')}
               className="w-full"
-              value={isPresetDelayUrl ? vpnSettings.testUrl : 'custom'}
+              value={delayPresetSelectValue}
               onValueChange={(v) => {
-                if (v && v !== 'custom') onUpdateVpnSettings({ testUrl: v })
+                if (!v || v === 'custom') return
+                const nextUrl = v === FOLLOW_DEFAULT_URL_SENTINEL ? '' : v
+                setDraftTestUrl(nextUrl)
+                onUpdateVpnSettings({ testUrl: nextUrl })
               }}
               options={[
+                {
+                  value: FOLLOW_DEFAULT_URL_SENTINEL,
+                  label: t('settings.general.delayFollowDefault'),
+                },
                 ...DELAY_URL_PRESETS,
                 { value: 'custom', label: t('settings.general.delayCustomUrl') },
               ]}
@@ -477,23 +508,25 @@ export function SettingsView({
               <label htmlFor="delay-url-input" className="text-xs font-medium text-[var(--prisme-ink-muted)]">
                 {t('settings.general.delayCustomUrl')}
               </label>
-              <GlassInput
+              <GlassField
                 id="delay-url-input"
                 size="lg"
                 className="w-full"
                 type="url"
+                placeholder={t('settings.general.delayFollowPlaceholder')}
                 value={draftTestUrl}
                 onValueChange={(v) => {
                   setDraftTestUrl(v)
-                  scheduleVpnPatch({ testUrl: v })
+                  scheduleVpnPatch({ testUrl: v.trim() })
                 }}
+                clearable
               />
             </div>
 
             <ScrollSafeSlider
               label={t('settings.general.delayTimeout')}
               min={1500}
-              max={10000}
+              max={15000}
               step={500}
               value={draftTimeoutMs}
               color={accentHex}
@@ -507,7 +540,7 @@ export function SettingsView({
             <ScrollSafeSlider
               label={t('settings.general.delayConcurrency')}
               min={1}
-              max={16}
+              max={32}
               step={1}
               value={draftConcurrency}
               color={accentHex}
@@ -545,7 +578,7 @@ export function SettingsView({
             </div>
 
             <div className="bento-subpanel rounded-2xl p-4">
-              <Switch
+              <GlassToggle
                 label={t('settings.ai.enable')}
                 description={t('settings.ai.enableDesc')}
                 color={accentHex}
@@ -583,7 +616,7 @@ export function SettingsView({
                     <label htmlFor="ai-base-url-input" className="text-xs font-medium">
                       {t('settings.ai.baseUrl')}
                     </label>
-                    <GlassInput
+                    <GlassField
                       id="ai-base-url-input"
                       size="md"
                       className="w-full"
@@ -596,6 +629,7 @@ export function SettingsView({
                       }
                       value={draftAiBaseUrl}
                       onValueChange={setDraftAiBaseUrl}
+                      clearable
                     />
                   </div>
 
@@ -604,16 +638,15 @@ export function SettingsView({
                       <label htmlFor="ai-model-input" className="text-xs font-medium">
                         {t('settings.ai.model')}
                       </label>
-                      <GlassButton
+                      <GlassPillButton
                         size="sm"
                         data-ai-fetch-models=""
                         disabled={fetchingModels}
                         icon={<RefreshCw className={fetchingModels ? 'size-3.5 animate-spin' : 'size-3.5'} />}
-                        iconPosition="start"
                         onClick={() => void handleFetchAiModels(false)}
                       >
                         {fetchingModels ? t('settings.ai.fetchingModels') : t('settings.ai.fetchModels')}
-                      </GlassButton>
+                      </GlassPillButton>
                     </div>
 
                     {fetchedModels.length > 0 && (
@@ -650,7 +683,7 @@ export function SettingsView({
                     )}
 
                     {(fetchedModels.length === 0 || customModelMode) && (
-                      <GlassInput
+                      <GlassField
                         id="ai-model-input"
                         size="md"
                         className="w-full"
@@ -688,7 +721,7 @@ export function SettingsView({
                       </span>
                     </div>
 
-                    <GlassInput
+                    <GlassField
                       id="ai-api-key-input"
                       type="password"
                       autoComplete="off"
@@ -700,23 +733,22 @@ export function SettingsView({
                     />
 
                     <div className="flex flex-wrap gap-2">
-                      <GlassButton
+                      <GlassPillButton
                         size="sm"
                         disabled={savingAiKey || !draftAiKey.trim()}
                         onClick={() => void handleSaveAiKey(draftAiKey)}
                       >
                         {t('settings.ai.apiKeySave')}
-                      </GlassButton>
+                      </GlassPillButton>
                       {vpnSettings.aiHasApiKey && (
-                        <GlassButton
+                        <GlassPillButton
                           size="sm"
                           disabled={savingAiKey}
                           icon={<Trash2 className="size-3.5" />}
-                          iconPosition="start"
                           onClick={() => void handleSaveAiKey('')}
                         >
                           {t('settings.ai.apiKeyClear')}
-                        </GlassButton>
+                        </GlassPillButton>
                       )}
                     </div>
 
@@ -741,18 +773,19 @@ export function SettingsView({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                    <GlassButton size="sm" onClick={handleSaveAiConfig}>
+                    <GlassPillButton size="sm" onClick={handleSaveAiConfig}>
                       {t('settings.ai.saveConfig')}
-                    </GlassButton>
+                    </GlassPillButton>
                     {onOpenAiChat && (
-                      <GlassButton
+                      <GlassPillButton
                         size="sm"
+                        tone="accent"
+                        accentHex={accentHex}
                         icon={<Sparkles className="size-3.5" />}
-                        iconPosition="start"
                         onClick={onOpenAiChat}
                       >
                         {t('companion.aiOpen')}
-                      </GlassButton>
+                      </GlassPillButton>
                     )}
                   </div>
                 </div>
@@ -782,27 +815,25 @@ export function SettingsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <GlassButton
+                <GlassPillButton
                   size="md"
                   disabled={checkingUpdate}
                   icon={<RefreshCw className={checkingUpdate ? 'size-4 animate-spin' : 'size-4'} />}
-                  iconPosition="start"
                   onClick={() => void handleCheckUpdates()}
                 >
                   {checkingUpdate ? t('settings.about.checking') : t('settings.about.checkUpdates')}
-                </GlassButton>
+                </GlassPillButton>
 
                 {appMeta.githubUrl && (
-                  <GlassButton
+                  <GlassPillButton
                     size="md"
                     icon={<ExternalLink className="size-4" />}
-                    iconPosition="start"
                     onClick={() => {
                       concordRpc.openExternalUrl(appMeta.githubUrl)
                     }}
                   >
                     {t('settings.about.openGithub')}
-                  </GlassButton>
+                  </GlassPillButton>
                 )}
               </div>
             </div>
@@ -923,21 +954,21 @@ export function SettingsView({
             />
 
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
-              <Switch
+              <GlassToggle
                 label={t('settings.vpn.ipv6')}
                 description={t('settings.vpn.ipv6Desc')}
                 color={accentHex}
                 checked={vpnSettings.ipv6}
                 onChange={(checked) => onUpdateVpnSettings({ ipv6: checked })}
               />
-              <Switch
+              <GlassToggle
                 label={t('settings.vpn.bypassLan')}
                 description={t('settings.vpn.bypassLanDesc')}
                 color={accentHex}
                 checked={vpnSettings.bypassLan}
                 onChange={(checked) => onUpdateVpnSettings({ bypassLan: checked })}
               />
-              <Switch
+              <GlassToggle
                 label={t('settings.vpn.allowLan')}
                 description={t('settings.vpn.allowLanDesc')}
                 color={accentHex}
@@ -947,7 +978,7 @@ export function SettingsView({
             </div>
 
             <div className="flex flex-col gap-2.5 border-t border-[var(--prisme-border)] pt-4">
-              <GlassSelect
+              <GlassPopoverSelect
                 label={t('settings.vpn.mixedPort')}
                 className="w-full"
                 value={
@@ -976,7 +1007,7 @@ export function SettingsView({
                 <label htmlFor="mixed-port-input" className="text-[11px] text-[var(--prisme-ink-muted)]">
                   {t('settings.vpn.mixedPortDesc')}
                 </label>
-                <GlassInput
+                <GlassField
                   id="mixed-port-input"
                   size="md"
                   className="w-full"
@@ -1004,12 +1035,12 @@ export function SettingsView({
             </h2>
 
             <div className="flex flex-wrap gap-3">
-              <GlassButton size="lg" onClick={() => void onClearDnsCache()}>
+              <GlassPillButton size="lg" onClick={() => void onClearDnsCache()}>
                 {t('settings.vpn.clearDns')}
-              </GlassButton>
-              <GlassButton size="lg" onClick={() => void onFlushFakeIp()}>
+              </GlassPillButton>
+              <GlassPillButton size="lg" onClick={() => void onFlushFakeIp()}>
                 {t('settings.vpn.flushFakeIp')}
-              </GlassButton>
+              </GlassPillButton>
             </div>
 
             <div className="border-t border-[var(--prisme-border)] pt-4">
@@ -1069,14 +1100,14 @@ export function SettingsView({
             />
 
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
-              <Switch
+              <GlassToggle
                 label={t('settings.core.unifiedDelay')}
                 description={t('settings.core.unifiedDelayDesc')}
                 color={accentHex}
                 checked={vpnSettings.unifiedDelay}
                 onChange={(checked) => onUpdateVpnSettings({ unifiedDelay: checked })}
               />
-              <Switch
+              <GlassToggle
                 label={t('settings.core.tcpConcurrent')}
                 description={t('settings.core.tcpConcurrentDesc')}
                 color={accentHex}
@@ -1094,14 +1125,13 @@ export function SettingsView({
                   {t('settings.core.memoryDesc')}
                 </p>
               </div>
-              <GlassButton
+              <GlassPillButton
                 size="sm"
                 icon={<RefreshCw className="size-3.5" />}
-                iconPosition="start"
                 onClick={onRefreshMemory}
               >
                 {t('settings.core.refreshMem')}
-              </GlassButton>
+              </GlassPillButton>
             </div>
 
             {processMem && (
@@ -1252,57 +1282,76 @@ export function SettingsView({
               </div>
 
               <div className="flex flex-col gap-5 border-t border-[var(--prisme-border)] pt-4">
-                <ScrollSafeSlider
-                  label={t('studio.glassTint')}
-                  min={40}
-                  max={92}
-                  step={2}
-                  value={draftGlassTint}
-                  color={accentHex}
-                  formatValue={(v) => `${v}%`}
-                  onChange={(v) => {
-                    setDraftGlassTint(v)
-                    schedulePrefsPatch({ glassTint: v })
-                  }}
-                />
-                <ScrollSafeSlider
-                  label={t('studio.backdrop')}
-                  min={25}
-                  max={100}
-                  step={5}
-                  value={draftBackdrop}
-                  color={accentHex}
-                  formatValue={(v) => `${v}%`}
-                  onChange={(v) => {
-                    setDraftBackdrop(v)
-                    schedulePrefsPatch({ backdropIntensity: v })
-                  }}
-                />
-                <ScrollSafeSlider
-                  label={t('studio.blur')}
-                  min={0}
-                  max={10}
-                  step={1}
-                  value={draftGlassBlur}
-                  color={accentHex}
-                  formatValue={(v) => `${v} px`}
-                  onChange={(v) => {
-                    setDraftGlassBlur(v)
-                    schedulePrefsPatch({ glassBlur: v })
-                  }}
-                />
+                <div data-optical-slider="backdrop">
+                  <ScrollSafeSlider
+                    label={t('studio.backdrop')}
+                    min={0}
+                    max={100}
+                    step={2}
+                    value={draftBackdrop}
+                    color={accentHex}
+                    formatValue={(v) => `${v}%`}
+                    onChange={(v) => {
+                      setDraftBackdrop(v)
+                      applyOpticalSurfaceVars(isDark, {
+                        glassTint: draftGlassTint,
+                        glassBlur: draftGlassBlur,
+                        backdropIntensity: v,
+                      })
+                      schedulePrefsPatch({ backdropIntensity: v })
+                    }}
+                  />
+                </div>
+                <div data-optical-slider="tint">
+                  <ScrollSafeSlider
+                    label={t('studio.glassTint')}
+                    min={18}
+                    max={92}
+                    step={2}
+                    value={draftGlassTint}
+                    color={accentHex}
+                    formatValue={(v) => `${v}%`}
+                    onChange={(v) => {
+                      setDraftGlassTint(v)
+                      applyOpticalSurfaceVars(isDark, {
+                        glassTint: v,
+                        glassBlur: draftGlassBlur,
+                        backdropIntensity: draftBackdrop,
+                      })
+                      schedulePrefsPatch({ glassTint: v })
+                    }}
+                  />
+                </div>
+                <div data-optical-slider="blur">
+                  <ScrollSafeSlider
+                    label={t('studio.blur')}
+                    min={0}
+                    max={12}
+                    step={1}
+                    value={draftGlassBlur}
+                    color={accentHex}
+                    formatValue={(v) => `${v} px`}
+                    onChange={(v) => {
+                      setDraftGlassBlur(v)
+                      applyOpticalSurfaceVars(isDark, {
+                        glassTint: draftGlassTint,
+                        glassBlur: v,
+                        backdropIntensity: draftBackdrop,
+                      })
+                      schedulePrefsPatch({ glassBlur: v })
+                    }}
+                  />
+                </div>
 
-                <Switch
+                <GlassToggle
                   label={t('studio.batterySaver')}
                   description={t('studio.batterySaverDesc')}
                   color={accentHex}
                   checked={prefs.reducedEffects}
-                  onChange={(checked) =>
-                    onUpdatePrefs({
-                      reducedEffects: checked,
-                      backdropIntensity: checked ? 40 : 75,
-                    })
-                  }
+                  onChange={(checked) => {
+                    applyLiteMode(checked)
+                    onUpdatePrefs({ reducedEffects: checked })
+                  }}
                 />
               </div>
 
@@ -1323,12 +1372,8 @@ export function SettingsView({
                 </div>
 
                 <GlassCard
-                  tint={
-                    isDark
-                      ? Math.max(0.5, Math.min(0.82, prefs.glassTint / 100))
-                      : Math.max(0.45, Math.min(0.92, prefs.glassTint / 100))
-                  }
-                  blur={prefs.glassBlur}
+                  tint={Math.max(0.18, Math.min(0.92, draftGlassTint / 100))}
+                  blur={draftGlassBlur}
                   optics={
                     isDark
                       ? { tintColor: '#121824', borderColor: '#ffffff', borderAlpha: 0.14 }
@@ -1339,7 +1384,7 @@ export function SettingsView({
                   <div>
                     <p className="text-xs font-semibold">{t('studio.previewTitle')}</p>
                     <p className="mt-0.5 text-[11px] opacity-70">
-                      {prefs.glassTint}% · {prefs.glassBlur}px
+                      {draftBackdrop}% · {draftGlassTint}% · {draftGlassBlur}px
                     </p>
                   </div>
                   <Sparkles className="size-4 shrink-0" />
@@ -1409,18 +1454,13 @@ export function SettingsView({
                     </p>
                   </div>
 
-                  <GlassButton
+                  <GlassPillButton
                     size="md"
-                    material={activePackId === null ? 'tinted' : 'clear'}
-                    className={
-                      activePackId === null
-                        ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                        : ''
-                    }
+                    tone={activePackId === null ? 'active' : 'default'}
                     onClick={() => onActivatePack(null)}
                   >
                     {activePackId === null ? t('profiles.active') : t('studio.use')}
-                  </GlassButton>
+                  </GlassPillButton>
                 </div>
 
                 {packs.map((pack) => {
@@ -1469,26 +1509,20 @@ export function SettingsView({
                       </div>
 
                       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--prisme-border)] pt-2.5">
-                        <GlassButton
+                        <GlassPillButton
                           size="sm"
-                          material={isActive ? 'tinted' : 'clear'}
-                          className={
-                            isActive
-                              ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                              : ''
-                          }
+                          tone={isActive ? 'active' : 'default'}
                           onClick={() => onActivatePack(isActive ? null : pack.id)}
                         >
                           {isActive ? t('profiles.active') : t('studio.activate')}
-                        </GlassButton>
-                        <GlassButton
+                        </GlassPillButton>
+                        <GlassPillButton
                           size="sm"
                           icon={<Trash2 className="size-3.5" />}
-                          iconPosition="start"
                           onClick={() => setPendingDeletePack(pack)}
                         >
                           {t('studio.remove')}
-                        </GlassButton>
+                        </GlassPillButton>
                       </div>
                     </div>
                   )
@@ -1542,4 +1576,4 @@ export function SettingsView({
       </GlassDialog>
     </div>
   )
-}
+})

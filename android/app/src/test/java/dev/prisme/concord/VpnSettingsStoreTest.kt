@@ -221,4 +221,45 @@ class VpnSettingsStoreTest {
         }
         assertTrue("SSRF metadata aiBaseUrl must be rejected", rejectedSsrf)
     }
+
+    @Test
+    fun delayParityDefaultsEmptyTestUrlFollowsProfileAndConcurrency32() {
+        val dir = tempFolder.newFolder("delay_parity")
+        val store = VpnSettingsStore(dir)
+        val defaults = store.getSettings()
+        assertEquals(8000, defaults.testTimeoutMs)
+        assertEquals(6, defaults.testConcurrency)
+        assertEquals("https://www.gstatic.com/generate_204", defaults.testUrl)
+        assertEquals("https://www.gstatic.com/generate_204", defaults.toCoreOptionsJson().getString("testUrl"))
+        assertEquals(8000, defaults.toCoreOptionsJson().getInt("delayTestTimeout"))
+
+        // Empty testUrl ("") means follow profile/group default and MUST be omitted from toCoreOptionsJson()
+        val (_, emptyUrl) = store.updateSettings(
+            JSONObject()
+                .put("testUrl", "")
+                .put("testConcurrency", 32),
+        )
+        assertEquals("", emptyUrl.testUrl)
+        assertEquals(32, emptyUrl.testConcurrency)
+        assertFalse("Empty testUrl must be omitted from core options", emptyUrl.toCoreOptionsJson().has("testUrl"))
+        assertFalse("Empty testUrl must be omitted from core patch options", emptyUrl.toCorePatchJson().getJSONObject("options").has("testUrl"))
+
+        // Reload from disk preserves empty testUrl and concurrency 32
+        val reloaded = VpnSettingsStore(dir).getSettings()
+        assertEquals("", reloaded.testUrl)
+        assertEquals(32, reloaded.testConcurrency)
+        assertFalse(reloaded.toCoreOptionsJson().has("testUrl"))
+
+        // Invalid non-empty URL does not clobber existing testUrl; valid HTTP(S) URL updates cleanly
+        val (_, afterInvalid) = store.updateSettings(JSONObject().put("testUrl", "ftp://bad.example.com"))
+        assertEquals("", afterInvalid.testUrl)
+
+        val (_, cmfaHttp) = store.updateSettings(JSONObject().put("testUrl", "http://www.gstatic.com/generate_204"))
+        assertEquals("http://www.gstatic.com/generate_204", cmfaHttp.testUrl)
+        assertEquals("http://www.gstatic.com/generate_204", cmfaHttp.toCoreOptionsJson().getString("testUrl"))
+
+        // Clamping above 32 stays capped at 32
+        val (_, clampedHigh) = store.updateSettings(JSONObject().put("testConcurrency", 64))
+        assertEquals(32, clampedHigh.testConcurrency)
+    }
 }

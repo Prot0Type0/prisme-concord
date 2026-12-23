@@ -26,6 +26,8 @@ import type {
   ProcessMemoryInfo,
   ProfileRecord,
   ProxyGroups,
+  ProxyState,
+  ProxyStates,
   RuleEntry,
   ServiceProbeItem,
   TrafficSample,
@@ -47,7 +49,7 @@ export const DEFAULT_VPN_SETTINGS: VpnSettings = {
   tunDns: '172.19.0.2',
   autoConnect: false,
   testUrl: 'https://www.gstatic.com/generate_204',
-  testTimeoutMs: 5000,
+  testTimeoutMs: 8000,
   testConcurrency: 6,
   logLevel: 'info',
   findProcessMode: 'strict',
@@ -1117,6 +1119,36 @@ export class DemoConcordEngine {
 
   getProxyGroups(): ProxyGroups {
     return structuredClone(this.groups)
+  }
+
+  getProxyStates(names?: string[]): ProxyStates {
+    const now = Date.now()
+    const defaultUrl = this.vpnSettings.testUrl || 'https://www.gstatic.com/generate_204'
+    const allNames =
+      names && names.length > 0
+        ? names
+        : [
+            ...this.groups.groups.map((g) => g.name),
+            ...this.groups.nodes.map((n) => n.name),
+          ]
+    const seen = new Set<string>()
+    const proxies: ProxyState[] = []
+    for (const name of allNames) {
+      if (seen.has(name)) continue
+      seen.add(name)
+      const base = DEMO_BASE_LATENCY[name]
+      if (typeof base !== 'number') continue
+      const delay = base > 0 ? base : 0
+      const history = [{ time: now - 15_000, delay }]
+      proxies.push({
+        name,
+        udp: name !== 'REJECT',
+        alive: base > 0,
+        history,
+        extra: [{ url: defaultUrl, alive: base > 0, history }],
+      })
+    }
+    return { proxies }
   }
 
   selectProxy(group: string, proxy: string): { changed: boolean; seq: number } {

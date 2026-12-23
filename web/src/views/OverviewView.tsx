@@ -23,8 +23,6 @@ import {
   XCircle,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
-import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -35,8 +33,9 @@ import {
 } from '@/components/liquid-glass/glass-dialog'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { CompanionStage } from '@/components/CompanionStage'
+import { GlassPillButton } from '@/components/GlassPillButton'
 import { TrafficSparkline } from '@/components/TrafficSparkline'
-import { formatBytes, formatDuration } from '@/lib/format'
+import { formatBytes, formatDuration, latencyTone } from '@/lib/format'
 import {
   moveVisibleWidget,
   reorderWidget,
@@ -217,7 +216,6 @@ export function OverviewView({
   activePack,
   accentHex,
   isDark,
-  prefs,
   services,
   probingServices,
   isNative,
@@ -1075,19 +1073,14 @@ export function OverviewView({
         : t('vpn.connect').replace(/\s*VPN\s*$/i, '').replace(/^VPN\s*に/i, '')
 
       return (
-        <GlassCard
-          tint={
-            isDark
-              ? Math.max(0.55, Math.min(0.82, prefs.glassTint / 100))
-              : Math.max(0.5, Math.min(0.92, prefs.glassTint / 100))
-          }
-          blur={prefs.glassBlur}
-          optics={
-            isDark
-              ? { tintColor: '#121824', borderColor: '#ffffff', borderAlpha: 0.11 }
-              : { tintColor: '#fffdf9', borderColor: '#2d241a', borderAlpha: 0.08 }
-          }
-          className={`relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[22px] p-3.5' : 'gap-4 rounded-[28px] p-5'} ${editBottomPad}`}
+        <section
+          style={{
+            ...editOutline,
+            backgroundImage: isDark
+              ? `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 16%, transparent), transparent 64%)`
+              : `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 14%, transparent), transparent 64%)`,
+          }}
+          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[22px] p-3.5' : 'gap-4 rounded-[28px] p-5'} ${editBottomPad}`}
         >
           {renderEditChrome(widget)}
 
@@ -1260,7 +1253,7 @@ export function OverviewView({
           )}
 
           {renderCornerResizeHandle(widget)}
-        </GlassCard>
+        </section>
       )
     }
 
@@ -1328,8 +1321,18 @@ export function OverviewView({
                       {ipSummary ? ipSummary.ip : '—'}
                     </p>
                     <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
-                      {ipSummary?.meta || t('overview.outboundIp')}
+                      {ipSummary?.cc || ipSummary?.org
+                        ? [ipSummary.cc, ipSummary.org].filter(Boolean).join(' · ')
+                        : t('overview.outboundIp')}
                     </p>
+                    {typeof ipSummary?.delayMs === 'number' && (
+                      <p
+                        data-probe-cold-latency=""
+                        className="truncate font-mono text-[10px] tabular-nums text-[var(--prisme-ink-subtle)]"
+                      >
+                        {t('overview.coldProbeLabel')} · {ipSummary.delayMs}ms
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between gap-1 text-[11px]">
@@ -1389,18 +1392,17 @@ export function OverviewView({
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <GlassButton size="md" disabled={probingIp} onClick={onProbeOutboundIp}>
+                    <GlassPillButton size="md" disabled={probingIp} onClick={onProbeOutboundIp}>
                       {probingIp ? t('overview.checking') : t('overview.checkIp')}
-                    </GlassButton>
-                    <GlassButton
+                    </GlassPillButton>
+                    <GlassPillButton
                       size="md"
                       icon={<RefreshCw className={probingServices ? 'size-4 animate-spin' : 'size-4'} />}
-                      iconPosition="start"
                       disabled={probingServices}
                       onClick={onProbeServices}
                     >
                       {t('stage.probeAll')}
-                    </GlassButton>
+                    </GlassPillButton>
                   </div>
                 </div>
 
@@ -1422,8 +1424,14 @@ export function OverviewView({
                     </div>
                   </div>
                   {ipSummary?.meta && (
-                    <span className="max-w-[48%] truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
-                      {ipSummary.meta}
+                    <span
+                      data-probe-cold-latency=""
+                      className="max-w-[52%] truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]"
+                    >
+                      {[ipSummary.cc, ipSummary.org].filter(Boolean).join(' · ')}
+                      {typeof ipSummary.delayMs === 'number'
+                        ? `${ipSummary.cc || ipSummary.org ? ' · ' : ''}${t('overview.coldProbeLabel')} ${ipSummary.delayMs}ms`
+                        : ''}
                     </span>
                   )}
                 </div>
@@ -1577,14 +1585,13 @@ export function OverviewView({
                     {t('overview.telemetrySub')}
                   </p>
                 </div>
-                <GlassButton
+                <GlassPillButton
                   size="md"
                   icon={<Trash2 className="size-4" />}
-                  iconPosition="start"
                   onClick={() => void onReleaseMemory()}
                 >
                   {t('overview.trimPool')}
-                </GlassButton>
+                </GlassPillButton>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -1712,10 +1719,27 @@ export function OverviewView({
           <div className="min-w-0 flex-1">
             <span
               data-overview-node-pill=""
+              title={t('overview.nodeDelayTitle')}
               className="inline-flex min-h-[44px] max-w-full items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-panel)] px-3 text-xs text-[var(--prisme-ink-muted)]"
             >
               <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
-              <span className="truncate font-medium text-[var(--prisme-ink)]">{activeNodeName}</span>
+              <span className="min-w-0 truncate font-medium text-[var(--prisme-ink)]">
+                {activeNodeName}
+              </span>
+              {typeof activeDelayMs === 'number' && activeDelayMs !== 0 && (
+                <span
+                  data-overview-node-delay=""
+                  className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                    latencyTone(activeDelayMs).className
+                  }`}
+                >
+                  {activeDelayMs === -1
+                    ? t('proxies.timeout')
+                    : activeDelayMs < 0
+                      ? t('proxies.error')
+                      : `${activeDelayMs}ms`}
+                </span>
+              )}
             </span>
           </div>
 
@@ -1869,8 +1893,11 @@ export function OverviewView({
                   </span>
                 )}
                 {typeof ipSummary.delayMs === 'number' && (
-                  <span className="ml-auto shrink-0 font-mono tabular-nums text-[var(--prisme-ink-subtle)]">
-                    {ipSummary.delayMs}ms
+                  <span
+                    data-probe-modal-cold-latency=""
+                    className="ml-auto shrink-0 font-mono tabular-nums text-[var(--prisme-ink-subtle)]"
+                  >
+                    {t('overview.coldProbeLabel')} · {ipSummary.delayMs}ms
                   </span>
                 )}
               </div>

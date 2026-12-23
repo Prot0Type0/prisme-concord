@@ -49,6 +49,9 @@ interface CompanionStageProps {
   fastestAltNode?: { name: string; delayMs: number } | null
   aiEnabled?: boolean
   chatMode?: boolean
+  companionTitle?: string
+  activeModelLabel?: string
+  medallionCollapsed?: boolean
   externalMood?: 'thinking' | 'interact' | null
   compact?: boolean
   embedded?: boolean
@@ -94,15 +97,6 @@ const GYRO_STORAGE_KEY = 'prisme-companion-gyro-v1'
 const AUTO_THEME_VARIANT_KEY = 'prisme-companion-auto-variant-v1'
 const FRAMING_STORAGE_KEY = 'prisme-companion-framing-v1'
 const DEFAULT_FRAMING: CompanionFraming = { zoom: 1, offsetY: 0 }
-
-const STAGE_MOTES = [
-  { left: '14%', top: '76%', size: 4, dur: '6.8s', delay: '0s' },
-  { left: '28%', top: '62%', size: 3, dur: '7.6s', delay: '-2.1s' },
-  { left: '46%', top: '82%', size: 4, dur: '6.2s', delay: '-3.4s' },
-  { left: '68%', top: '70%', size: 3, dur: '7.4s', delay: '-1.2s' },
-  { left: '82%', top: '58%', size: 4, dur: '6.6s', delay: '-4.2s' },
-  { left: '58%', top: '44%', size: 3, dur: '8.2s', delay: '-2.8s' },
-]
 
 function loadFramingPref(): CompanionFraming {
   try {
@@ -220,12 +214,14 @@ function SoftMeshLive2dCanvas({
   empathy,
   onZoneTap,
   onDoubleTap,
+  onMedallionTap,
 }: {
   rig: Live2dRigManifest
   variantId: string | null
   empathy: EmpathySnapshot
   onZoneTap: (zone: 'headPat' | 'poke') => void
   onDoubleTap: () => void
+  onMedallionTap?: () => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -241,6 +237,7 @@ function SoftMeshLive2dCanvas({
   const burstRef = useRef(0)
   const bounceVelRef = useRef(0)
   const lastTapAtRef = useRef(0)
+  const boostUntilRef = useRef(0)
   const empathyRef = useRef<EmpathySnapshot>(empathy)
   empathyRef.current = empathy
 
@@ -312,23 +309,36 @@ function SoftMeshLive2dCanvas({
     const canvas = document.createElement('canvas')
     canvas.setAttribute('aria-label', 'Soft-mesh WebGL companion stage')
     canvas.setAttribute('data-companion-peek', empathyRef.current.compact ? 'half' : 'full')
-    canvas.className = 'block h-full w-full cursor-pointer rounded-2xl object-contain'
+    canvas.className = 'block h-full w-full cursor-pointer rounded-[inherit] object-contain'
     host.replaceChildren(canvas)
     canvasRef.current = canvas
 
-    const gl = canvas.getContext('webgl', {
+    const glOpts: WebGLContextAttributes = {
       alpha: true,
       premultipliedAlpha: true,
       antialias: true,
       depth: false,
       stencil: false,
       powerPreference: 'low-power',
-    })
+    }
+    const gl2 = canvas.getContext('webgl2', glOpts)
+    const gl: WebGLRenderingContext | WebGL2RenderingContext | null =
+      gl2 ?? canvas.getContext('webgl', glOpts)
     if (!gl) {
       if (canvas.parentNode === host) host.removeChild(canvas)
       if (canvasRef.current === canvas) canvasRef.current = null
       return
     }
+    const isWebGL2 = Boolean(gl2)
+    canvas.setAttribute('data-webgl-version', isWebGL2 ? '2' : '1')
+    const anisoExt =
+      gl.getExtension('EXT_texture_filter_anisotropic') ||
+      gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
+      gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
+    const maxAniso = anisoExt
+      ? Math.min(4, Number(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1)
+      : 1
+    const isPowerOfTwo = (n: number) => n > 0 && (n & (n - 1)) === 0
 
     let disposed = false
     let contextLost = false
@@ -448,7 +458,8 @@ function SoftMeshLive2dCanvas({
     const resize = () => {
       if (disposed || contextLost) return
       const rect = canvas.getBoundingClientRect()
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+      const isSmallMedallion = rect.width <= 160 || rect.height <= 160
+      const dpr = Math.min(window.devicePixelRatio || 1, isSmallMedallion ? 3 : 2)
       const w = Math.max(2, Math.round(rect.width * dpr))
       const h = Math.max(2, Math.round(rect.height * dpr))
       if (canvas.width !== w || canvas.height !== h) {
@@ -507,12 +518,22 @@ function SoftMeshLive2dCanvas({
           bitmap.close()
           continue
         }
+        const canMipmap =
+          isWebGL2 || (isPowerOfTwo(bitmap.width) && isPowerOfTwo(bitmap.height))
         gl.bindTexture(gl.TEXTURE_2D, tex)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+        if (canMipmap) {
+          gl.generateMipmap(gl.TEXTURE_2D)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+          if (anisoExt && maxAniso > 1) {
+            gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
+          }
+        } else {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+        }
         bitmap.close()
 
         const nx = Math.max(1, Math.min(32, Math.round(spec.grid?.[0] ?? 4)))
@@ -612,9 +633,19 @@ function SoftMeshLive2dCanvas({
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     const startMs = performance.now()
     let lastMs = startMs
+    let lastDrawMs = 0
+    let lastScrollAt = -1000
+    let prevMoodKey = ''
     let nextBlinkAt = startMs + 2800 + Math.random() * 2600
     let blinkStartAt = -1
     const BLINK_DURATION_MS = 230
+    const IDLE_FRAME_INTERVAL_MS = 33.3
+    const SCROLL_PAUSE_MS = 120
+
+    const onScroll = () => {
+      lastScrollAt = performance.now()
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
 
     const canvasW = rig.canvasWidth ?? rig.width ?? 832
     const canvasH = rig.canvasHeight ?? rig.height ?? 1248
@@ -642,6 +673,7 @@ function SoftMeshLive2dCanvas({
     const camHalfX = rig.camera?.halfSpanX ?? Math.max(0.62, charAspect * 0.85)
     const camHalfY = rig.camera?.halfSpanY ?? 0.76
     const peekFocusY = Math.max(0.18, Math.min(camFocusY, faceCenter[1] + 0.085))
+    const medallionFocusY = Math.max(0.14, Math.min(peekFocusY, faceCenter[1] + 0.025))
     const isParallaxOnly = rig.renderer === 'parallax-2d'
 
     syncBodyParams(effectiveLayersRef.current)
@@ -654,20 +686,54 @@ function SoftMeshLive2dCanvas({
     let eyeY = 0
     let bounceY = 0
     let peekBlend = empathyRef.current.compact ? 1 : 0
+    let medallionBlend = 0
 
     const render = (now: number) => {
       rafId = 0
       if (disposed || contextLost || document.hidden || !isVisible || !program) return
 
+      // Pause WebGL mesh uploads & draws during active scrolling so 120Hz scroll gets full GPU bandwidth
+      if (lastDrawMs > 0 && now - lastScrollAt < SCROLL_PAUSE_MS) {
+        if (!reducedMotion) rafId = requestAnimationFrame(render)
+        return
+      }
+
+      const emp = empathyRef.current
+      const isMedallionTarget =
+        emp.chatMode && canvas.clientWidth > 0 && canvas.clientWidth <= 110
+      const isBustPeekTarget =
+        emp.compact || (emp.chatMode && canvas.clientWidth > 110 && canvas.clientWidth < 180)
+      const currentMoodKey = moodForEmpathy(emp, now)
+      if (prevMoodKey && currentMoodKey !== prevMoodKey) {
+        boostUntilRef.current = Math.max(boostUntilRef.current, now + 1800)
+      }
+      prevMoodKey = currentMoodKey
+
+      const blendingStage =
+        Math.abs(peekBlend - (isBustPeekTarget ? 1 : 0)) > 0.01 ||
+        Math.abs(medallionBlend - (isMedallionTarget ? 1 : 0)) > 0.01
+      const isBoosted =
+        now < boostUntilRef.current ||
+        emp.gyroEnabled ||
+        (now < emp.reactionUntil && emp.reaction !== 'none') ||
+        blendingStage
+
+      // Throttle idle animation cleanly to 30fps (33.3ms); auto-boost to 60fps on interaction/gyro/mood/blend
+      if (!isBoosted && lastDrawMs > 0 && now - lastDrawMs < IDLE_FRAME_INTERVAL_MS - 1) {
+        if (!reducedMotion) rafId = requestAnimationFrame(render)
+        return
+      }
+      lastDrawMs = now
+
       const dt = clamp((now - lastMs) / 1000, 0.001, 0.05)
       lastMs = now
       const t = (now - startMs) / 1000
-      const emp = empathyRef.current
 
-      // Smoothly transition between full stage (0) and bust-up peek (1) — including <720px chatMode mini-stage
-      const isBustPeek =
-        emp.compact || (emp.chatMode && canvas.clientWidth > 0 && canvas.clientWidth < 180)
+      // Smoothly transition between full stage (0), bust-up peek (1), and <720px circular medallion portrait zoom
+      const isMedallion = isMedallionTarget
+      const isBustPeek = isBustPeekTarget
       peekBlend = lerp(peekBlend, isBustPeek ? 1 : 0, dt * 8)
+      medallionBlend = lerp(medallionBlend, isMedallion ? 1 : 0, dt * 10)
 
       // Full-body 2.5D gyroscope filter: 5s slow baseline auto-recenter + 1.5° deadzone
       const ptr = pointerRef.current
@@ -825,13 +891,11 @@ function SoftMeshLive2dCanvas({
 
       const viewAspect = canvas.width / Math.max(1, canvas.height)
       const safeViewAspect = Math.max(0.25, viewAspect)
-      // Smooth bust-up peek framing + user micro-tune zoom/offsetY (0 WebGL rebuilds!)
-      const activeFocusY = clamp(
-        lerp(camFocusY, peekFocusY, peekBlend) + emp.framing.offsetY,
-        0.1,
-        0.85
-      )
-      const zoomSpanScale = lerp(1.0, 0.76, peekBlend) / clamp(emp.framing.zoom, 0.8, 1.35)
+      // Smooth bust-up peek / circular medallion face-to-bust framing + user micro-tune zoom/offsetY (0 WebGL rebuilds!)
+      const baseFocusY = lerp(lerp(camFocusY, peekFocusY, peekBlend), medallionFocusY, medallionBlend)
+      const activeFocusY = clamp(baseFocusY + emp.framing.offsetY, 0.1, 0.85)
+      const baseSpan = lerp(lerp(1.0, 0.76, peekBlend), 0.5, medallionBlend)
+      const zoomSpanScale = baseSpan / clamp(emp.framing.zoom, 0.8, 1.35)
       const effectiveHalfY = Math.max(
         camHalfY * zoomSpanScale,
         (camHalfX * zoomSpanScale) / safeViewAspect
@@ -1125,6 +1189,7 @@ function SoftMeshLive2dCanvas({
       disposed = true
       reloadLayersRef.current = null
       if (rafId !== 0) cancelAnimationFrame(rafId)
+      window.removeEventListener('scroll', onScroll)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
@@ -1148,6 +1213,7 @@ function SoftMeshLive2dCanvas({
     <div
       ref={hostRef}
       onPointerMove={(e) => {
+        boostUntilRef.current = performance.now() + 1800
         const rect = e.currentTarget.getBoundingClientRect()
         pointerRef.current.tx = clamp(
           ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2,
@@ -1165,6 +1231,13 @@ function SoftMeshLive2dCanvas({
         pointerRef.current.ty = 0
       }}
       onPointerDown={(e) => {
+        boostUntilRef.current = performance.now() + 1800
+        if (empathyRef.current.chatMode && typeof window !== 'undefined' && window.innerWidth < 720 && onMedallionTap) {
+          bounceVelRef.current = -0.065
+          burstRef.current = 0.45
+          onMedallionTap()
+          return
+        }
         const rect = e.currentTarget.getBoundingClientRect()
         const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
         const now = performance.now()
@@ -1189,11 +1262,11 @@ function SoftMeshLive2dCanvas({
       }}
       className={`${
         empathy.chatMode
-          ? 'h-[104px] w-[92px] min-[720px]:h-72 min-[720px]:w-full'
+          ? 'size-[84px] rounded-full min-[720px]:h-72 min-[720px]:w-full min-[720px]:rounded-2xl'
           : empathy.compact
-            ? 'h-44 w-full sm:h-52'
-            : 'h-60 w-full sm:h-72'
-      } cursor-pointer overflow-hidden rounded-2xl transition-[height] duration-200`}
+            ? 'h-44 w-full rounded-2xl sm:h-52'
+            : 'h-60 w-full rounded-2xl sm:h-72'
+      } cursor-pointer overflow-hidden transition-[height] duration-200`}
     />
   )
 }
@@ -1210,6 +1283,9 @@ export function CompanionStage({
   fastestAltNode = null,
   aiEnabled = false,
   chatMode = false,
+  companionTitle,
+  activeModelLabel,
+  medallionCollapsed = false,
   externalMood = null,
   compact = false,
   embedded = false,
@@ -1231,6 +1307,30 @@ export function CompanionStage({
   )
   const [framing, setFraming] = useState<CompanionFraming>(() => loadFramingPref())
   const [framingOpen, setFramingOpen] = useState(false)
+  const [medallionOpen, setMedallionOpen] = useState(false)
+  const stageRootRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (medallionCollapsed) setMedallionOpen(false)
+  }, [medallionCollapsed])
+
+  useEffect(() => {
+    if (!medallionOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (stageRootRef.current && !stageRootRef.current.contains(e.target as Node)) {
+        setMedallionOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMedallionOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [medallionOpen])
   const [reaction, setReaction] = useState<{
     kind: 'none' | 'headPat' | 'poke'
     until: number
@@ -1406,14 +1506,33 @@ export function CompanionStage({
   )
   const hasCompanionVisual = Boolean(canRenderWebgl || fallbackSpriteUrl)
 
+  const vpnDotClass =
+    vpnState === 'CONNECTED'
+      ? 'bg-emerald-500'
+      : vpnState === 'STARTING' || vpnState === 'STOPPING'
+        ? 'bg-amber-500 animate-pulse'
+        : vpnState === 'ERROR'
+          ? 'bg-rose-500'
+          : 'bg-neutral-400'
+
+  const resolvedTitle =
+    companionTitle ||
+    activePack?.manifest.companion?.displayName ||
+    activePack?.name ||
+    t('companion.aiTitle')
+
   const containerClass = embedded
     ? 'flex flex-col gap-2.5'
     : chatMode
-      ? 'bento-panel flex flex-col gap-2 rounded-[22px] p-2 min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:p-5'
+      ? 'flex flex-col items-center gap-0 bg-transparent p-0 min-[720px]:items-stretch min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-panel)] min-[720px]:p-5 min-[720px]:backdrop-blur-[var(--prisme-panel-blur)] min-[720px]:shadow-[0_16px_36px_-18px_rgba(0,0,0,0.35)]'
       : `bento-panel flex flex-col gap-2.5 ${compact ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'}`
 
   return (
-    <div className={containerClass} data-companion-stage-mode={chatMode ? 'chat' : compact ? 'compact' : 'full'}>
+    <div
+      ref={stageRootRef}
+      className={containerClass}
+      data-companion-stage-mode={chatMode ? 'chat' : compact ? 'compact' : 'full'}
+    >
       <div
         className={`flex-wrap items-center justify-between gap-2 ${
           chatMode ? (hasCompanionVisual ? 'hidden min-[720px]:flex' : 'hidden') : 'flex'
@@ -1550,60 +1669,44 @@ export function CompanionStage({
 
       {hasCompanionVisual ? (
         <div
-          className={`relative flex flex-col gap-2 overflow-hidden rounded-2xl ${
+          className={`relative flex flex-col gap-2 ${
             chatMode
-              ? 'p-0 min-[720px]:bento-subpanel min-[720px]:p-3'
-              : `bento-subpanel ${compact ? 'p-2' : 'p-3'}`
+              ? 'items-center overflow-visible p-0 min-[720px]:items-stretch min-[720px]:overflow-hidden min-[720px]:rounded-2xl min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-subpanel)] min-[720px]:p-3'
+              : `bento-subpanel overflow-hidden rounded-2xl ${compact ? 'p-2' : 'p-3'}`
           }`}
         >
+          {/* Single WebGL / Sprite Visual Stage: <720px circular 84px high-DPI Muse medallion | >=720px full h-72 stage */}
           <div
+            data-chat-medallion={chatMode ? 'true' : undefined}
+            data-medallion-collapsed={chatMode && medallionCollapsed ? 'true' : undefined}
             className={
               chatMode
-                ? 'flex flex-row items-center gap-2.5 min-[720px]:flex-col min-[720px]:items-stretch min-[720px]:gap-2'
+                ? `pointer-events-auto relative flex flex-col items-center transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] min-[720px]:block min-[720px]:w-full min-[720px]:opacity-100 ${
+                    medallionCollapsed
+                      ? 'pointer-events-none -translate-y-2 scale-75 opacity-0 min-[720px]:translate-y-0 min-[720px]:scale-100'
+                      : 'opacity-100'
+                  }`
                 : 'contents'
             }
           >
-            {/* Scenic Optical Aura & Lightweight CSS Floating Motes Stage */}
+            {/* Scenic Optical Aura & Lightweight CSS Floating Motes Stage (no backdrop-filter on medallion canvas frame for 3x crispness) */}
             <div
-              className={`relative overflow-hidden rounded-2xl ${
-                chatMode ? 'shrink-0 bg-black/[0.03] dark:bg-white/[0.04] min-[720px]:w-full min-[720px]:bg-transparent min-[720px]:dark:bg-transparent' : ''
+              className={`relative overflow-hidden ${
+                chatMode
+                  ? 'size-[84px] rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.34)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_44%,transparent)] min-[720px]:h-auto min-[720px]:w-full min-[720px]:rounded-2xl min-[720px]:border-0 min-[720px]:bg-transparent min-[720px]:shadow-none min-[720px]:ring-0'
+                  : 'rounded-2xl'
               }`}
             >
               <div
                 aria-hidden="true"
                 data-companion-aura=""
-                className="prisme-stage-aura pointer-events-none absolute inset-0 rounded-2xl"
-                style={
-                  {
-                    '--aura-speed': highSpeed ? '3.8s' : '6.8s',
-                    background: isDark
-                      ? `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 24%, transparent), rgba(14, 20, 32, 0.32) 58%, transparent 82%)`
-                      : `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 20%, transparent), rgba(255, 250, 240, 0.38) 58%, transparent 82%)`,
-                  } as React.CSSProperties
-                }
+                className="pointer-events-none absolute inset-0 rounded-[inherit]"
+                style={{
+                  background: isDark
+                    ? `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 22%, transparent), rgba(14, 20, 32, 0.28) 58%, transparent 82%)`
+                    : `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 18%, transparent), rgba(255, 250, 240, 0.34) 58%, transparent 82%)`,
+                }}
               />
-              {vpnState !== 'OFF' && !reducedMotion && (
-                <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-                  {STAGE_MOTES.map((mote, idx) => (
-                    <span
-                      key={idx}
-                      className="prisme-stage-mote absolute rounded-full"
-                      style={
-                        {
-                          left: mote.left,
-                          top: mote.top,
-                          width: `${mote.size}px`,
-                          height: `${mote.size}px`,
-                          backgroundColor: accentHex,
-                          boxShadow: `0 0 8px ${accentHex}`,
-                          '--mote-dur': mote.dur,
-                          '--mote-delay': mote.delay,
-                        } as React.CSSProperties
-                      }
-                    />
-                  ))}
-                </div>
-              )}
 
               <div className="relative z-[1]">
                 {canRenderWebgl && rig ? (
@@ -1619,289 +1722,391 @@ export function CompanionStage({
                       }))
                     }
                     onDoubleTap={onQuickProbe}
+                    onMedallionTap={chatMode ? () => setMedallionOpen((v) => !v) : undefined}
                   />
                 ) : fallbackSpriteUrl ? (
                   <img
                     src={fallbackSpriteUrl}
                     alt={activePack?.manifest.companion?.displayName || 'Companion'}
+                    onClick={
+                      chatMode
+                        ? () => {
+                            if (typeof window !== 'undefined' && window.innerWidth < 720) {
+                              setMedallionOpen((v) => !v)
+                            }
+                          }
+                        : undefined
+                    }
                     className={`${
                       chatMode
-                        ? 'h-[104px] w-[92px] min-[720px]:h-60 min-[720px]:w-full'
+                        ? 'size-[84px] cursor-pointer rounded-full object-cover min-[720px]:h-60 min-[720px]:w-full min-[720px]:rounded-xl min-[720px]:object-contain'
                         : compact
-                          ? 'h-44 w-full'
-                          : 'h-60 w-full'
-                    } rounded-xl object-contain`}
+                          ? 'h-44 w-full rounded-xl object-contain'
+                          : 'h-60 w-full rounded-xl object-contain'
+                    }`}
                   />
                 ) : null}
               </div>
             </div>
 
-            {/* Right column in <720px compact horizontal chatMode; transparent on >=720px & non-chatMode */}
-            <div
-              className={
-                chatMode
-                  ? 'flex min-w-0 flex-1 flex-col justify-between gap-1.5 min-[720px]:contents'
-                  : 'contents'
-              }
-            >
-              {/* Non-occluding empathy speech bubble + smart switch recommendation */}
-              <div
-                data-companion-bubble={dialogueKey}
-                className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] text-[11px] ${
-                  chatMode ? 'px-2.5 py-1.5 min-[720px]:gap-2 min-[720px]:px-3 min-[720px]:py-2' : 'gap-2 px-3 py-2'
-                }`}
+            {/* Overlapping Floating Name Pill on <720px Circular Medallion */}
+            {chatMode && (
+              <button
+                type="button"
+                data-chat-medallion-trigger=""
+                aria-expanded={medallionOpen}
+                aria-label={t('companion.medallionToggle')}
+                onClick={() => setMedallionOpen((v) => !v)}
+                className="bento-panel relative -mt-2.5 z-10 inline-flex max-w-[152px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] transition-transform active:scale-[0.95] min-[720px]:hidden"
               >
-                <p
-                  className={`min-w-0 flex-1 leading-snug text-[var(--prisme-ink)] ${
-                    chatMode ? 'line-clamp-2 min-[720px]:line-clamp-none min-[720px]:min-w-[160px]' : 'min-w-[160px]'
-                  }`}
-                >
-                  {bubbleText}
-                </p>
+                <span className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
+                <span className="truncate">{resolvedTitle}</span>
+              </button>
+            )}
+          </div>
 
-                {(dialogueKey === 'disconnected' || dialogueKey === 'slow' || showSmartSwitch) && (
-                  <div
-                    className={`shrink-0 flex-wrap items-center gap-2 ${
-                      chatMode ? 'hidden min-[720px]:flex' : 'flex'
-                    }`}
+          {/* <720px Frosted Companion Control Popover (high-contrast specular glass over scrolling thread) */}
+          {chatMode && medallionOpen && !medallionCollapsed && (
+            <div
+              data-chat-medallion-popover=""
+              data-blur-chrome=""
+              className="pointer-events-auto mt-2 flex w-[min(324px,calc(100vw-24px))] flex-col gap-2.5 rounded-[24px] border border-[var(--prisme-border-strong)] bg-[rgba(252,248,241,0.96)] p-3.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.65)] backdrop-blur-md dark:bg-[rgba(14,19,29,0.96)] dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] min-[720px]:hidden"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
+                {activeModelLabel && (
+                  <span
+                    className="rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-semibold"
+                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                   >
-                    {showSmartSwitch && fastestAltNode && onSwitchNode && (
-                      <button
-                        type="button"
-                        data-companion-smart-switch=""
-                        onClick={() => onSwitchNode(fastestAltNode.name)}
-                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                        style={{
-                          borderColor: accentHex,
-                          backgroundColor: 'var(--prisme-accent-soft)',
-                          color: accentHex,
-                        }}
-                      >
-                        <Zap className="size-3.5 shrink-0" />
-                        <span className="max-w-[140px] truncate">
-                          {t('companion.smartSwitch')} {fastestAltNode.name} ({fastestAltNode.delayMs}ms)
-                        </span>
-                      </button>
+                    {activeModelLabel}
+                  </span>
+                )}
+                {activeNodeName && (
+                  <span className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 py-0.5">
+                    <Radio className="size-3 shrink-0" style={{ color: accentHex }} />
+                    <span className="max-w-[150px] truncate font-medium text-[var(--prisme-ink)]">
+                      {activeNodeName}
+                    </span>
+                    {typeof activeDelayMs === 'number' && activeDelayMs > 0 && (
+                      <span className="font-mono tabular-nums">· {activeDelayMs}ms</span>
                     )}
-
-                    {dialogueKey === 'disconnected' ? (
-                      <button
-                        type="button"
-                        onClick={() => void onToggleVpn()}
-                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                        style={{
-                          borderColor: accentHex,
-                          backgroundColor: 'var(--prisme-accent-soft)',
-                          color: accentHex,
-                        }}
-                      >
-                        <Power className="size-3.5" />
-                        <span>{t('companion.quickReconnect')}</span>
-                      </button>
-                    ) : dialogueKey === 'slow' ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={onQuickProbe}
-                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                          style={{
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            color: accentHex,
-                          }}
-                        >
-                          <Radar className="size-3.5" />
-                          <span>{t('companion.quickProbe')}</span>
-                        </button>
-                        {!compact && (
-                          <button
-                            type="button"
-                            onClick={() => void onReleaseMemory()}
-                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
-                          >
-                            <Trash2 className="size-3.5" />
-                            <span>{t('companion.quickTrim')}</span>
-                          </button>
-                        )}
-                      </>
-                    ) : null}
-                  </div>
+                  </span>
                 )}
               </div>
 
-              {/* Compact <720px icon-only controls row in chatMode (keeps bar height ~120px) */}
-              {chatMode && (
-                <div
-                  data-chat-mini-controls=""
-                  className="flex items-center gap-1.5 min-[720px]:hidden"
+              <p className="rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--prisme-ink)] dark:bg-white/[0.04]">
+                {bubbleText}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-companion-gyro-mini={gyroEnabled ? 'on' : 'off'}
+                  aria-pressed={gyroEnabled}
+                  onClick={() => void toggleGyro()}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors"
+                  style={
+                    gyroEnabled
+                      ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
+                      : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
+                  }
                 >
+                  <Smartphone className="size-3.5 shrink-0" />
+                  <span>{gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}</span>
+                </button>
+
+                {canRenderWebgl && (
                   <button
                     type="button"
-                    data-companion-gyro-mini={gyroEnabled ? 'on' : 'off'}
-                    aria-pressed={gyroEnabled}
-                    aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
-                    onClick={() => void toggleGyro()}
-                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
+                    data-companion-framing-mini={framingOpen ? 'open' : 'closed'}
+                    aria-expanded={framingOpen}
+                    onClick={() => setFramingOpen((v) => !v)}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors"
                     style={
-                      gyroEnabled
-                        ? {
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            color: accentHex,
-                          }
-                        : {
-                            borderColor: 'var(--prisme-border)',
-                            color: 'var(--prisme-ink-muted)',
-                          }
+                      framingOpen
+                        ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
+                        : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
                     }
                   >
-                    <Smartphone className="size-4 shrink-0" />
+                    <SlidersHorizontal className="size-3.5 shrink-0" />
+                    <span>{t('companion.framing')}</span>
                   </button>
+                )}
 
-                  {canRenderWebgl && (
-                    <button
-                      type="button"
-                      data-companion-framing-mini={framingOpen ? 'open' : 'closed'}
-                      aria-expanded={framingOpen}
-                      aria-label={t('companion.framing')}
-                      onClick={() => setFramingOpen((v) => !v)}
-                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
-                      style={
-                        framingOpen
-                          ? {
-                              borderColor: accentHex,
-                              backgroundColor: 'var(--prisme-accent-soft)',
-                              color: accentHex,
-                            }
-                          : {
-                              borderColor: 'var(--prisme-border)',
-                              color: 'var(--prisme-ink-muted)',
-                            }
-                      }
-                    >
-                      <SlidersHorizontal className="size-4 shrink-0" />
-                    </button>
-                  )}
+                <button
+                  type="button"
+                  onClick={onQuickProbe}
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                >
+                  <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                  <span>{t('companion.quickProbe')}</span>
+                </button>
 
+                {dialogueKey === 'disconnected' && (
                   <button
                     type="button"
-                    aria-label={t('companion.quickProbe')}
-                    onClick={onQuickProbe}
-                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                    onClick={() => void onToggleVpn()}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold"
+                    style={{ borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                   >
-                    <Radar className="size-4 shrink-0" style={{ color: accentHex }} />
+                    <Power className="size-3.5 shrink-0" />
+                    <span>{t('companion.quickReconnect')}</span>
                   </button>
+                )}
+              </div>
 
-                  {dialogueKey === 'disconnected' && (
+              {framingOpen && canRenderWebgl && (
+                <div
+                  data-companion-framing-panel=""
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-3 py-2 text-[11px] dark:bg-white/[0.04]"
+                >
+                  <div className="flex items-center gap-1">
+                    <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
                     <button
                       type="button"
-                      aria-label={t('companion.quickReconnect')}
-                      onClick={() => void onToggleVpn()}
-                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border"
+                      aria-label="Zoom out"
+                      onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
+                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    >
+                      <Minus className="size-3" />
+                    </button>
+                    <span className="w-10 text-center font-mono tabular-nums">{framing.zoom.toFixed(2)}×</span>
+                    <button
+                      type="button"
+                      aria-label="Zoom in"
+                      onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
+                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    >
+                      <Plus className="size-3" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
+                    <button
+                      type="button"
+                      aria-label="Shift up"
+                      onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
+                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    >
+                      <Minus className="size-3" />
+                    </button>
+                    <span className="w-10 text-center font-mono tabular-nums">
+                      {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Shift down"
+                      onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
+                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    >
+                      <Plus className="size-3" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => updateFraming(DEFAULT_FRAMING)}
+                    className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 text-[11px] text-[var(--prisme-ink-muted)]"
+                  >
+                    <RotateCcw className="size-3" />
+                    <span>{t('companion.framingReset')}</span>
+                  </button>
+                </div>
+              )}
+
+              {variantEntries.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--prisme-border)] pt-2">
+                  {variantEntries.map((v) => {
+                    const active = (activeVariantId ?? variantEntries[0].id) === v.id
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setAutoThemeVariant(false)
+                          setVariantId(v.id)
+                        }}
+                        className="min-h-[36px] cursor-pointer rounded-full border px-2.5 text-[11px] font-medium"
+                        style={
+                          active
+                            ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
+                            : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
+                        }
+                      >
+                        {v.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Classic Stage Chrome: ALWAYS shown in Overview, and on >=720px unfolded Chat */}
+          <div className={chatMode ? 'hidden min-[720px]:flex min-[720px]:flex-col min-[720px]:gap-2' : 'contents'}>
+            {framingOpen && canRenderWebgl && (
+              <div
+                data-companion-framing-panel=""
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
+              >
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
+                  <button
+                    type="button"
+                    aria-label="Zoom out"
+                    onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
+                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                  >
+                    <Minus className="size-3.5" />
+                  </button>
+                  <span className="w-11 text-center font-mono tabular-nums">
+                    {framing.zoom.toFixed(2)}×
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in"
+                    onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
+                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                  >
+                    <Plus className="size-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
+                  <button
+                    type="button"
+                    aria-label="Shift up"
+                    onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
+                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                  >
+                    <Minus className="size-3.5" />
+                  </button>
+                  <span className="w-11 text-center font-mono tabular-nums">
+                    {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Shift down"
+                    onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
+                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                  >
+                    <Plus className="size-3.5" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => updateFraming(DEFAULT_FRAMING)}
+                  className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                >
+                  <RotateCcw className="size-3" />
+                  <span>{t('companion.framingReset')}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Non-occluding empathy speech bubble + smart switch recommendation */}
+            <div
+              data-companion-bubble={dialogueKey}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
+            >
+              <p className="min-w-[160px] flex-1 leading-snug text-[var(--prisme-ink)]">
+                {bubbleText}
+              </p>
+
+              {(dialogueKey === 'disconnected' || dialogueKey === 'slow' || showSmartSwitch) && (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {showSmartSwitch && fastestAltNode && onSwitchNode && (
+                    <button
+                      type="button"
+                      data-companion-smart-switch=""
+                      onClick={() => onSwitchNode(fastestAltNode.name)}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
                       style={{
                         borderColor: accentHex,
                         backgroundColor: 'var(--prisme-accent-soft)',
                         color: accentHex,
                       }}
                     >
-                      <Power className="size-4 shrink-0" />
+                      <Zap className="size-3.5 shrink-0" />
+                      <span className="max-w-[140px] truncate">
+                        {t('companion.smartSwitch')} {fastestAltNode.name} ({fastestAltNode.delayMs}ms)
+                      </span>
                     </button>
                   )}
+
+                  {dialogueKey === 'disconnected' ? (
+                    <button
+                      type="button"
+                      onClick={() => void onToggleVpn()}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <Power className="size-3.5" />
+                      <span>{t('companion.quickReconnect')}</span>
+                    </button>
+                  ) : dialogueKey === 'slow' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onQuickProbe}
+                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
+                        style={{
+                          borderColor: accentHex,
+                          backgroundColor: 'var(--prisme-accent-soft)',
+                          color: accentHex,
+                        }}
+                      >
+                        <Radar className="size-3.5" />
+                        <span>{t('companion.quickProbe')}</span>
+                      </button>
+                      {!compact && (
+                        <button
+                          type="button"
+                          onClick={() => void onReleaseMemory()}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                        >
+                          <Trash2 className="size-3.5" />
+                          <span>{t('companion.quickTrim')}</span>
+                        </button>
+                      )}
+                    </>
+                  ) : null}
                 </div>
               )}
-
-              {/* Practical Quick Node Dock (hidden on <720px in chatMode since header already displays active exit) */}
-              {activeNodeName && (
-                <button
-                  type="button"
-                  data-companion-node-dock=""
-                  disabled={!onSwitchNode || favoriteNodes.length <= 1}
-                  title={t('companion.dockCycle')}
-                  onClick={handleCycleFavoriteNode}
-                  className={`${
-                    chatMode ? 'hidden min-[720px]:flex' : 'flex'
-                  } min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-left text-[11px] transition-colors hover:bg-black/[0.03] disabled:cursor-default dark:hover:bg-white/[0.06]`}
-                >
-                  <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span className="truncate font-medium text-[var(--prisme-ink)]">
-                      {activeNodeName}
-                    </span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
-                    {typeof activeDelayMs === 'number' && activeDelayMs > 0
-                      ? `${activeDelayMs} ms`
-                      : activeDelayMs === -1
-                        ? t('proxies.timeout')
-                        : '—'}
-                  </span>
-                </button>
-              )}
             </div>
-          </div>
 
-          {/* Lightweight Framing Micro-Tune Popover (expands below the compact bar when toggled open) */}
-          {framingOpen && canRenderWebgl && (
-            <div
-              data-companion-framing-panel=""
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
-            >
-              <div className="flex items-center gap-1.5">
-                <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
-                <button
-                  type="button"
-                  aria-label="Zoom out"
-                  onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
-                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
-                >
-                  <Minus className="size-3.5" />
-                </button>
-                <span className="w-11 text-center font-mono tabular-nums">
-                  {framing.zoom.toFixed(2)}×
-                </span>
-                <button
-                  type="button"
-                  aria-label="Zoom in"
-                  onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
-                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
-                >
-                  <Plus className="size-3.5" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
-                <button
-                  type="button"
-                  aria-label="Shift up"
-                  onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
-                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
-                >
-                  <Minus className="size-3.5" />
-                </button>
-                <span className="w-11 text-center font-mono tabular-nums">
-                  {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Shift down"
-                  onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
-                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
-                >
-                  <Plus className="size-3.5" />
-                </button>
-              </div>
-
+            {/* Practical Quick Node Dock (tap to cycle ★ favorites) */}
+            {activeNodeName && (
               <button
                 type="button"
-                onClick={() => updateFraming(DEFAULT_FRAMING)}
-                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                data-companion-node-dock=""
+                disabled={!onSwitchNode || favoriteNodes.length <= 1}
+                title={t('companion.dockCycle')}
+                onClick={handleCycleFavoriteNode}
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-left text-[11px] transition-colors hover:bg-black/[0.03] disabled:cursor-default dark:hover:bg-white/[0.06]"
               >
-                <RotateCcw className="size-3" />
-                <span>{t('companion.framingReset')}</span>
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                  <span className="truncate font-medium text-[var(--prisme-ink)]">
+                    {activeNodeName}
+                  </span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
+                  {typeof activeDelayMs === 'number' && activeDelayMs > 0
+                    ? `${activeDelayMs} ms`
+                    : activeDelayMs === -1
+                      ? t('proxies.timeout')
+                      : '—'}
+                </span>
               </button>
-            </div>
-          )}
+            )}
+          </div>
 
           {variantEntries.length > 1 && (
             <div
@@ -1973,9 +2178,127 @@ export function CompanionStage({
           )}
         </div>
       ) : (
+        chatMode ? (
+          <div className="flex flex-col items-center min-[720px]:block min-[720px]:w-full">
+            {/* <720px Neutral Circular Optical Medallion */}
+            <div
+              data-chat-medallion="true"
+              data-medallion-collapsed={medallionCollapsed ? 'true' : undefined}
+              className={`pointer-events-auto relative flex flex-col items-center transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] min-[720px]:hidden ${
+                medallionCollapsed
+                  ? 'pointer-events-none -translate-y-2 scale-75 opacity-0'
+                  : 'opacity-100'
+              }`}
+            >
+              <button
+                type="button"
+                data-chat-medallion-trigger=""
+                aria-expanded={medallionOpen}
+                aria-label={t('companion.medallionToggle')}
+                onClick={() => setMedallionOpen((v) => !v)}
+                className="grid size-[84px] cursor-pointer place-items-center rounded-full border border-[var(--prisme-border-strong)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.28)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_38%,transparent)] transition-transform active:scale-[0.95]"
+                style={{
+                  background: `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${accentHex} 26%, transparent), var(--prisme-bg-elevated) 72%)`,
+                  color: accentHex,
+                }}
+              >
+                <Sparkles className="size-7" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setMedallionOpen((v) => !v)}
+                className="relative -mt-2.5 z-10 inline-flex max-w-[152px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] shadow-sm backdrop-blur-xl"
+              >
+                <span className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
+                <span className="truncate">{resolvedTitle}</span>
+              </button>
+            </div>
+
+            {medallionOpen && !medallionCollapsed && (
+              <div
+                data-chat-medallion-popover=""
+                data-blur-chrome=""
+                className="pointer-events-auto mt-2 flex w-[min(324px,calc(100vw-24px))] flex-col gap-2.5 rounded-[24px] border border-[var(--prisme-border-strong)] bg-[rgba(252,248,241,0.96)] p-3.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.65)] backdrop-blur-md dark:bg-[rgba(14,19,29,0.96)] dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] min-[720px]:hidden"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
+                  {activeModelLabel && (
+                    <span
+                      className="rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-semibold"
+                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    >
+                      {activeModelLabel}
+                    </span>
+                  )}
+                  {activeNodeName && (
+                    <span className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 py-0.5">
+                      <Radio className="size-3 shrink-0" style={{ color: accentHex }} />
+                      <span className="max-w-[150px] truncate font-medium text-[var(--prisme-ink)]">
+                        {activeNodeName}
+                      </span>
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
+                  {t('stage.neutralDesc')}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={onQuickProbe}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-3 text-xs font-medium text-[var(--prisme-ink)]"
+                  >
+                    <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                    <span>{t('companion.quickProbe')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenStudio}
+                    className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)]"
+                  >
+                    <Sparkles className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                    <span>{t('stage.openStudio')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* >=720px Unfolded Neutral Card (preserved cleanly in left 38% column) */}
+            <div
+              className="bento-subpanel relative hidden overflow-hidden rounded-2xl px-4 py-3.5 min-[720px]:block"
+              style={{
+                background: `linear-gradient(135deg, color-mix(in srgb, ${accentHex} 12%, transparent), transparent 62%)`,
+              }}
+            >
+              <div className="flex flex-col gap-2.5">
+                <div className="flex min-w-[160px] flex-1 items-center gap-2.5">
+                  <div
+                    className="grid size-11 shrink-0 place-items-center rounded-2xl border border-[var(--prisme-border)]"
+                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                  >
+                    <Compass className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold">{t('stage.neutralTitle')}</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
+                      {t('stage.neutralDesc')}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenStudio}
+                  className="inline-flex min-h-[44px] w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                >
+                  <Sparkles className="size-3.5 shrink-0" />
+                  <span className="truncate">{t('stage.openStudio')}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
         <div
           className={`bento-subpanel relative overflow-hidden rounded-2xl ${
-            chatMode ? 'p-2.5 min-[720px]:px-4 min-[720px]:py-3.5' : compact ? 'p-3' : 'px-4 py-3.5'
+            compact ? 'p-3' : 'px-4 py-3.5'
           }`}
           style={{
             background: `linear-gradient(135deg, color-mix(in srgb, ${accentHex} 12%, transparent), transparent 62%)`,
@@ -1983,35 +2306,25 @@ export function CompanionStage({
         >
           <div
             className={`flex gap-2.5 ${
-              chatMode
-                ? 'flex-row items-center justify-between min-[720px]:flex-col min-[720px]:items-stretch'
-                : compact
-                  ? 'flex-col'
-                  : 'flex-col min-[480px]:flex-row min-[480px]:flex-wrap min-[480px]:items-center min-[480px]:justify-between'
+              compact
+                ? 'flex-col'
+                : 'flex-col min-[480px]:flex-row min-[480px]:flex-wrap min-[480px]:items-center min-[480px]:justify-between'
             }`}
           >
-            <div
-              className={`flex flex-1 items-center gap-2.5 ${
-                chatMode ? 'min-w-0 min-[720px]:min-w-[160px]' : 'min-w-[160px]'
-              }`}
-            >
+            <div className="flex min-w-[160px] flex-1 items-center gap-2.5">
               <div
                 className={`grid shrink-0 place-items-center rounded-2xl border border-[var(--prisme-border)] ${
-                  chatMode ? 'size-9 min-[720px]:size-11' : compact ? 'size-9' : 'size-11'
+                  compact ? 'size-9' : 'size-11'
                 }`}
                 style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
               >
-                <Compass className={chatMode ? 'size-4 min-[720px]:size-5' : compact ? 'size-4' : 'size-5'} />
+                <Compass className={compact ? 'size-4' : 'size-5'} />
               </div>
               <div className="min-w-0 flex-1">
                 <p className="truncate text-xs font-semibold">{t('stage.neutralTitle')}</p>
                 <p
                   className={`mt-0.5 text-[11px] leading-snug text-[var(--prisme-ink-muted)] ${
-                    chatMode
-                      ? 'line-clamp-1 min-[720px]:line-clamp-none min-[720px]:leading-relaxed'
-                      : compact
-                        ? 'line-clamp-2'
-                        : 'leading-relaxed'
+                    compact ? 'line-clamp-2' : 'leading-relaxed'
                   }`}
                 >
                   {t('stage.neutralDesc')}
@@ -2022,7 +2335,7 @@ export function CompanionStage({
               type="button"
               onClick={onOpenStudio}
               className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08] ${
-                chatMode ? 'w-auto min-[720px]:w-full' : compact ? 'w-full' : 'w-full min-[480px]:w-auto'
+                compact ? 'w-full' : 'w-full min-[480px]:w-auto'
               }`}
             >
               <Sparkles className="size-3.5 shrink-0" />
@@ -2030,6 +2343,7 @@ export function CompanionStage({
             </button>
           </div>
         </div>
+        )
       )}
     </div>
   )

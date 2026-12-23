@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -23,10 +23,10 @@ import {
   XCircle,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
-import { GlassButton } from '@/components/liquid-glass/glass-button'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
+import { GlassField } from '@/components/GlassField'
+import { GlassPillButton } from '@/components/GlassPillButton'
+import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { TailscalePanel } from '@/components/TailscalePanel'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
@@ -117,7 +117,7 @@ const COMPOSE_RECIPES: Array<{
 
 const COMPOSE_OPS: ComposeOp[] = ['replace', 'merge', 'delete', 'fill', 'prepend', 'append']
 
-export function NetworkView({
+export const NetworkView = memo(function NetworkView({
   connections,
   rules,
   modules,
@@ -341,7 +341,7 @@ export function NetworkView({
               <label htmlFor="conn-search-input" className="text-sm font-medium text-[var(--prisme-ink)]">
                 {t('flows.searchLabel')}
               </label>
-              <GlassInput
+              <GlassField
                 id="conn-search-input"
                 size="lg"
                 className="w-full"
@@ -349,11 +349,12 @@ export function NetworkView({
                 start={<Search className="size-4 opacity-60" />}
                 value={connQuery}
                 onValueChange={setConnQuery}
+                clearable
               />
             </div>
 
             <div className="w-full min-[720px]:w-44">
-              <GlassSelect
+              <GlassPopoverSelect
                 label={t('flows.transport')}
                 className="w-full"
                 value={connProto}
@@ -444,7 +445,7 @@ export function NetworkView({
               <label htmlFor="rule-search-input" className="text-sm font-medium text-[var(--prisme-ink)]">
                 {t('rules.searchLabel')}
               </label>
-              <GlassInput
+              <GlassField
                 id="rule-search-input"
                 size="lg"
                 className="w-full"
@@ -452,11 +453,12 @@ export function NetworkView({
                 start={<ListFilter className="size-4 opacity-60" />}
                 value={ruleQuery}
                 onValueChange={setRuleQuery}
+                clearable
               />
             </div>
 
             <div className="w-full min-[720px]:w-52">
-              <GlassSelect
+              <GlassPopoverSelect
                 label={t('rules.typeLabel')}
                 className="w-full"
                 value={ruleType}
@@ -512,17 +514,16 @@ export function NetworkView({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <GlassButton
+                  <GlassPillButton
                     size="sm"
                     icon={<RefreshCw className="size-3.5" />}
-                    iconPosition="start"
                     onClick={() => void onSyncRemoteModules()}
                   >
                     {t('mitm.fetchAll')}
-                  </GlassButton>
-                  <GlassButton size="sm" onClick={() => void onRefreshModules()}>
+                  </GlassPillButton>
+                  <GlassPillButton size="sm" onClick={() => void onRefreshModules()}>
                     {t('mitm.refresh')}
-                  </GlassButton>
+                  </GlassPillButton>
                 </div>
               </div>
 
@@ -591,7 +592,7 @@ export function NetworkView({
                   <FileCode2 className="size-4" style={{ color: accentHex }} />
                   {t('mitm.readTitle')}
                 </h2>
-                <GlassButton
+                <GlassPillButton
                   size="sm"
                   onClick={async () => {
                     const view = await concordRpc.readMitmModule(moduleSnippet)
@@ -599,7 +600,7 @@ export function NetworkView({
                   }}
                 >
                   {t('mitm.inspectBtn')}
-                </GlassButton>
+                </GlassPillButton>
               </div>
               <textarea
                 rows={4}
@@ -680,25 +681,23 @@ export function NetworkView({
                 </GlassActionButton>
 
                 {mitmCert && (
-                  <GlassButton
+                  <GlassPillButton
                     size="md"
                     icon={<Download className="size-3.5" />}
-                    iconPosition="start"
                     onClick={() => onExportMitmCert(mitmCert.pem)}
                   >
                     {t('mitm.caExport')}
-                  </GlassButton>
+                  </GlassPillButton>
                 )}
 
                 {isNative && (
-                  <GlassButton
+                  <GlassPillButton
                     size="md"
                     icon={<Settings2 className="size-3.5" />}
-                    iconPosition="start"
                     onClick={onOpenCertSettings}
                   >
                     {t('mitm.caInstall')}
-                  </GlassButton>
+                  </GlassPillButton>
                 )}
               </div>
             </section>
@@ -711,13 +710,14 @@ export function NetworkView({
                   {mitmCapture ? `${mitmCapture.matched} / ${mitmCapture.held}` : '0'}
                 </span>
               </div>
-              <GlassInput
+              <GlassField
                 size="md"
                 className="w-full"
                 placeholder={t('mitm.capturePlaceholder')}
                 start={<Search className="size-3.5 opacity-60" />}
                 value={captureFilter}
                 onValueChange={setCaptureFilter}
+                clearable
               />
               {!mitmCapture || mitmCapture.exchanges.length === 0 ? (
                 <p className="bento-subpanel rounded-2xl p-4 text-center text-xs text-[var(--prisme-ink-muted)]">
@@ -757,14 +757,14 @@ export function NetworkView({
                 {t('mitm.scriptTitle')}
               </h2>
               <div className="flex flex-wrap items-center gap-2.5">
-                <GlassInput
+                <GlassField
                   size="md"
                   className="min-w-0 flex-1"
                   placeholder={t('mitm.scriptPlaceholder')}
                   value={scriptName}
                   onValueChange={setScriptName}
                 />
-                <GlassButton
+                <GlassPillButton
                   size="md"
                   disabled={!scriptName.trim()}
                   onClick={async () => {
@@ -773,7 +773,7 @@ export function NetworkView({
                   }}
                 >
                   {t('mitm.scriptRun')}
-                </GlassButton>
+                </GlassPillButton>
               </div>
               {scriptOutput && (
                 <pre className="max-h-36 overflow-auto rounded-2xl bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
@@ -803,7 +803,7 @@ export function NetworkView({
               <p className="text-xs text-[var(--prisme-ink-muted)]">{t('compose.sub')}</p>
             </div>
 
-            <GlassSelect
+            <GlassPopoverSelect
               label={t('compose.presetLabel')}
               className="w-full"
               value={selectedRecipe}
@@ -836,12 +836,12 @@ export function NetworkView({
                 {t('compose.apply')}
               </GlassActionButton>
 
-              <GlassButton
+              <GlassPillButton
                 size="lg"
                 onClick={() => setCustomPatches([...activeRecipeObj.patch])}
               >
                 {t('compose.resetEntries')}
-              </GlassButton>
+              </GlassPillButton>
             </div>
 
             {composeReport && (
@@ -882,7 +882,7 @@ export function NetworkView({
             <h2 className="text-base font-semibold tracking-tight">{t('compose.customTitle')}</h2>
 
             <div className="flex flex-col gap-3">
-              <GlassSelect
+              <GlassPopoverSelect
                 label={t('compose.opLabel')}
                 className="w-full"
                 value={newOp}
@@ -892,7 +892,7 @@ export function NetworkView({
                 options={COMPOSE_OPS.map((op) => ({ value: op, label: op }))}
               />
 
-              <GlassInput
+              <GlassField
                 size="lg"
                 className="w-full"
                 placeholder={t('compose.pathPlaceholder')}
@@ -901,7 +901,7 @@ export function NetworkView({
               />
 
               {newOp !== 'delete' && newOp !== 'fill' && (
-                <GlassInput
+                <GlassField
                   size="lg"
                   className="w-full"
                   placeholder={t('compose.valuePlaceholder')}
@@ -914,14 +914,13 @@ export function NetworkView({
                 <p className="text-xs text-rose-600 dark:text-rose-400">{patchError}</p>
               )}
 
-              <GlassButton
+              <GlassPillButton
                 size="lg"
                 icon={<Plus className="size-4" />}
-                iconPosition="start"
                 onClick={handleAddPatchEntry}
               >
                 {t('compose.addEntry')}
-              </GlassButton>
+              </GlassPillButton>
             </div>
 
             <div className="flex flex-col gap-2">
@@ -971,17 +970,16 @@ export function NetworkView({
                 <p className="text-xs text-[var(--prisme-ink-muted)]">{t('logs.sub')}</p>
               </div>
               <div className="flex items-center gap-2">
-                <GlassButton
+                <GlassPillButton
                   size="sm"
                   icon={logsPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-                  iconPosition="start"
                   onClick={() => setLogsPaused((p) => !p)}
                 >
                   {logsPaused ? t('logs.resume') : t('logs.pause')}
-                </GlassButton>
-                <GlassButton size="sm" onClick={() => setLogs([])}>
+                </GlassPillButton>
+                <GlassPillButton size="sm" onClick={() => setLogs([])}>
                   {t('logs.clear')}
-                </GlassButton>
+                </GlassPillButton>
               </div>
             </div>
 
@@ -1038,17 +1036,18 @@ export function NetworkView({
             </div>
 
             <div className="flex flex-col gap-3">
-              <GlassInput
+              <GlassField
                 size="lg"
                 className="w-full"
                 placeholder={t('dns.domainPlaceholder')}
                 value={dnsDomain}
                 onValueChange={setDnsDomain}
+                clearable
               />
 
               <div className="flex flex-wrap items-end gap-3">
                 <div className="w-36">
-                  <GlassSelect
+                  <GlassPopoverSelect
                     label={t('dns.recordType')}
                     className="w-full"
                     value={dnsQtype}
@@ -1126,4 +1125,4 @@ export function NetworkView({
       )}
     </div>
   )
-}
+})

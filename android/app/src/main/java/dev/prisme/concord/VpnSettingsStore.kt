@@ -17,7 +17,7 @@ data class VpnSettings(
     val tunDns: String = "172.19.0.2",
     val autoConnect: Boolean = false,
     val testUrl: String = "https://www.gstatic.com/generate_204",
-    val testTimeoutMs: Int = 5000,
+    val testTimeoutMs: Int = 8000,
     val testConcurrency: Int = 6,
     val logLevel: String = "info",        // "silent"|"error"|"warning"|"info"|"debug"
     val findProcessMode: String = "strict", // "always"|"strict"|"off"
@@ -166,8 +166,10 @@ data class VpnSettings(
 
     fun toCoreOptionsJson(): JSONObject {
         val options = JSONObject()
-            .put("testUrl", testUrl)
             .put("delayTestTimeout", testTimeoutMs)
+        if (testUrl.isNotEmpty()) {
+            options.put("testUrl", testUrl)
+        }
         if (backgroundMemoryTrim) {
             options
                 .put("memoryWatchdog", true)
@@ -388,8 +390,16 @@ class VpnSettingsStore internal constructor(
             base.autoConnect
         }
 
-        val testUrl = patch.optNullableString("testUrl")?.trim()?.takeIf { isValidHttpUrl(it) }
-            ?: base.testUrl
+        val testUrl = if (patch.has("testUrl") && !patch.isNull("testUrl")) {
+            val raw = patch.optNullableString("testUrl")?.trim().orEmpty()
+            when {
+                raw.isEmpty() -> ""
+                isValidHttpUrl(raw) -> raw
+                else -> base.testUrl
+            }
+        } else {
+            base.testUrl
+        }
 
         val testTimeoutMs = if (patch.has("testTimeoutMs") && !patch.isNull("testTimeoutMs")) {
             patch.optInt("testTimeoutMs", base.testTimeoutMs).coerceIn(1000, 30_000)

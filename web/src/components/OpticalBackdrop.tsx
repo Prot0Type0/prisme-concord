@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { selectWallpaperForViewport } from '@/lib/pack-loader'
 import type { InstalledPack } from '@/lib/types'
 
@@ -10,11 +10,12 @@ interface OpticalBackdropProps {
 }
 
 /**
- * Non-fixed optical backdrop anchored to document flow (`absolute`) with bottom feathering.
- * Keeps `window` scrolling in zero-lag `carried` mode for Liquid Glass WebGL refraction
- * while giving clear glass rich gradients, architectural hairlines, or imported pack art to bend.
+ * Non-fixed optical backdrop anchored strictly to document flow (`absolute`) so `window`
+ * scrolling stays in zero-lag `carried` mode for Liquid Glass WebGL2 refraction.
+ * Wallpaper visibility and subtle readability veil respond smoothly 0%–100% via CSS custom
+ * properties without crushing custom pack artwork behind opaque lower-half fills.
  */
-export function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: OpticalBackdropProps) {
+export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: OpticalBackdropProps) {
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 900,
     h: typeof window !== 'undefined' ? window.innerHeight : 840,
@@ -29,12 +30,13 @@ export function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: Op
   }, [])
 
   const wallpaperUrl = selectWallpaperForViewport(activePack, viewport.w, viewport.h, isDark)
-  const opacityScale = Math.max(0.25, Math.min(1, intensity / 100))
+  const fallbackOpacity = Math.max(0, Math.min(1, intensity / 100))
 
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[min(1150px,100%)] overflow-hidden"
+      data-optical-backdrop=""
+      className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-full min-h-dvh overflow-hidden"
     >
       {wallpaperUrl ? (
         <>
@@ -42,15 +44,17 @@ export function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: Op
             src={wallpaperUrl}
             alt=""
             decoding="async"
-            className="h-full w-full object-cover object-center transition-opacity duration-500"
-            style={{ opacity: isDark ? 0.52 * opacityScale : 0.62 * opacityScale }}
+            data-optical-wallpaper-img=""
+            className="h-full w-full object-cover object-center"
+            style={{ opacity: `var(--prisme-wallpaper-opacity, ${fallbackOpacity})` }}
           />
           <div
+            data-optical-wallpaper-scrim=""
             className="absolute inset-0"
             style={{
               background: isDark
-                ? 'linear-gradient(180deg, rgba(11,14,20,0.34) 0%, rgba(11,14,20,0.68) 62%, #0b0e14 100%)'
-                : 'linear-gradient(180deg, rgba(244,239,230,0.28) 0%, rgba(244,239,230,0.72) 64%, #f4efe6 100%)',
+                ? 'linear-gradient(180deg, rgba(11,14,20,var(--prisme-scrim-top,0.08)) 0%, rgba(11,14,20,var(--prisme-scrim-mid,0.12)) 55%, rgba(11,14,20,var(--prisme-scrim-bottom,0.20)) 100%)'
+                : 'linear-gradient(180deg, rgba(244,239,230,var(--prisme-scrim-top,0.08)) 0%, rgba(244,239,230,var(--prisme-scrim-mid,0.12)) 55%, rgba(244,239,230,var(--prisme-scrim-bottom,0.20)) 100%)',
             }}
           />
         </>
@@ -58,7 +62,7 @@ export function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: Op
         <div
           className="absolute inset-0"
           style={{
-            opacity: opacityScale,
+            opacity: `var(--prisme-wallpaper-opacity, ${fallbackOpacity})`,
             background: isDark
               ? `radial-gradient(62% 48% at 16% 8%, color-mix(in srgb, ${accentHex} 34%, transparent) 0%, transparent 72%),
                  radial-gradient(58% 46% at 86% 12%, rgba(74, 128, 224, 0.24) 0%, transparent 70%),
@@ -103,4 +107,4 @@ export function OpticalBackdrop({ isDark, intensity, activePack, accentHex }: Op
       )}
     </div>
   )
-}
+})
