@@ -92,6 +92,44 @@ android {
         }
     }
 
+    val releaseKeystorePath = providers.gradleProperty("prismeKeystoreFile")
+        .orElse(providers.environmentVariable("PRISME_KEYSTORE_FILE"))
+        .orNull
+        ?.trim()
+        .orEmpty()
+    val releaseKeystorePassword = providers.gradleProperty("prismeKeystorePassword")
+        .orElse(providers.environmentVariable("PRISME_KEYSTORE_PASSWORD"))
+        .orNull
+        .orEmpty()
+    val releaseKeyAlias = providers.gradleProperty("prismeKeyAlias")
+        .orElse(providers.environmentVariable("PRISME_KEY_ALIAS"))
+        .orNull
+        ?.trim()
+        .orEmpty()
+    val releaseKeyPassword = providers.gradleProperty("prismeKeyPassword")
+        .orElse(providers.environmentVariable("PRISME_KEY_PASSWORD"))
+        .orNull
+        .orEmpty()
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        File(releaseKeystorePath).isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = File(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -99,6 +137,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false

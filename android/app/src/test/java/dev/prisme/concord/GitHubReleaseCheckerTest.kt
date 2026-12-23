@@ -93,6 +93,22 @@ class GitHubReleaseCheckerTest {
         }
         assertNull("All incompatible ABI APKs must be excluded", GitHubReleaseChecker.selectPreferredApkUrl(nonArm64Assets))
 
+        val mixedArm64Assets = JSONArray()
+            .put(
+                JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-arm64-debug.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/prisme-concord-v0.3.0-arm64-debug.apk"),
+            )
+            .put(
+                JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-arm64-release.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/prisme-concord-v0.3.0-arm64-release.apk"),
+            )
+        assertEquals(
+            "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/prisme-concord-v0.3.0-arm64-release.apk",
+            GitHubReleaseChecker.selectPreferredApkUrl(mixedArm64Assets),
+        )
+
         // Fail-Closed proxy enforcement when VPN tunnel is active
         val portZeroErr = runCatching {
             GitHubReleaseChecker.checkLatestRelease(

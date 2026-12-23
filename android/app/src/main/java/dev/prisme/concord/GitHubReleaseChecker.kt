@@ -171,10 +171,15 @@ object GitHubReleaseChecker {
             val candidateUrl = ExternalUrlValidator.normalizeGithubUrl(
                 asset.optNullableString("browser_download_url"),
             ) ?: continue
+            val isArm64 = assetName.contains("arm64") || assetName.contains("aarch64")
+            val isDebug = assetName.contains("debug")
             val rank = when {
-                assetName.contains("arm64") || assetName.contains("aarch64") -> 0
-                assetName.contains("universal") -> 1
-                else -> 2
+                isArm64 && !isDebug -> 0
+                isArm64 -> 1
+                assetName.contains("universal") && !isDebug -> 2
+                assetName.contains("universal") -> 3
+                !isDebug -> 4
+                else -> 5
             }
             if (rank < bestRank) {
                 bestRank = rank

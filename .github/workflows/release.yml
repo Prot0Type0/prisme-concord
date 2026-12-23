@@ -14,10 +14,10 @@ on:
       artifact_name:
         description: "Artifact name uploaded by Android CI"
         required: false
-        default: "prisme-concord-arm64-debug"
+        default: "prisme-concord-arm64-release"
         type: string
       apk_filename:
-        description: "Published APK asset filename (optional; defaults to prisme-concord-<tag>-arm64-debug.apk)"
+        description: "Published APK asset filename (optional; defaults to prisme-concord-<tag>-arm64-release.apk)"
         required: false
         default: ""
         type: string
@@ -64,7 +64,11 @@ jobs:
           }
 
           if [ -z "$APK_FILENAME" ]; then
-            APK_FILENAME="prisme-concord-${TAG}-arm64-debug.apk"
+            if [[ "$ARTIFACT_NAME" == *-debug ]]; then
+              APK_FILENAME="prisme-concord-${TAG}-arm64-debug.apk"
+            else
+              APK_FILENAME="prisme-concord-${TAG}-arm64-release.apk"
+            fi
           fi
           [[ "$APK_FILENAME" =~ ^[A-Za-z0-9._-]+\.apk$ ]] || {
             echo "Invalid APK filename: $APK_FILENAME" >&2

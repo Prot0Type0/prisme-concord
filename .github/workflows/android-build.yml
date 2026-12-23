@@ -133,13 +133,39 @@ jobs:
           test -s android/app/src/main/assets/geodb/ASN.mmdb
           test -s android/app/src/main/assets/geodb/manifest.json
 
+      - name: Decode release signing keystore (when configured)
+        env:
+          PRISME_KEYSTORE_B64: ${{ secrets.PRISME_KEYSTORE_B64 }}
+          PRISME_KEYSTORE_PASSWORD: ${{ secrets.PRISME_KEYSTORE_PASSWORD }}
+          PRISME_KEY_ALIAS: ${{ secrets.PRISME_KEY_ALIAS }}
+          PRISME_KEY_PASSWORD: ${{ secrets.PRISME_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PRISME_KEYSTORE_B64" ] && [ -n "$PRISME_KEYSTORE_PASSWORD" ] && [ -n "$PRISME_KEY_ALIAS" ] && [ -n "$PRISME_KEY_PASSWORD" ]; then
+            KS_FILE="${RUNNER_TEMP}/prisme-release.jks"
+            printf '%s' "$PRISME_KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            test -s "$KS_FILE"
+            echo "PRISME_KEYSTORE_FILE=$KS_FILE" >> "$GITHUB_ENV"
+            echo "PRISME_RELEASE_SIGNED=true" >> "$GITHUB_ENV"
+            echo "Release signing keystore decoded for signed assembleRelease."
+          else
+            echo "PRISME_RELEASE_SIGNED=false" >> "$GITHUB_ENV"
+            echo "Release signing secrets not available (e.g., fork PR); building unsigned Release APK."
+          fi
+
       - name: Run Android JVM unit tests & build Debug + Release APKs
         working-directory: android
+        env:
+          PRISME_KEYSTORE_PASSWORD: ${{ secrets.PRISME_KEYSTORE_PASSWORD }}
+          PRISME_KEY_ALIAS: ${{ secrets.PRISME_KEY_ALIAS }}
+          PRISME_KEY_PASSWORD: ${{ secrets.PRISME_KEY_PASSWORD }}
         run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
 
-      - name: Verify 16 KB page alignment & libprisme_jni.so ELF alignment (Debug & Release)
+      - name: Verify 16 KB page alignment, signature & libprisme_jni.so ELF alignment (Debug & Release)
         run: |
           ZIPALIGN="$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign"
+          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
           "$ZIPALIGN" -c -P 16 -v 4 \
             android/app/build/outputs/apk/debug/app-debug.apk
 
@@ -153,6 +179,15 @@ jobs:
             "$ZIPALIGN" -c -P 16 -v 4 "$rel_apk"
           done
 
+          if [ "${PRISME_RELEASE_SIGNED:-false}" = "true" ]; then
+            SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
+            test -s "$SIGNED_APK" || {
+              echo "Expected signed release APK at $SIGNED_APK" >&2
+              exit 1
+            }
+            "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
+          fi
+
           LLVM_READELF="$ANDROID_SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -164,7 +199,7 @@ jobs:
             test -n "$LOADS"
             while IFS= read -r line; do
               ALIGN_HEX="$(echo "$line" | awk '{print $NF}')"
-              [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for libprisme_jni.so ($apk): $line" >&2; exit 1; }
+              [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for $apk: $line" >&2; exit 1; }
               ALIGN_DEC=$((ALIGN_HEX))
               if [ "$ALIGN_DEC" -le 0 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
                 echo "16 KB ELF alignment check failed for libprisme_jni.so in $apk (align=$ALIGN_HEX)" >&2
@@ -173,6 +208,17 @@ jobs:
               fi
             done <<< "$LOADS"
           done
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/prisme-release.jks"
+
+      - name: Upload signed Release APK artifact
+        if: env.PRISME_RELEASE_SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prisme-concord-arm64-release
+          path: android/app/build/outputs/apk/release/app-release.apk
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
