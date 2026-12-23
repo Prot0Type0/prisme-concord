@@ -246,4 +246,98 @@ class PackManagerTest {
         assertEquals("neutral-v11-pack", summary.getString("id"))
         assertTrue(summary.getJSONObject("manifest").getJSONObject("companion").has("dialogues"))
     }
+
+    @Test
+    fun skipsMacOsMetadataValidatesOverridesAccentPersonaAndReplacesAtomically() {
+        val pm = newPackManager()
+
+        // macOS Finder zip with __MACOSX/, .DS_Store, and ._AppleDouble entries must import cleanly
+        val macZip = buildZip(
+            mapOf(
+                "__MACOSX/._pack.json" to byteArrayOf(0, 5, 22, 7),
+                ".DS_Store" to byteArrayOf(0, 0, 0, 1),
+                "companion/._body.png" to byteArrayOf(0, 5, 22, 7),
+                "pack.json" to validPackManifestJson("mac-pack").toByteArray(Charsets.UTF_8),
+                "wallpapers/day.webp" to byteArrayOf(0x52, 0x49, 0x46, 0x46),
+                "companion/manifest.json" to validLive2dManifestJson("body.png").toByteArray(Charsets.UTF_8),
+                "companion/body.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+                "companion/fallback.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+            ),
+        )
+        val first = pm.importPackZipStream(ByteArrayInputStream(macZip))
+        assertEquals("mac-pack", first.getString("id"))
+
+        // Re-importing same pack id replaces atomically and preserves active pack
+        val updatedManifest = JSONObject(validPackManifestJson("mac-pack"))
+            .put("name", "Updated Mac Pack")
+            .put("accentHex", "#A1B2C3")
+            .toString()
+        val updateZip = buildZip(
+            mapOf(
+                "pack.json" to updatedManifest.toByteArray(Charsets.UTF_8),
+                "wallpapers/day.webp" to byteArrayOf(0x52, 0x49, 0x46, 0x46),
+                "companion/manifest.json" to validLive2dManifestJson("body.png").toByteArray(Charsets.UTF_8),
+                "companion/body.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+                "companion/fallback.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+            ),
+        )
+        val second = pm.importPackZipStream(ByteArrayInputStream(updateZip))
+        assertEquals("Updated Mac Pack", second.getString("name"))
+        assertEquals("#A1B2C3", second.getString("accentHex"))
+
+        // Reject invalid accentHex
+        val badAccent = JSONObject(validPackManifestJson("bad-accent"))
+            .put("accentHex", "red;background:url(x)")
+            .toString()
+        val badAccentZip = buildZip(mapOf("pack.json" to badAccent.toByteArray(Charsets.UTF_8)))
+        assertTrue(runCatching { pm.importPackZipStream(ByteArrayInputStream(badAccentZip)) }.isFailure)
+
+        // Reject personaHint with HTML/bidi chars
+        val badPersona = JSONObject(validPackManifestJson("bad-persona"))
+        badPersona.getJSONObject("companion").put("personaHint", "hello <script>alert(1)</script>")
+        val badPersonaZip = buildZip(mapOf("pack.json" to badPersona.toString().toByteArray(Charsets.UTF_8)))
+        assertTrue(runCatching { pm.importPackZipStream(ByteArrayInputStream(badPersonaZip)) }.isFailure)
+
+        // Reject traversal inside variant overrides map
+        val badOverrideLive2d = JSONObject(validLive2dManifestJson("body.png"))
+            .put(
+                "variants",
+                JSONObject().put(
+                    "evil",
+                    JSONObject().put(
+                        "overrides",
+                        JSONObject().put("body", JSONObject().put("file", "../../escape.png")),
+                    ),
+                ),
+            )
+            .toString()
+        val badOverrideZip = buildZip(
+            mapOf(
+                "pack.json" to validPackManifestJson("bad-override").toByteArray(Charsets.UTF_8),
+                "companion/manifest.json" to badOverrideLive2d.toByteArray(Charsets.UTF_8),
+            ),
+        )
+        assertTrue(runCatching { pm.importPackZipStream(ByteArrayInputStream(badOverrideZip)) }.isFailure)
+
+        // Reject data: / javascript: colon schemes in manifest paths
+        val badScheme = JSONObject(validPackManifestJson("bad-scheme"))
+            .put("wallpapers", JSONObject().put("mobileDay", "data:image/svg+xml,<svg/>"))
+            .toString()
+        val badSchemeZip = buildZip(mapOf("pack.json" to badScheme.toByteArray(Charsets.UTF_8)))
+        assertTrue(runCatching { pm.importPackZipStream(ByteArrayInputStream(badSchemeZip)) }.isFailure)
+
+        // macOS Finder __MACOSX metadata must not consume the 160-file budget
+        val entries = LinkedHashMap<String, ByteArray>()
+        entries["pack.json"] = validPackManifestJson("mac-budget").toByteArray(Charsets.UTF_8)
+        entries["wallpapers/day.webp"] = byteArrayOf(0x52, 0x49, 0x46, 0x46)
+        entries["companion/manifest.json"] = validLive2dManifestJson("body.png").toByteArray(Charsets.UTF_8)
+        entries["companion/body.png"] = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        entries["companion/fallback.png"] = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        for (i in 0 until 95) {
+            entries["companion/extra_$i.png"] = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+            entries["__MACOSX/companion/._extra_$i.png"] = byteArrayOf(0, 5, 22, 7)
+        }
+        val macBudgetSummary = pm.importPackZipStream(ByteArrayInputStream(buildZip(entries)))
+        assertEquals("mac-budget", macBudgetSummary.getString("id"))
+    }
 }

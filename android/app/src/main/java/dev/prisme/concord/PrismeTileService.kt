@@ -46,6 +46,14 @@ class PrismeTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (isLocked) {
+            unlockAndRun { handleTileClick() }
+        } else {
+            handleTileClick()
+        }
+    }
+
+    private fun handleTileClick() {
         val current = PrismeVpnService.stateFlow.value.state
         when (current) {
             VpnState.CONNECTED, VpnState.STARTING -> {
@@ -58,9 +66,13 @@ class PrismeTileService : TileService() {
                 val prepareIntent = VpnService.prepare(applicationContext)
                 val hasActiveProfile = (applicationContext as PrismeApp).profileStore.getActiveProfile() != null
                 if (prepareIntent == null && hasActiveProfile) {
-                    PrismeVpnService.requestStart(applicationContext)
+                    runCatching {
+                        PrismeVpnService.requestStart(applicationContext)
+                    }.onFailure {
+                        openMainActivityForStart(autoStart = true)
+                    }
                 } else {
-                    openMainActivityForStart()
+                    openMainActivityForStart(autoStart = hasActiveProfile)
                 }
             }
         }
@@ -98,10 +110,12 @@ class PrismeTileService : TileService() {
         tile.updateTile()
     }
 
-    private fun openMainActivityForStart() {
+    private fun openMainActivityForStart(autoStart: Boolean) {
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(MainActivity.EXTRA_AUTO_START_VPN, true)
+            if (autoStart) {
+                putExtra(MainActivity.EXTRA_AUTO_START_VPN, true)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pending = PendingIntent.getActivity(

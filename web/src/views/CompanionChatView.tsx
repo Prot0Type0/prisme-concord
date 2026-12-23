@@ -39,6 +39,7 @@ interface ChatTurn {
 }
 
 interface CompanionChatViewProps {
+  isActive?: boolean
   activePack: InstalledPack | null
   vpnState: VpnState
   vpnSettings: VpnSettings
@@ -64,6 +65,7 @@ interface CompanionChatViewProps {
 }
 
 export function CompanionChatView({
+  isActive = true,
   activePack,
   vpnState,
   vpnSettings,
@@ -100,17 +102,51 @@ export function CompanionChatView({
   const threadEndRef = useRef<HTMLDivElement | null>(null)
   const blurTimerRef = useRef<number | null>(null)
   const composerBoxRef = useRef<HTMLDivElement | null>(null)
+  const mountedRef = useRef(true)
+  const clearGenRef = useRef(0)
+  const sendGenRef = useRef(0)
+  const sendingRef = useRef(false)
+  const inputFocusedRef = useRef(false)
+  const onComposerFocusChangeRef = useRef(onComposerFocusChange)
+  onComposerFocusChangeRef.current = onComposerFocusChange
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
-      onComposerFocusChange?.(false)
+      onComposerFocusChangeRef.current?.(false)
     }
-  }, [onComposerFocusChange])
+  }, [])
 
   useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [turns.length, sending])
+    if (!isActive) {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current)
+        blurTimerRef.current = null
+      }
+      inputFocusedRef.current = false
+      setComposerFocused(false)
+      setPlusMenuOpen(false)
+      onComposerFocusChangeRef.current?.(false)
+    }
+  }, [isActive])
+
+  useEffect(() => {
+    const syncCompactFocus = () => {
+      const next = isActive && inputFocusedRef.current && window.innerWidth < 720
+      setComposerFocused(next)
+      onComposerFocusChangeRef.current?.(next)
+    }
+    window.addEventListener('resize', syncCompactFocus, { passive: true })
+    return () => window.removeEventListener('resize', syncCompactFocus)
+  }, [isActive])
+
+  useEffect(() => {
+    if (isActive) {
+      threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }
+  }, [turns.length, sending, isActive])
 
   useEffect(() => {
     if (!replyPulse) return
@@ -152,16 +188,27 @@ export function CompanionChatView({
   const companionTitle =
     activePack?.manifest.companion?.displayName || activePack?.name || t('companion.aiTitle')
 
+  const handleClearChat = () => {
+    clearGenRef.current += 1
+    sendGenRef.current += 1
+    sendingRef.current = false
+    setTurns([])
+    setActionStates({})
+    setSending(false)
+  }
+
   const handleSend = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? input).trim()
-    if (!text || sending) return
+    if (!text || sendingRef.current) return
     if (isNative && !vpnSettings.aiHasApiKey) {
       notifyError(t('companion.aiNeedKey'))
       return
     }
 
+    const gen = ++sendGenRef.current
+    sendingRef.current = true
     setPlusMenuOpen(false)
-    const userTurn: ChatTurn = { id: `u-${Date.now()}`, role: 'user', text }
+    const userTurn: ChatTurn = { id: `u-${gen}-${Date.now()}`, role: 'user', text }
     const nextHistory = [...turns, userTurn]
     setTurns(nextHistory)
     if (!overridePrompt) setInput('')
@@ -187,11 +234,12 @@ export function CompanionChatView({
         messages,
         temperature: 0.4,
       })
+      if (!mountedRef.current || gen !== sendGenRef.current) return
       const parsed = parseAiReplyWithActions(res.reply)
       setTurns((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: `a-${gen}-${Date.now()}`,
           role: 'assistant',
           text: parsed.text,
           actions: parsed.actions,
@@ -199,22 +247,29 @@ export function CompanionChatView({
       ])
       setReplyPulse(true)
     } catch (err) {
+      if (!mountedRef.current || gen !== sendGenRef.current) return
       notifyError(err instanceof Error ? err.message : 'AI request failed')
     } finally {
-      setSending(false)
+      if (mountedRef.current && gen === sendGenRef.current) {
+        sendingRef.current = false
+        setSending(false)
+      }
     }
   }
 
   const handleConfirmAction = async (turnId: string, proposal: AiActionProposal) => {
     const key = `${turnId}:${proposal.id}`
     if (actionStates[key]) return
+    const clearGen = clearGenRef.current
     setActionStates((prev) => ({ ...prev, [key]: 'running' }))
     try {
       await onExecuteAction(proposal)
+      if (!mountedRef.current || clearGen !== clearGenRef.current) return
       setActionStates((prev) => ({ ...prev, [key]: 'done' }))
       setReplyPulse(true)
       notifySuccess(`${t('companion.aiExecuted')}: ${proposal.label}`)
     } catch (err) {
+      if (!mountedRef.current || clearGen !== clearGenRef.current) return
       setActionStates((prev) => {
         const copy = { ...prev }
         delete copy[key]
@@ -229,9 +284,10 @@ export function CompanionChatView({
       window.clearTimeout(blurTimerRef.current)
       blurTimerRef.current = null
     }
+    inputFocusedRef.current = true
     if (typeof window !== 'undefined' && window.innerWidth < 720) {
       setComposerFocused(true)
-      onComposerFocusChange?.(true)
+      onComposerFocusChangeRef.current?.(true)
     }
   }
 
@@ -239,8 +295,9 @@ export function CompanionChatView({
     if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current)
     blurTimerRef.current = window.setTimeout(() => {
       blurTimerRef.current = null
+      inputFocusedRef.current = false
       setComposerFocused(false)
-      onComposerFocusChange?.(false)
+      onComposerFocusChangeRef.current?.(false)
     }, 180)
   }
 
@@ -311,11 +368,8 @@ export function CompanionChatView({
               type="button"
               data-chat-clear-desktop=""
               aria-label={t('companion.chatClear')}
-              disabled={turns.length === 0}
-              onClick={() => {
-                setTurns([])
-                setActionStates({})
-              }}
+              disabled={turns.length === 0 && !sending}
+              onClick={handleClearChat}
               className="inline-flex size-10 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.05] disabled:opacity-35 dark:hover:bg-white/[0.08]"
             >
               <Trash2 className="size-4" />
@@ -365,11 +419,8 @@ export function CompanionChatView({
             type="button"
             data-chat-clear-btn=""
             aria-label={t('companion.chatClear')}
-            disabled={turns.length === 0}
-            onClick={() => {
-              setTurns([])
-              setActionStates({})
-            }}
+            disabled={turns.length === 0 && !sending}
+            onClick={handleClearChat}
             className="inline-flex size-[42px] cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.05] disabled:opacity-35 dark:hover:bg-white/[0.08]"
           >
             <Trash2 className="size-4" />
@@ -390,37 +441,39 @@ export function CompanionChatView({
       {/* Main Content Layout:
           - < 720px: Single floating top-center Medallion + Full-bleed frameless message canvas
           - >= 720px: Left 38% full-size Live2D Stage + Right 62% Muse frameless thread & pill composer
-          Strictly 1 WebGL context mounted across both breakpoints! */}
+          Strictly 1 WebGL context mounted across both breakpoints (and 0 while tab is inactive)! */}
       <div className="relative mx-auto flex min-h-0 w-full max-w-[1280px] flex-1 flex-col min-[720px]:flex-row min-[720px]:gap-5 min-[720px]:px-5 min-[720px]:pt-4 min-[720px]:pb-4">
-        {/* Single Live2D Stage Pane */}
+        {/* Single Live2D Stage Pane (unmounted when tab hidden to enforce live2dCanvasCount <= 1) */}
         <aside
           data-chat-stage-pane=""
           data-chat-stage-hidden={composerFocused ? 'true' : 'false'}
           className="pointer-events-none absolute inset-x-0 top-0 z-30 flex flex-col items-center pt-[calc(var(--safe-top)+8px)] min-[720px]:pointer-events-auto min-[720px]:static min-[720px]:inset-auto min-[720px]:z-auto min-[720px]:block min-[720px]:w-[38%] min-[720px]:shrink-0 min-[720px]:overflow-y-auto min-[720px]:pt-0"
         >
-          <CompanionStage
-            activePack={activePack}
-            vpnState={vpnState}
-            accentHex={accentHex}
-            isDark={isDark}
-            traffic={traffic}
-            activeDelayMs={activeDelayMs}
-            activeNodeName={activeNodeName}
-            favoriteNodes={favoriteNodes}
-            fastestAltNode={fastestAltNode}
-            aiEnabled={false}
-            chatMode
-            companionTitle={companionTitle}
-            activeModelLabel={modelPillText}
-            medallionCollapsed={composerFocused}
-            externalMood={stageMood}
-            compact={false}
-            onOpenStudio={onOpenStudio}
-            onToggleVpn={onToggleVpn}
-            onQuickProbe={onQuickProbe}
-            onReleaseMemory={onReleaseMemory}
-            onSwitchNode={onSwitchNode}
-          />
+          {isActive && (
+            <CompanionStage
+              activePack={activePack}
+              vpnState={vpnState}
+              accentHex={accentHex}
+              isDark={isDark}
+              traffic={traffic}
+              activeDelayMs={activeDelayMs}
+              activeNodeName={activeNodeName}
+              favoriteNodes={favoriteNodes}
+              fastestAltNode={fastestAltNode}
+              aiEnabled={false}
+              chatMode
+              companionTitle={companionTitle}
+              activeModelLabel={modelPillText}
+              medallionCollapsed={composerFocused}
+              externalMood={stageMood}
+              compact={false}
+              onOpenStudio={onOpenStudio}
+              onToggleVpn={onToggleVpn}
+              onQuickProbe={onQuickProbe}
+              onReleaseMemory={onReleaseMemory}
+              onSwitchNode={onSwitchNode}
+            />
+          )}
         </aside>
 
         {/* Frameless Full-Bleed Message Canvas + Muse Floating Pill Composer */}
@@ -455,6 +508,8 @@ export function CompanionChatView({
                       key={prompt}
                       type="button"
                       disabled={sending}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onPointerDown={(e) => e.preventDefault()}
                       onClick={() => void handleSend(prompt)}
                       className="min-h-[44px] cursor-pointer rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3.5 text-xs font-medium text-[var(--prisme-ink)] shadow-[0_4px_14px_-8px_rgba(0,0,0,0.16)] backdrop-blur-md transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.96] disabled:opacity-45 dark:hover:bg-white/[0.08]"
                     >
@@ -551,10 +606,11 @@ export function CompanionChatView({
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={status === 'running'}
                                   onClick={() =>
                                     setActionStates((prev) => ({ ...prev, [key]: 'dismissed' }))
                                   }
-                                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3.5 text-xs text-[var(--prisme-ink-muted)]"
+                                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3.5 text-xs text-[var(--prisme-ink-muted)] disabled:cursor-not-allowed disabled:opacity-45"
                                 >
                                   <X className="size-3.5" />
                                   <span>{t('companion.aiDismiss')}</span>
@@ -611,6 +667,7 @@ export function CompanionChatView({
                       type="button"
                       disabled={sending}
                       onMouseDown={(e) => e.preventDefault()}
+                      onPointerDown={(e) => e.preventDefault()}
                       onClick={() => void handleSend(prompt)}
                       className="min-h-[44px] cursor-pointer rounded-full border border-[var(--prisme-border-strong)] bg-black/[0.03] px-3.5 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.06] disabled:opacity-45 dark:bg-white/[0.05] dark:hover:bg-white/[0.1]"
                     >
@@ -634,7 +691,11 @@ export function CompanionChatView({
               }}
               className="flex items-center gap-2"
             >
-              <div className="shrink-0" onMouseDown={(e) => e.preventDefault()}>
+              <div
+                className="shrink-0"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
+              >
                 <GlassButton
                   size="lg"
                   material={plusMenuOpen ? 'tinted' : 'clear'}
@@ -671,7 +732,12 @@ export function CompanionChatView({
                 />
               </div>
 
-              <div data-chat-send-wrap="" className="shrink-0" onMouseDown={(e) => e.preventDefault()}>
+              <div
+                data-chat-send-wrap=""
+                className="shrink-0"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
+              >
                 <GlassButton
                   size="lg"
                   material="tinted"

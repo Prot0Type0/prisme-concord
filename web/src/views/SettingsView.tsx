@@ -19,6 +19,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
@@ -56,9 +57,41 @@ import type {
 
 export type SettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
+function isValidDelayTestUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  if (trimmed.length > 512 || /[\s\\]/.test(trimmed) || trimmed.includes('@')) return false
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    if (u.username || u.password || u.hash) return false
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (!host || host === 'localhost' || host.endsWith('.localhost')) return false
+    if (
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^198\.1[89]\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host === '0.0.0.0' ||
+      host === '::' ||
+      host === '::1' ||
+      /^fe[89ab][0-9a-f]:/.test(host) ||
+      /^f[cd][0-9a-f]{2}:/.test(host)
+    ) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 interface SettingsViewProps {
   initialCategory?: SettingsCategory
   categorySignal?: { category: SettingsCategory; seq: number }
+  coreResetKey?: number
   prefs: OpticalPreferences
   vpnSettings: VpnSettings
   processMem: ProcessMemoryInfo | null
@@ -69,7 +102,7 @@ interface SettingsViewProps {
   isNative: boolean
   savedAt: number
   onUpdatePrefs: (patch: Partial<OpticalPreferences>) => void
-  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => void
+  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => boolean | Promise<boolean> | void
   onRefreshVpnSettings: () => void
   onOpenAiChat?: () => void
   onClearDnsCache: () => Promise<void>
@@ -98,6 +131,7 @@ const DELAY_URL_PRESETS = [
 export const SettingsView = memo(function SettingsView({
   initialCategory = 'general',
   categorySignal,
+  coreResetKey = 0,
   prefs,
   vpnSettings,
   processMem,
@@ -136,11 +170,15 @@ export const SettingsView = memo(function SettingsView({
     }
   }, [categorySignal])
   const [pressureLevel, setPressureLevel] = useState<'0' | '1' | '2' | '3'>('0')
+  useEffect(() => {
+    setPressureLevel('0')
+  }, [coreResetKey])
   const [pendingDeletePack, setPendingDeletePack] = useState<InstalledPack | null>(null)
   const [showSavedBadge, setShowSavedBadge] = useState(false)
   const [appMeta] = useState<AppMetaInfo>(() => concordRpc.getAppMeta())
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
+  const [importingPack, setImportingPack] = useState(false)
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const jsonInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -176,10 +214,33 @@ export const SettingsView = memo(function SettingsView({
   const pendingVpnPatchRef = useRef<Partial<VpnSettings>>({})
   const prefsDebounceRef = useRef<number | null>(null)
   const pendingPrefsPatchRef = useRef<Partial<OpticalPreferences>>({})
+  const modelsFetchSeqRef = useRef(0)
+  const vpnSettingsRef = useRef(vpnSettings)
+  vpnSettingsRef.current = vpnSettings
   const onUpdateVpnRef = useRef(onUpdateVpnSettings)
   onUpdateVpnRef.current = onUpdateVpnSettings
   const onUpdatePrefsRef = useRef(onUpdatePrefs)
   onUpdatePrefsRef.current = onUpdatePrefs
+
+  const resyncVpnDrafts = (failedPatch: Partial<VpnSettings>) => {
+    const cur = vpnSettingsRef.current
+    if ('testTimeoutMs' in failedPatch) setDraftTimeoutMs(cur.testTimeoutMs)
+    if ('testConcurrency' in failedPatch) setDraftConcurrency(cur.testConcurrency)
+    if ('testUrl' in failedPatch) setDraftTestUrl(cur.testUrl)
+    if ('mixedPort' in failedPatch) setDraftMixedPort(String(cur.mixedPort))
+    if ('aiBaseUrl' in failedPatch) setDraftAiBaseUrl(cur.aiBaseUrl)
+    if ('aiModel' in failedPatch) setDraftAiModel(cur.aiModel)
+    if ('aiSystemPrompt' in failedPatch) setDraftAiPrompt(cur.aiSystemPrompt)
+  }
+
+  const commitVpnSettings = async (patch: Partial<VpnSettings>): Promise<boolean> => {
+    const res = await onUpdateVpnRef.current(patch)
+    if (res === false) {
+      resyncVpnDrafts(patch)
+      return false
+    }
+    return true
+  }
 
   useEffect(() => setDraftTimeoutMs(vpnSettings.testTimeoutMs), [vpnSettings.testTimeoutMs])
   useEffect(() => setDraftConcurrency(vpnSettings.testConcurrency), [vpnSettings.testConcurrency])
@@ -192,23 +253,56 @@ export const SettingsView = memo(function SettingsView({
   useEffect(() => setDraftAiModel(vpnSettings.aiModel), [vpnSettings.aiModel])
   useEffect(() => setDraftAiPrompt(vpnSettings.aiSystemPrompt), [vpnSettings.aiSystemPrompt])
   useEffect(() => {
+    modelsFetchSeqRef.current += 1
+    setFetchingModels(false)
     setFetchedModels((prev) => (prev.length === 0 ? prev : []))
     setCustomModelMode(false)
   }, [vpnSettings.aiProvider])
 
+  const handleSaveAiKey = async (keyToSave: string, autoFetchModels = true): Promise<boolean> => {
+    setSavingAiKey(true)
+    try {
+      const res = await concordRpc.setAiApiKey(keyToSave)
+      if (!res.ok) {
+        notifyError(res.error || 'Failed to save AI API key')
+        return false
+      }
+      setDraftAiKey('')
+      onRefreshVpnSettings()
+      notifySuccess(res.aiHasApiKey ? t('settings.ai.apiKeySaved') : t('settings.ai.apiKeyUnset'))
+      if (res.aiHasApiKey && autoFetchModels) {
+        void handleFetchAiModels(true)
+      } else if (!res.aiHasApiKey) {
+        setFetchedModels([])
+      }
+      return true
+    } finally {
+      setSavingAiKey(false)
+    }
+  }
+
   const handleFetchAiModels = async (silent = false) => {
+    const providerAtStart = vpnSettingsRef.current.aiProvider
+    if (draftAiKey.trim()) {
+      const keyOk = await handleSaveAiKey(draftAiKey, false)
+      if (!keyOk) return
+    }
     const cleanBase = draftAiBaseUrl.trim()
-    if (cleanBase !== vpnSettings.aiBaseUrl) {
+    if (cleanBase !== vpnSettingsRef.current.aiBaseUrl) {
       const baseCheck = validateAiBaseUrl(cleanBase)
       if (!baseCheck.ok) {
         if (!silent) notifyError(baseCheck.error || 'Invalid AI Base URL')
         return
       }
-      onUpdateVpnSettings({ aiBaseUrl: cleanBase })
+      if (!(await commitVpnSettings({ aiBaseUrl: cleanBase }))) return
     }
+    const seq = ++modelsFetchSeqRef.current
     setFetchingModels(true)
     try {
       const res = await concordRpc.listAiModels()
+      if (seq !== modelsFetchSeqRef.current || vpnSettingsRef.current.aiProvider !== providerAtStart) {
+        return
+      }
       setFetchedModels(res.models)
       if (draftAiModel && !res.models.includes(draftAiModel)) {
         setCustomModelMode(true)
@@ -219,52 +313,55 @@ export const SettingsView = memo(function SettingsView({
         notifySuccess(`${res.models.length} ${t('settings.ai.modelsFetched')}`)
       }
     } catch (err) {
+      if (seq !== modelsFetchSeqRef.current || vpnSettingsRef.current.aiProvider !== providerAtStart) {
+        return
+      }
       if (!silent) {
         notifyError(err instanceof Error ? err.message : 'Failed to fetch AI models')
       }
     } finally {
-      setFetchingModels(false)
+      if (seq === modelsFetchSeqRef.current) {
+        setFetchingModels(false)
+      }
     }
   }
 
-  const handleSaveAiKey = async (keyToSave: string) => {
-    setSavingAiKey(true)
-    try {
-      const res = await concordRpc.setAiApiKey(keyToSave)
-      if (!res.ok) {
-        notifyError(res.error || 'Failed to save AI API key')
-        return
-      }
-      setDraftAiKey('')
-      onRefreshVpnSettings()
-      notifySuccess(res.aiHasApiKey ? t('settings.ai.apiKeySaved') : t('settings.ai.apiKeyUnset'))
-      if (res.aiHasApiKey) {
-        void handleFetchAiModels(true)
-      } else {
-        setFetchedModels([])
-      }
-    } finally {
-      setSavingAiKey(false)
+  const handleSaveAiConfig = async (): Promise<boolean> => {
+    if (draftAiKey.trim()) {
+      const keyOk = await handleSaveAiKey(draftAiKey, false)
+      if (!keyOk) return false
     }
-  }
-
-  const handleSaveAiConfig = () => {
     const cleanBase = draftAiBaseUrl.trim()
     const baseCheck = validateAiBaseUrl(cleanBase)
     if (!baseCheck.ok) {
       notifyError(baseCheck.error || 'Invalid AI Base URL')
-      return
+      return false
     }
     const cleanPrompt = draftAiPrompt.trim()
     if (cleanPrompt.length > 800) {
       notifyError('System prompt must be 800 characters or fewer.')
-      return
+      return false
     }
-    onUpdateVpnSettings({
+    return commitVpnSettings({
       aiBaseUrl: cleanBase,
       aiModel: draftAiModel.trim(),
       aiSystemPrompt: cleanPrompt,
     })
+  }
+
+  const handleOpenAiChatWithAutoSave = async () => {
+    if (draftAiKey.trim()) {
+      const keyOk = await handleSaveAiKey(draftAiKey, false)
+      if (!keyOk) return
+    }
+    const dirty =
+      draftAiBaseUrl.trim() !== vpnSettings.aiBaseUrl ||
+      draftAiModel.trim() !== vpnSettings.aiModel ||
+      draftAiPrompt.trim() !== vpnSettings.aiSystemPrompt
+    if (dirty && !(await handleSaveAiConfig())) {
+      return
+    }
+    onOpenAiChat?.()
   }
 
   const scheduleVpnPatch = (patch: Partial<VpnSettings>) => {
@@ -274,7 +371,7 @@ export const SettingsView = memo(function SettingsView({
       vpnDebounceRef.current = null
       const toCommit = pendingVpnPatchRef.current
       pendingVpnPatchRef.current = {}
-      if (Object.keys(toCommit).length > 0) onUpdateVpnRef.current(toCommit)
+      if (Object.keys(toCommit).length > 0) void commitVpnSettings(toCommit)
     }, 220)
   }
 
@@ -315,7 +412,12 @@ export const SettingsView = memo(function SettingsView({
 
   const handleImportPack = async () => {
     if (isNative) {
-      await onPickNativePackZip()
+      setImportingPack(true)
+      try {
+        await onPickNativePackZip()
+      } finally {
+        setImportingPack(false)
+      }
       return
     }
     zipInputRef.current?.click()
@@ -492,7 +594,8 @@ export const SettingsView = memo(function SettingsView({
                 if (!v || v === 'custom') return
                 const nextUrl = v === FOLLOW_DEFAULT_URL_SENTINEL ? '' : v
                 setDraftTestUrl(nextUrl)
-                onUpdateVpnSettings({ testUrl: nextUrl })
+                delete pendingVpnPatchRef.current.testUrl
+                void commitVpnSettings({ testUrl: nextUrl })
               }}
               options={[
                 {
@@ -517,7 +620,24 @@ export const SettingsView = memo(function SettingsView({
                 value={draftTestUrl}
                 onValueChange={(v) => {
                   setDraftTestUrl(v)
-                  scheduleVpnPatch({ testUrl: v.trim() })
+                  const trimmed = v.trim()
+                  if (trimmed === '' || isValidDelayTestUrl(trimmed)) {
+                    scheduleVpnPatch({ testUrl: trimmed })
+                  } else {
+                    delete pendingVpnPatchRef.current.testUrl
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = draftTestUrl.trim()
+                  delete pendingVpnPatchRef.current.testUrl
+                  if (!isValidDelayTestUrl(trimmed)) {
+                    notifyError('Delay test URL must be a valid public http:// or https:// URL.')
+                    setDraftTestUrl(vpnSettingsRef.current.testUrl)
+                    return
+                  }
+                  if (trimmed !== vpnSettingsRef.current.testUrl) {
+                    void commitVpnSettings({ testUrl: trimmed })
+                  }
                 }}
                 clearable
               />
@@ -601,7 +721,11 @@ export const SettingsView = memo(function SettingsView({
                         size="md"
                         value={vpnSettings.aiProvider}
                         onValueChange={(v) => {
-                          if (v) onUpdateVpnSettings({ aiProvider: v })
+                          if (!v || v === vpnSettings.aiProvider) return
+                          modelsFetchSeqRef.current += 1
+                          setDraftAiBaseUrl('')
+                          setDraftAiModel('')
+                          commitVpnSettings({ aiProvider: v, aiBaseUrl: '', aiModel: '' })
                         }}
                         options={[
                           { value: 'openai', label: t('settings.ai.providerOpenai') },
@@ -671,7 +795,7 @@ export const SettingsView = memo(function SettingsView({
                             setCustomModelMode(false)
                             const nextModel = v ?? ''
                             setDraftAiModel(nextModel)
-                            onUpdateVpnSettings({ aiModel: nextModel })
+                            commitVpnSettings({ aiModel: nextModel })
                           }}
                           options={[
                             { value: '', label: t('settings.ai.modelDefault') },
@@ -773,7 +897,7 @@ export const SettingsView = memo(function SettingsView({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                    <GlassPillButton size="sm" onClick={handleSaveAiConfig}>
+                    <GlassPillButton size="sm" onClick={() => void handleSaveAiConfig()}>
                       {t('settings.ai.saveConfig')}
                     </GlassPillButton>
                     {onOpenAiChat && (
@@ -782,7 +906,7 @@ export const SettingsView = memo(function SettingsView({
                         tone="accent"
                         accentHex={accentHex}
                         icon={<Sparkles className="size-3.5" />}
-                        onClick={onOpenAiChat}
+                        onClick={() => void handleOpenAiChatWithAutoSave()}
                       >
                         {t('companion.aiOpen')}
                       </GlassPillButton>
@@ -829,7 +953,8 @@ export const SettingsView = memo(function SettingsView({
                     size="md"
                     icon={<ExternalLink className="size-4" />}
                     onClick={() => {
-                      concordRpc.openExternalUrl(appMeta.githubUrl)
+                      const res = concordRpc.openExternalUrl(appMeta.githubUrl)
+                      if (!res.ok) notifyError(res.error || 'Unable to open link')
                     }}
                   >
                     {t('settings.about.openGithub')}
@@ -861,7 +986,10 @@ export const SettingsView = memo(function SettingsView({
                       {updateResult.releaseUrl && (
                         <button
                           type="button"
-                          onClick={() => concordRpc.openExternalUrl(updateResult.releaseUrl!)}
+                          onClick={() => {
+                            const res = concordRpc.openExternalUrl(updateResult.releaseUrl!)
+                            if (!res.ok) notifyError(res.error || 'Unable to open link')
+                          }}
                           className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
                           style={{
                             borderColor: accentHex,
@@ -929,7 +1057,7 @@ export const SettingsView = memo(function SettingsView({
                 size="lg"
                 value={vpnSettings.bypassMode}
                 onValueChange={(v) => {
-                  if (v) onUpdateVpnSettings({ bypassMode: v })
+                  if (v) commitVpnSettings({ bypassMode: v })
                 }}
                 options={[
                   { value: 'blacklist', label: 'Blacklist' },
@@ -943,7 +1071,7 @@ export const SettingsView = memo(function SettingsView({
               className="w-full"
               value={String(vpnSettings.mtu)}
               onValueChange={(v) => {
-                if (v) onUpdateVpnSettings({ mtu: Number(v) })
+                if (v) commitVpnSettings({ mtu: Number(v) })
               }}
               options={[
                 { value: '1500', label: '1500 (Standard Mobile)' },
@@ -959,21 +1087,21 @@ export const SettingsView = memo(function SettingsView({
                 description={t('settings.vpn.ipv6Desc')}
                 color={accentHex}
                 checked={vpnSettings.ipv6}
-                onChange={(checked) => onUpdateVpnSettings({ ipv6: checked })}
+                onChange={(checked) => commitVpnSettings({ ipv6: checked })}
               />
               <GlassToggle
                 label={t('settings.vpn.bypassLan')}
                 description={t('settings.vpn.bypassLanDesc')}
                 color={accentHex}
                 checked={vpnSettings.bypassLan}
-                onChange={(checked) => onUpdateVpnSettings({ bypassLan: checked })}
+                onChange={(checked) => commitVpnSettings({ bypassLan: checked })}
               />
               <GlassToggle
                 label={t('settings.vpn.allowLan')}
                 description={t('settings.vpn.allowLanDesc')}
                 color={accentHex}
                 checked={vpnSettings.allowLan}
-                onChange={(checked) => onUpdateVpnSettings({ allowLan: checked })}
+                onChange={(checked) => commitVpnSettings({ allowLan: checked })}
               />
             </div>
 
@@ -992,7 +1120,7 @@ export const SettingsView = memo(function SettingsView({
                   if (v === '0' || v === '7890' || v === '7891') {
                     const num = Number(v)
                     setDraftMixedPort(v)
-                    onUpdateVpnSettings({ mixedPort: num })
+                    commitVpnSettings({ mixedPort: num })
                   }
                 }}
                 options={[
@@ -1021,6 +1149,27 @@ export const SettingsView = memo(function SettingsView({
                     const parsed = Number.parseInt(digits, 10)
                     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535) {
                       scheduleVpnPatch({ mixedPort: parsed })
+                    }
+                  }}
+                  onBlur={() => {
+                    if (vpnDebounceRef.current !== null && pendingVpnPatchRef.current.mixedPort !== undefined) {
+                      window.clearTimeout(vpnDebounceRef.current)
+                      vpnDebounceRef.current = null
+                      const toCommit = pendingVpnPatchRef.current
+                      pendingVpnPatchRef.current = {}
+                      if (Object.keys(toCommit).length > 0) commitVpnSettings(toCommit)
+                    }
+                    const parsed = Number.parseInt(draftMixedPort, 10)
+                    if (
+                      draftMixedPort === '' ||
+                      !Number.isFinite(parsed) ||
+                      parsed < 0 ||
+                      parsed > 65535
+                    ) {
+                      setDraftMixedPort(String(vpnSettingsRef.current.mixedPort))
+                    } else if (parsed !== vpnSettingsRef.current.mixedPort) {
+                      setDraftMixedPort(String(parsed))
+                      commitVpnSettings({ mixedPort: parsed })
                     }
                   }}
                 />
@@ -1404,28 +1553,31 @@ export const SettingsView = memo(function SettingsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                <GlassActionButton
+                <GlassButton
                   size="lg"
                   material="tinted"
-                  resetAfter={1800}
-                  pendingLabel={t('studio.importing')}
-                  successLabel={t('studio.ready')}
+                  disabled={importingPack}
                   className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
-                  onAction={handleImportPack}
+                  onClick={() => void handleImportPack()}
                 >
-                  {t('studio.importPack')}
-                </GlassActionButton>
+                  {importingPack ? t('studio.importing') : t('studio.importPack')}
+                </GlassButton>
 
                 <input
                   ref={zipInputRef}
                   type="file"
                   accept=".zip,application/zip"
                   className="hidden"
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     const file = e.target.files?.[0]
-                    if (!file) return
-                    void onImportPackZipFile(file)
                     e.target.value = ''
+                    if (!file) return
+                    setImportingPack(true)
+                    try {
+                      await onImportPackZipFile(file)
+                    } finally {
+                      setImportingPack(false)
+                    }
                   }}
                 />
               </div>

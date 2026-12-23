@@ -40,10 +40,11 @@ export function TrafficSparkline({
   const height = compact ? 52 : 84
   const downValues = history.map((s) => s.down)
   const upValues = history.map((s) => s.up)
-  const peak = Math.max(64_000, ...downValues, ...upValues)
+  const actualPeak = Math.max(0, ...downValues, ...upValues)
+  const scalePeak = Math.max(64_000, actualPeak)
 
-  const downLine = buildPath(downValues, width, height, peak)
-  const upLine = buildPath(upValues, width, height, peak)
+  const downLine = buildPath(downValues, width, height, scalePeak)
+  const upLine = buildPath(upValues, width, height, scalePeak)
   const downArea = `${downLine} L ${width} ${height} L 0 ${height} Z`
 
   if (compact) {
@@ -134,7 +135,7 @@ export function TrafficSparkline({
           </p>
         </div>
         <span className="rounded-full border border-[var(--prisme-border)] px-2.5 py-1 font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
-          {t('overview.peak')} {formatSpeed(peak)}
+          {t('overview.peak')} {formatSpeed(actualPeak)}
         </span>
       </div>
 

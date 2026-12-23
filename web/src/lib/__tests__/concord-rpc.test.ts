@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ConcordRpcClient,
   extractDelaysFromHistory,
+  extractDelaysWithTimestamps,
   sanitizeVpnSettingsForExport,
+  sanitizeVpnSettingsPatch,
   validateAiBaseUrl,
   validateExternalUrl,
 } from '../concord-rpc'
@@ -187,8 +189,8 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
   it('enforces strict GitHub HTTPS whitelist in openExternalUrl and exposes getAppMeta defaults', () => {
     const client = new ConcordRpcClient()
     const meta = client.getAppMeta()
-    expect(meta.versionName).toBe('0.2.9')
-    expect(meta.versionCode).toBe(10)
+    expect(meta.versionName).toBe('0.2.10')
+    expect(meta.versionCode).toBe(11)
     expect(meta.githubRepo).toBe('Prot0Type0/prisme-concord')
 
     expect(client.openExternalUrl('https://github.com/Prot0Type0/prisme-concord').ok).toBe(true)
@@ -462,5 +464,264 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
         { name: 'Dead-Node', history: [{ time: 10, delay: 50 }, { time: 20, delay: 0 }] },
       ])
     ).toEqual({ 'Dead-Node': -1 })
+  })
+
+  it('sends multi-source OUTBOUND_IP_PROBE_URLS, handles delay.run errors without autoRestart, updates stream reqId on hello_required, and drains pending RPCs on reconnect', async () => {
+    const client = new ConcordRpcClient()
+    const w = (globalThis as unknown as { window: Window }).window
+
+    // 1. probeOutboundIp sends expanded multi-source URL list + 6000ms per-URL timeout
+    const ipPromise = client.probeOutboundIp('JP-01')
+    const ipFrame = sentFrames.at(-1)!
+    expect(ipFrame.method).toBe('probe.outboundIp')
+    expect(ipFrame.params?.proxy).toBe('JP-01')
+    expect(ipFrame.params?.timeout).toBe(6000)
+    expect(Array.isArray(ipFrame.params?.urls)).toBe(true)
+    expect((ipFrame.params?.urls as string[]).length).toBeGreaterThanOrEqual(5)
+    expect(ipFrame.params?.urls).toContain('https://1.1.1.1/cdn-cgi/trace')
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: ipFrame.id,
+        result: { url: 'https://1.1.1.1/cdn-cgi/trace', body: 'ip=203.0.113.42\nloc=JP\n', delay: 120 },
+      })
+    )
+    const ipRes = await ipPromise
+    expect(ipRes.delay).toBe(120)
+
+    // 2. delay.run invokes onError on RPC error and does NOT re-run on IPC reconnect
+    const batchErrors: string[] = []
+    client.runDelayBatch(
+      ['JP-01'],
+      () => {},
+      () => {},
+      '',
+      8000,
+      6,
+      null,
+      (err) => batchErrors.push(err.message)
+    )
+    const delayFrame = sentFrames.at(-1)!
+    expect(delayFrame.method).toBe('delay.run')
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: delayFrame.id,
+        error: { code: -32002, message: 'no config loaded' },
+      })
+    )
+    expect(batchErrors).toEqual(['no config loaded'])
+    const sentBeforeReconnect = sentFrames.length
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true }))
+    expect(sentFrames.slice(sentBeforeReconnect).some((f) => f.method === 'delay.run')).toBe(false)
+
+    // 3. In-flight unary RPC rejects immediately on IPC reconnect instead of hanging 20s
+    const inflight = client.getRules()
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true }))
+    await expect(inflight).rejects.toThrow('IPC reconnected')
+
+    // 4. Stream hello_required retry updates reqId so $/cancel targets the retried request ID
+    const unsubProxy = client.subscribeProxyGroups(() => {})
+    const firstWatch = sentFrames.at(-1)!
+    expect(firstWatch.method).toBe('proxy.watch')
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: firstWatch.id,
+        error: { code: -32000, message: 'hello required', data: { state: 'hello_required' } },
+      })
+    )
+    // Reply to core.hello
+    const helloFrame = sentFrames.at(-1)!
+    expect(helloFrame.method).toBe('core.hello')
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: helloFrame.id,
+        result: { protocol: 1, server: { name: 'concord', version: 'test' }, methods: [] },
+      })
+    )
+    // Wait a microtask tick for ensureHello().then(() => rpcRaw(...))
+    await new Promise((r) => setTimeout(r, 0))
+    const retriedWatch = sentFrames.at(-1)!
+    expect(retriedWatch.method).toBe('proxy.watch')
+    expect(retriedWatch.id).not.toBe(firstWatch.id)
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: retriedWatch.id,
+        result: { sub: 55, snapshot: { order: [], groups: [], nodes: [] } },
+      })
+    )
+    unsubProxy()
+    const cancelFrame = sentFrames.at(-1)!
+    expect(cancelFrame.method).toBe('$/cancel')
+    expect(cancelFrame.params).toEqual({ id: retriedWatch.id })
+  })
+
+  it('routes exportPreferencesJson via native bridge, aligns DEFAULT_VPN_SETTINGS.ipv6 to false, and matches regional demo nodes cleanly', async () => {
+    expect(DEFAULT_VPN_SETTINGS.ipv6).toBe(false)
+
+    const w = (globalThis as unknown as { window: Window }).window
+    let exportedPayload = ''
+    w.PrismeConcordBridge = {
+      ...w.PrismeConcordBridge,
+      exportPreferencesJson: (jsonText: string) => {
+        exportedPayload = jsonText
+        return JSON.stringify({ ok: true, path: 'Downloads/prisme-concord-preferences.json' })
+      },
+    }
+    const nativeClient = new ConcordRpcClient()
+    const exportRes = nativeClient.exportPreferencesJson('{"schemaVersion":1}')
+    expect(exportRes).toEqual({ ok: true, path: 'Downloads/prisme-concord-preferences.json' })
+    expect(exportedPayload).toBe('{"schemaVersion":1}')
+
+    // Demo mode checks (no native bridge)
+    w.PrismeConcordBridge = undefined
+    const demoClient = new ConcordRpcClient()
+    const jpIp = await demoClient.probeOutboundIp('JP-Tokyo-01 · VLESS-REALITY')
+    expect(JSON.parse(jpIp.body)).toMatchObject({ country_code: 'JP' })
+    const sgServices = await demoClient.probeServices('SG-Marina-01 · VLESS-REALITY', ['google', 'bilibili'])
+    expect(sgServices[0].region).toBe('SG')
+    expect(sgServices[1].status).toBe('available')
+  })
+
+  it('hardens SSRF IPv6 checks, sanitizes VPN patches, deduplicates IPC generations, cancels timed-out RPCs, guards hello_required cancel, and supports strictUrl delay history', async () => {
+    // 1. WHATWG hex-normalized IPv6 metadata / NAT64 / link-local / Fake-IP blocked in validateAiBaseUrl
+    expect(validateAiBaseUrl('https://[::ffff:169.254.169.254]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[64:ff9b::169.254.169.254]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[fe80::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://198.18.0.1/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://api.openai.com/v1').ok).toBe(true)
+
+    // Trailing-dot host check on validateExternalUrl
+    expect(validateExternalUrl('https://github.com./Prot0Type0/prisme-concord').ok).toBe(true)
+    expect(validateExternalUrl('https://evil.example.com/').ok).toBe(false)
+
+    // 2. sanitizeVpnSettingsPatch drops secrets/unknown/out-of-range ports and clamps numeric bounds
+    const patch = sanitizeVpnSettingsPatch({
+      mtu: 99999,
+      mixedPort: 100,
+      logLevel: 'debug',
+      bypassMode: 'invalid-mode',
+      tailscaleHasAuthKey: true,
+      aiHasApiKey: true,
+      extraInjected: 'nope',
+    })
+    expect(patch).toEqual({ mtu: 9000, logLevel: 'debug' })
+    expect(sanitizeVpnSettingsPatch({ mixedPort: 7890 })).toEqual({ mixedPort: 7890 })
+    expect(sanitizeVpnSettingsPatch({ mixedPort: 0 })).toEqual({ mixedPort: 0 })
+    expect('tailscaleHasAuthKey' in patch).toBe(false)
+    expect('aiHasApiKey' in patch).toBe(false)
+    expect('extraInjected' in patch).toBe(false)
+
+    // 3. strictUrl prevents falling back to mismatched delay URLs
+    const strictEntries = [
+      {
+        name: 'JP-01',
+        history: [{ time: 100, delay: 90 }],
+        extra: [
+          {
+            url: 'https://expected.example/204',
+            alive: true,
+            history: [{ time: 200, delay: 55 }],
+          },
+        ],
+      },
+    ]
+    const strictMap = extractDelaysWithTimestamps(strictEntries, 'https://other.example/204', true)
+    expect(strictMap).toEqual({})
+    const matchedStrict = extractDelaysWithTimestamps(
+      strictEntries,
+      'https://expected.example/204',
+      true
+    )
+    expect(matchedStrict['JP-01']).toEqual({ value: 55, time: 200 })
+
+    // 4. updateVpnSettingsAsync uses async native callback bridge
+    const w = (globalThis as unknown as { window: Window }).window
+    w.PrismeConcordBridge = {
+      ...w.PrismeConcordBridge,
+      updateVpnSettingsAsync: (reqId: string, partialJson: string) => {
+        const parsed = JSON.parse(partialJson) as Record<string, unknown>
+        queueMicrotask(() => {
+          w.__prismeBridgeCallback?.(
+            reqId,
+            true,
+            JSON.stringify({
+              ok: true,
+              settings: { ...DEFAULT_VPN_SETTINGS, ...parsed },
+              restartRequired: false,
+            })
+          )
+        })
+      },
+    }
+    const client = new ConcordRpcClient()
+    const updated = await client.updateVpnSettingsAsync({ mtu: 1400, allowLan: true })
+    expect(updated.ok).toBe(true)
+    expect(updated.settings?.mtu).toBe(1400)
+    expect(updated.settings?.allowLan).toBe(true)
+
+    // 5. Generation deduplication in __prismeIpcReconnected
+    let reconnectCount = 0
+    const offReconnect = client.onIpcReconnected(() => {
+      reconnectCount += 1
+    })
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true, generation: 5 }))
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true, generation: 5 }))
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true, generation: 4 }))
+    w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true, generation: 6 }))
+    expect(reconnectCount).toBe(2)
+    offReconnect()
+
+    // 6. Unsubscribing during hello_required retry prevents stray resubscription after core.hello completes
+    const unsubCancelled = client.subscribeTraffic(() => {})
+    const firstTraffic = sentFrames.at(-1)!
+    expect(firstTraffic.method).toBe('traffic.watch')
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: firstTraffic.id,
+        error: { code: -32000, message: 'hello required', data: { state: 'hello_required' } },
+      })
+    )
+    const helloRetry = sentFrames.at(-1)!
+    expect(helloRetry.method).toBe('core.hello')
+    unsubCancelled()
+    const countBeforeHelloDone = sentFrames.length
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: helloRetry.id,
+        result: { protocol: 1, server: { name: 'concord', version: 'test' }, methods: [] },
+      })
+    )
+    await new Promise((r) => setTimeout(r, 0))
+    expect(sentFrames.slice(countBeforeHelloDone).some((f) => f.method === 'traffic.watch')).toBe(false)
+
+    // 7. Timed-out unary RPC emits $/cancel { id }
+    vi.useFakeTimers()
+    const prevSetTimeout = w.setTimeout
+    const prevClearTimeout = w.clearTimeout
+    w.setTimeout = globalThis.setTimeout.bind(globalThis)
+    w.clearTimeout = globalThis.clearTimeout.bind(globalThis)
+    try {
+      const timedClient = new ConcordRpcClient()
+      const timedPromise = timedClient.getRules().catch((err: unknown) => err)
+      const rulesFrame = sentFrames.at(-1)!
+      expect(rulesFrame.method).toBe('rule.list')
+      await vi.advanceTimersByTimeAsync(20_050)
+      const timedErr = await timedPromise
+      expect(timedErr).toBeInstanceOf(Error)
+      expect((timedErr as Error).message).toBe('RPC timeout: rule.list')
+      const cancelTimeoutFrame = sentFrames.at(-1)!
+      expect(cancelTimeoutFrame.method).toBe('$/cancel')
+      expect(cancelTimeoutFrame.params).toEqual({ id: rulesFrame.id })
+    } finally {
+      w.setTimeout = prevSetTimeout
+      w.clearTimeout = prevClearTimeout
+      vi.useRealTimers()
+    }
   })
 })

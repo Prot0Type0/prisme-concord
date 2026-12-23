@@ -40,8 +40,10 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
@@ -95,23 +97,25 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }
         val displayName = queryDisplayName(uri)
         lifecycleScope.launch(Dispatchers.IO) {
+            var stagedFile: File? = null
             try {
-                val yamlBytes = readContentUriBytes(uri, MAX_PROFILE_IMPORT_BYTES)
+                stagedFile = stageContentUriToCache(uri, MAX_PROFILE_IMPORT_BYTES)
                 val cleanName = displayName
                     ?.substringBeforeLast('.')
                     ?.trim()
                     ?.ifEmpty { null }
                     ?: "Imported Profile"
                 val res = ipcClient.callCtl(
-                    "importProfileYaml",
+                    "importProfileStaged",
                     JSONObject()
                         .put("name", cleanName)
-                        .put("yaml", String(yamlBytes, Charsets.UTF_8))
+                        .put("stagedFileName", stagedFile.name)
                         .put("sourceType", "file"),
                     timeoutMs = 20_000L,
                 )
                 bridge.completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                runCatching { stagedFile?.delete() }
                 bridge.completeAsyncCallback(
                     reqId,
                     false,
@@ -209,10 +213,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     bridge.onVpnStateFromVpn(stateJson)
                 }
             },
-            onCoreReady = { ready, _, reconnected, generation ->
+            onCoreReady = { ready, _, _, generation ->
                 if (ready) {
                     maybeEvaluateAutoConnect()
-                    if (reconnected && ::bridge.isInitialized) {
+                    if (::bridge.isInitialized) {
                         bridge.onIpcReconnected(generation)
                     }
                 }
@@ -239,8 +243,14 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 if (url.scheme == "https" && url.host == APP_DOMAIN) {
                     return false
                 }
-                if (url.scheme == "https" || url.scheme == "http") {
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                val safeUrl = ExternalUrlValidator.normalizeAllowedUrl(url.toString())
+                if (safeUrl != null) {
+                    runCatching {
+                        val extIntent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                        }
+                        startActivity(extIntent)
+                    }
                 }
                 return true
             }
@@ -253,6 +263,9 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 bridge.pushCurrentStateAndInsets()
+                if (ipcClient.cachedRpcReady) {
+                    bridge.onIpcReconnected(ipcClient.lastReadyGeneration)
+                }
             }
         }
 
@@ -264,7 +277,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
         webView.loadUrl(APP_ENTRY_URL)
 
-        if (intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true) {
+        if (savedInstanceState == null && intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true) {
+            intent.removeExtra(EXTRA_AUTO_START_VPN)
             requestStartVpnWithPermission()
         }
     }
@@ -273,8 +287,25 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_AUTO_START_VPN, false)) {
+            intent.removeExtra(EXTRA_AUTO_START_VPN)
             requestStartVpnWithPermission()
         }
+    }
+
+    override fun onStart() {
+        // Resume IPC before super.onStart() so ActivityResult callbacks (OpenDocument / VpnService)
+        // dispatched during ON_START immediately see an unpaused IPC client.
+        if (::ipcClient.isInitialized) {
+            ipcClient.resumeFromBackground()
+        }
+        super.onStart()
+    }
+
+    override fun onStop() {
+        if (::ipcClient.isInitialized && !isChangingConfigurations) {
+            ipcClient.pauseForBackground()
+        }
+        super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -310,8 +341,12 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             }.getOrNull() ?: return@launch
             if (!settings.optBoolean("autoConnect", false)) return@launch
 
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                return@launch
+            }
             if (VpnService.prepare(applicationContext) == null) {
-                PrismeVpnService.requestStart(applicationContext)
+                runCatching { PrismeVpnService.requestStart(applicationContext) }
+                    .onFailure { Log.w(TAG, "Auto-connect start skipped: ${it.message}") }
             }
         }
     }
@@ -345,8 +380,12 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 notificationPermissionRequested = true
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
+                try {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    return
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Notification permission launcher failed: ${t.message}")
+                }
             }
         }
 
@@ -354,23 +393,44 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     private fun proceedWithVpnPrepare() {
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
+        try {
+            val prepareIntent = VpnService.prepare(this)
+            if (prepareIntent != null) {
+                vpnPermissionLauncher.launch(prepareIntent)
+            } else {
+                vpnPrepareInFlight = false
+                PrismeVpnService.requestStart(applicationContext)
+            }
+        } catch (t: Throwable) {
             vpnPrepareInFlight = false
-            PrismeVpnService.requestStart(applicationContext)
+            Log.e(TAG, "VPN prepare/start failed", t)
         }
     }
 
     override fun requestPickProfileFile(reqId: String) {
+        pendingProfilePickReqId?.let { prev ->
+            bridge.completeAsyncCallback(prev, false, JSONObject().put("error", "Superseded by a newer file picker request"))
+        }
         pendingProfilePickReqId = reqId
-        pickProfileLauncher.launch(arrayOf("*/*"))
+        try {
+            pickProfileLauncher.launch(arrayOf("*/*"))
+        } catch (t: Throwable) {
+            pendingProfilePickReqId = null
+            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open file picker"))
+        }
     }
 
     override fun requestPickPackZip(reqId: String) {
+        pendingPackPickReqId?.let { prev ->
+            bridge.completeAsyncCallback(prev, false, JSONObject().put("error", "Superseded by a newer pack picker request"))
+        }
         pendingPackPickReqId = reqId
-        pickPackLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+        try {
+            pickPackLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+        } catch (t: Throwable) {
+            pendingPackPickReqId = null
+            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open pack picker"))
+        }
     }
 
     override fun applySystemBarStyle(isDark: Boolean) {
@@ -391,6 +451,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }.getOrDefault(false)
     }
 
+    override fun isForeground(): Boolean {
+        return lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -399,23 +463,34 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }.getOrNull()
     }
 
-    private fun readContentUriBytes(uri: Uri, maxBytes: Long): ByteArray {
+    private fun stageContentUriToCache(uri: Uri, maxBytes: Long): File {
         val input = contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("Unable to read selected file")
-        return input.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            var total = 0L
-            while (true) {
-                val n = stream.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > maxBytes) {
-                    throw IllegalArgumentException("Selected profile exceeds 16 MiB limit")
+        val stagedFile = File(
+            cacheDir,
+            "profile_import_${UUID.randomUUID().toString().replace("-", "")}.tmp",
+        )
+        try {
+            input.use { stream ->
+                FileOutputStream(stagedFile).use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IllegalArgumentException("Selected profile exceeds 16 MiB limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
                 }
-                out.write(buf, 0, n)
             }
-            out.toByteArray()
+            return stagedFile
+        } catch (t: Throwable) {
+            runCatching { stagedFile.delete() }
+            throw t
         }
     }
 

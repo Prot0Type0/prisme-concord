@@ -36,10 +36,10 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
     <div
       aria-hidden="true"
       data-optical-backdrop=""
-      className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-full min-h-dvh overflow-hidden"
+      className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-full min-h-dvh bg-[var(--prisme-bg)]"
     >
       {wallpaperUrl ? (
-        <>
+        <div className="absolute inset-x-0 top-0 h-dvh w-full overflow-hidden">
           <img
             src={wallpaperUrl}
             alt=""
@@ -53,14 +53,14 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
             className="absolute inset-0"
             style={{
               background: isDark
-                ? 'linear-gradient(180deg, rgba(11,14,20,var(--prisme-scrim-top,0.08)) 0%, rgba(11,14,20,var(--prisme-scrim-mid,0.12)) 55%, rgba(11,14,20,var(--prisme-scrim-bottom,0.20)) 100%)'
-                : 'linear-gradient(180deg, rgba(244,239,230,var(--prisme-scrim-top,0.08)) 0%, rgba(244,239,230,var(--prisme-scrim-mid,0.12)) 55%, rgba(244,239,230,var(--prisme-scrim-bottom,0.20)) 100%)',
+                ? 'linear-gradient(180deg, rgba(11,14,20,var(--prisme-scrim-top,0.08)) 0%, rgba(11,14,20,var(--prisme-scrim-mid,0.12)) 55%, rgba(11,14,20,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)'
+                : 'linear-gradient(180deg, rgba(244,239,230,var(--prisme-scrim-top,0.08)) 0%, rgba(244,239,230,var(--prisme-scrim-mid,0.12)) 55%, rgba(244,239,230,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)',
             }}
           />
-        </>
+        </div>
       ) : (
         <div
-          className="absolute inset-0"
+          className="absolute inset-0 overflow-hidden"
           style={{
             opacity: `var(--prisme-wallpaper-opacity, ${fallbackOpacity})`,
             background: isDark

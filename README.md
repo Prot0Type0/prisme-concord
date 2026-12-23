@@ -158,7 +158,14 @@ New-Item -ItemType Directory -Path android\app\src\main\assets\www -Force | Out-
 Copy-Item web\dist\* android\app\src\main\assets\www\ -Recurse -Force
 ```
 
-#### 4. Build Debug APK & Verify 16 KB Alignment
+#### 4. Fetch Bundled GeoDB Assets into `android/app/src/main/assets/geodb/`
+> **Note:** `android/app/src/main/assets/geodb/` is gitignored. Running `fetch-geodb.py` bundles `geoip.metadb`, `GeoSite.dat`, and `ASN.mmdb` (DEFLATE-compressed inside the APK) so first-connect startup seeds them offline without blocking on network downloads.
+
+```bash
+python3 scripts/fetch-geodb.py
+```
+
+#### 5. Build Debug APK & Verify 16 KB Alignment
 ```bash
 cd android
 ./gradlew testDebugUnitTest assembleDebug

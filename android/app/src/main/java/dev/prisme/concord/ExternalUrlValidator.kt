@@ -16,6 +16,11 @@ import java.util.Locale
  */
 object ExternalUrlValidator {
 
+    private val GITHUB_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+    )
+
     private val ALLOWED_HOSTS = setOf(
         "github.com",
         "objects.githubusercontent.com",
@@ -38,13 +43,31 @@ object ExternalUrlValidator {
         normalizeAllowedUrl(rawUrl, allowedCustomOriginUrl) != null
 
     /**
+     * Validates a GitHub release/asset URL strictly against GitHub-owned hosts (`github.com`,
+     * `objects.githubusercontent.com`) on HTTPS port 443.
+     */
+    fun normalizeGithubUrl(rawUrl: String?): String? {
+        val uri = parseStrictHttpsUri(rawUrl) ?: return null
+        val host = canonicalHost(uri.host) ?: return null
+        val rawPath = uri.rawPath
+        if (rawPath != null && rawPath.isNotEmpty() && !rawPath.startsWith("/")) return null
+        if (host !in GITHUB_HOSTS) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        return uri.toASCIIString()
+    }
+
+    /**
      * Validates and normalizes a custom Tailscale/Headscale control server URL.
-     * Requires `https://`, non-empty host, no userinfo, and valid port (or default 443).
+     * Requires `https://`, non-empty public host, no userinfo/query/fragment, and valid port (or 443).
      */
     fun normalizeControlUrl(rawUrl: String?): String? {
         val uri = parseStrictHttpsUri(rawUrl) ?: return null
-        val host = uri.host?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        if (uri.rawQuery != null || uri.rawFragment != null) return null
+        val host = canonicalHost(uri.host) ?: return null
         if (host.any { it.isWhitespace() }) return null
+        if (host == "localhost" || host.endsWith(".localhost") || AiCompanionClient.isBlockedHostLiteral(host)) {
+            return null
+        }
         val port = uri.port
         if (port != -1 && port !in 1..65535) return null
         return uri.toASCIIString().trimEnd('/')
@@ -56,7 +79,7 @@ object ExternalUrlValidator {
      */
     fun normalizeAllowedUrl(rawUrl: String?, allowedCustomOriginUrl: String? = null): String? {
         val uri = parseStrictHttpsUri(rawUrl) ?: return null
-        val host = uri.host?.lowercase(Locale.US) ?: return null
+        val host = canonicalHost(uri.host) ?: return null
         val effectivePort = if (uri.port == -1) 443 else uri.port
 
         // Require non-empty path starting with '/' when present so authority tricks are blocked.
@@ -69,9 +92,10 @@ object ExternalUrlValidator {
         }
 
         if (!allowedCustomOriginUrl.isNullOrBlank()) {
-            val customUri = parseStrictHttpsUri(allowedCustomOriginUrl)
+            val safeCustomOrigin = normalizeControlUrl(allowedCustomOriginUrl)
+            val customUri = if (safeCustomOrigin != null) parseStrictHttpsUri(safeCustomOrigin) else null
             if (customUri != null) {
-                val customHost = customUri.host?.lowercase(Locale.US)
+                val customHost = canonicalHost(customUri.host)
                 val customPort = if (customUri.port == -1) 443 else customUri.port
                 if (customHost != null && customHost == host && customPort == effectivePort) {
                     return uri.toASCIIString()
@@ -80,6 +104,11 @@ object ExternalUrlValidator {
         }
 
         return null
+    }
+
+    private fun canonicalHost(rawHost: String?): String? {
+        return rawHost?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.')
+            ?.takeIf { it.isNotEmpty() }
     }
 
     private fun parseStrictHttpsUri(rawUrl: String?): URI? {

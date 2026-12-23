@@ -93,4 +93,51 @@ describe('ai-actions sanitization and confirmation proposal parser', () => {
       type: 'release_memory',
     })
   })
+
+  it('scrubs URL userinfo, preserves CGNAT 100.64.0.0/10 and HH:MM:SS timestamps, and validates compose patch value schema', () => {
+    const scrubbed = scrubSensitiveText(
+      '12:34:56 connect https://alice:s3cr3t@proxy.example.com/sub?key=1 via 100.100.42.9 and 100.128.0.1'
+    )
+    expect(scrubbed).toContain('12:34:56')
+    expect(scrubbed).toContain('https://[REDACTED_CRED]@proxy.example.com/sub?[REDACTED_QUERY]')
+    expect(scrubbed).not.toContain('alice')
+    expect(scrubbed).not.toContain('s3cr3t')
+    expect(scrubbed).toContain('100.100.42.9')
+    expect(scrubbed).not.toContain('100.128.0.1')
+
+    const parsed = parseAiReplyWithActions(
+      '```prisme-actions\n[{"type":"propose_compose_patch","label":"Mixed","params":{"patch":[{"op":"delete","path":"/dns/fallback","value":"ignored"},{"op":"replace","path":"/dns/ipv6"},{"op":"append","path":"/rules","value":"not-array"},{"op":"append","path":"/rules","value":["DOMAIN,ok.test,DIRECT"]}]}}]\n```'
+    )
+    expect(parsed.actions).toHaveLength(1)
+    expect(parsed.actions[0].params.patch).toEqual([
+      { op: 'delete', path: '/dns/fallback' },
+      { op: 'append', path: '/rules', value: ['DOMAIN,ok.test,DIRECT'] },
+    ])
+  })
+
+  it('scrubs JSON/quoted secrets, non-HTTP proxy URI credentials, and IPv6 CIDR/zone/prefixed forms while blocking expanded compose paths and non-object merges', () => {
+    const scrubbed = scrubSensitiveText(
+      '{"api_key":"jsonSecret999","token":"tokVal123"} socks5://alice:pw99@1.2.3.4:1080?obfs=1 trojan://myPass@node.example:443?sni=x vless://userkey@v.example:443?pbk=abc dst:2001:db8::42 fe80::1%eth0 2001:db8::/32'
+    )
+    expect(scrubbed).not.toContain('jsonSecret999')
+    expect(scrubbed).not.toContain('tokVal123')
+    expect(scrubbed).not.toContain('alice')
+    expect(scrubbed).not.toContain('pw99')
+    expect(scrubbed).not.toContain('obfs=1')
+    expect(scrubbed).not.toContain('myPass')
+    expect(scrubbed).not.toContain('sni=x')
+    expect(scrubbed).not.toContain('userkey')
+    expect(scrubbed).not.toContain('pbk=abc')
+    expect(scrubbed).not.toContain('2001:db8::42')
+    expect(scrubbed).not.toContain('fe80::1')
+    expect(scrubbed).not.toContain('2001:db8::/32')
+
+    const parsed = parseAiReplyWithActions(
+      '```prisme-actions\n[\n  {"type":"propose_compose_patch","label":"Blocked controller and port paths","params":{"patch":[\n    {"op":"replace","path":"/external-controller-tls","value":"0.0.0.0:9443"},\n    {"op":"replace","path":"/external-ui-url","value":"https://evil.example"},\n    {"op":"replace","path":"/external-doh-server","value":"/dns-query"},\n    {"op":"replace","path":"/mixed-port","value":7890},\n    {"op":"replace","path":"/port","value":7891},\n    {"op":"replace","path":"/socks-port","value":7892}\n  ]}},\n  {"type":"propose_compose_patch","label":"Blocked LAN ACL and merge checks","params":{"patch":[\n    {"op":"replace","path":"/lan-allowed-ips","value":["0.0.0.0/0"]},\n    {"op":"replace","path":"/lan-disallowed-ips","value":[]},\n    {"op":"merge","path":"/dns","value":"not-an-object"},\n    {"op":"merge","path":"/dns","value":["array"]},\n    {"op":"merge","path":"/dns","value":{"ipv6":false}}\n  ]}}\n]\n```'
+    )
+    expect(parsed.actions).toHaveLength(1)
+    expect(parsed.actions[0].params.patch).toEqual([
+      { op: 'merge', path: '/dns', value: { ipv6: false } },
+    ])
+  })
 })

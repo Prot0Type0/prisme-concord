@@ -47,15 +47,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import java.math.BigInteger
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.URL
 
 enum class VpnState {
     OFF,
@@ -118,6 +114,11 @@ class PrismeVpnService : VpnService() {
     private val trackedNetworks = LinkedHashMap<Network, TrackedNetwork>()
     private var activePrimaryNetwork: Network? = null
     private var lastDnsSignature: String? = null
+    private var hadOfflineGap = false
+    private var pendingNetworkUpdate = false
+    private var pendingNetworkDns: List<String>? = null
+    private var pendingNetworkInterfaceChanged = false
+    private var networkUpdateJob: Job? = null
 
     @Volatile
     private var activeTunDnsIp: String = DEFAULT_TUN_DNS_IP
@@ -130,6 +131,18 @@ class PrismeVpnService : VpnService() {
 
     @Volatile
     private var startJob: Job? = null
+
+    @Volatile
+    private var applyProfileJob: Job? = null
+
+    @Volatile
+    private var desiredRunning = false
+
+    @Volatile
+    private var latestStartId: Int = -1
+
+    @Volatile
+    private var destroyed = false
 
     @Volatile
     private var screenInteractive = true
@@ -155,7 +168,7 @@ class PrismeVpnService : VpnService() {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
                     serviceScope.launch {
-                        stopSpeedWatcher(resetNotification = true)
+                        reconcileSpeedWatcher()
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
@@ -195,32 +208,47 @@ class PrismeVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val action = intent?.action ?: ACTION_START
         when (action) {
             ACTION_STOP -> {
+                desiredRunning = false
                 startJob?.cancel()
                 startJob = null
+                applyProfileJob?.cancel()
+                applyProfileJob = null
                 serviceScope.launch {
-                    stopTunnelInternal(errorMessage = null)
+                    stopTunnelInternal(errorMessage = null, expectedStartId = startId)
                 }
             }
             ACTION_RESTART -> {
+                desiredRunning = true
                 promoteToForeground(getString(R.string.vpn_notif_starting))
+                updateState(_stateFlow.value.copy(state = VpnState.STARTING, error = null, startedAtElapsedMs = null))
                 startJob?.cancel()
+                applyProfileJob?.cancel()
+                applyProfileJob = null
                 startJob = serviceScope.launch {
-                    startTunnelInternal(forceRestart = true)
+                    startTunnelInternal(forceRestart = true, expectedStartId = startId)
                 }
             }
             ACTION_APPLY_ACTIVE_PROFILE -> {
-                serviceScope.launch {
-                    applyActiveProfileLive()
+                applyProfileJob?.cancel()
+                applyProfileJob = serviceScope.launch {
+                    applyActiveProfileLive(expectedStartId = startId)
                 }
             }
             else -> {
+                desiredRunning = true
                 promoteToForeground(getString(R.string.vpn_notif_starting))
+                if (_stateFlow.value.state != VpnState.CONNECTED) {
+                    updateState(_stateFlow.value.copy(state = VpnState.STARTING, error = null, startedAtElapsedMs = null))
+                }
                 startJob?.cancel()
+                applyProfileJob?.cancel()
+                applyProfileJob = null
                 startJob = serviceScope.launch {
-                    startTunnelInternal(forceRestart = false)
+                    startTunnelInternal(forceRestart = false, expectedStartId = startId)
                 }
             }
         }
@@ -229,17 +257,27 @@ class PrismeVpnService : VpnService() {
 
     override fun onRevoke() {
         Log.i(TAG, "VPN permission revoked by system")
-        // Cancel any in-flight startup immediately so teardown does not wait for applyConfig.
+        desiredRunning = false
+        // Cancel any in-flight startup or live profile apply immediately so teardown does not wait.
         startJob?.cancel()
         startJob = null
+        applyProfileJob?.cancel()
+        applyProfileJob = null
         // Do NOT call super.onRevoke(): it calls stopSelf() immediately before
         // stopTunnelInternal() completes tun.stop and clears the JNI platform host.
+        val stopStartId = latestStartId
         serviceScope.launch {
-            stopTunnelInternal(errorMessage = null)
+            stopTunnelInternal(errorMessage = null, expectedStartId = stopStartId)
         }
     }
 
     override fun onDestroy() {
+        destroyed = true
+        desiredRunning = false
+        startJob?.cancel()
+        startJob = null
+        applyProfileJob?.cancel()
+        applyProfileJob = null
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -247,6 +285,7 @@ class PrismeVpnService : VpnService() {
             screenReceiverRegistered = false
             runCatching { unregisterReceiver(screenStateReceiver) }
         }
+        serviceScope.cancel()
         runBlocking(Dispatchers.IO) {
             withTimeoutOrNull(1_000L) {
                 stopSpeedWatcher(resetNotification = false)
@@ -271,12 +310,14 @@ class PrismeVpnService : VpnService() {
             }
             PrismeTileService.requestSync(applicationContext)
         }
-        serviceScope.cancel()
         super.onDestroy()
     }
 
-    private suspend fun startTunnelInternal(forceRestart: Boolean) {
+    private suspend fun startTunnelInternal(forceRestart: Boolean, expectedStartId: Int) {
         lifecycleMutex.withLock {
+            if (destroyed || !desiredRunning) {
+                return
+            }
             val current = _stateFlow.value
             if (current.state == VpnState.CONNECTED && !forceRestart) {
                 val label = current.activeProfileName?.let { "${getString(R.string.vpn_notif_connected)} · $it" }
@@ -321,15 +362,14 @@ class PrismeVpnService : VpnService() {
                 }
 
                 // Register underlying non-VPN NetworkCallback and seed system DNS BEFORE
-                // config.apply so first-boot GeoIP/GeoSite and rule-provider downloads can
-                // resolve hostnames (AndroidPlatform::system_dns starts empty).
+                // config.apply so any rule-provider or fallback downloads can resolve hostnames.
                 seedInitialSystemDns()
                 registerUnderlyingNetworkCallback()
 
-                // Pre-seed MetaCubeX GeoIP/GeoSite databases via public CDN mirrors on fresh
-                // installs so first-time boot does not stall if github.com is unreachable before VPN.
+                // Extract bundled GeoIP/GeoSite/ASN assets offline (< 200 ms), falling back to
+                // parallel on-demand mirrors only when an asset was not bundled into the APK.
                 currentCoroutineContext().ensureActive()
-                ensureGeoDatabasesIfMissing()
+                GeoDbSeeder.ensureGeoDatabasesForProfile(applicationContext, profileFile)
 
                 currentCoroutineContext().ensureActive()
                 ConcordCore.applyProfileForSettings(
@@ -348,6 +388,9 @@ class PrismeVpnService : VpnService() {
                 }.getOrDefault("rule")
 
                 currentCoroutineContext().ensureActive()
+                if (destroyed || !desiredRunning) {
+                    throw CancellationException("VPN start superseded before TUN setup")
+                }
                 val hostCallback = createPlatformHostCallback()
                 val setHostRc = ConcordNative.nativeSetPlatformHost(hostCallback)
                 if (setHostRc != 0) {
@@ -370,8 +413,16 @@ class PrismeVpnService : VpnService() {
                 configurePerAppRouting(builder, settings.bypassMode, profileStore.getBypassPackages())
 
                 currentCoroutineContext().ensureActive()
+                if (destroyed || !desiredRunning) {
+                    throw CancellationException("VPN start superseded before establish")
+                }
                 val pfd = builder.establish()
                     ?: throw IllegalStateException("VPN permission denied or system refused tunnel establishment")
+
+                if (destroyed || !desiredRunning || !currentCoroutineContext().isActive) {
+                    runCatching { pfd.close() }
+                    throw CancellationException("VPN start cancelled after establish")
+                }
 
                 // Single-ownership handoff: detachFd transfers the raw OS descriptor out of
                 // ParcelFileDescriptor. Never call pfd.close() or close(rawFd) after this point.
@@ -389,12 +440,16 @@ class PrismeVpnService : VpnService() {
                     listOf("$TUN_ADDRESS_IP/$TUN_ADDRESS_PREFIX")
                 }
 
+                currentCoroutineContext().ensureActive()
                 ConcordCore.tunStart(
                     handle = handle,
                     mtu = settings.mtu,
                     addresses = tunAddresses,
                     dns = listOf(settings.tunDns),
                 )
+
+                // Reset memory pressure on clean tunnel start so prior background trim never sticks.
+                runCatching { ConcordCore.setPressure(0) }
 
                 updateState(
                     VpnSnapshot(
@@ -431,9 +486,8 @@ class PrismeVpnService : VpnService() {
                         startedAtElapsedMs = null,
                     ),
                 )
-                stopForegroundCompat()
                 PrismeTileService.requestSync(applicationContext)
-                stopSelf()
+                stopServiceOnStartError(expectedStartId)
             }
         }
     }
@@ -519,14 +573,24 @@ class PrismeVpnService : VpnService() {
         }
     }
 
-    private suspend fun applyActiveProfileLive() {
+    private suspend fun applyActiveProfileLive(expectedStartId: Int) {
         lifecycleMutex.withLock {
-            if (_stateFlow.value.state != VpnState.CONNECTED) return
+            if (destroyed || _stateFlow.value.state != VpnState.CONNECTED) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (!desiredRunning && expectedStartId == latestStartId) {
+                        stopSelf(expectedStartId)
+                    }
+                }
+                return
+            }
             val app = applicationContext as PrismeApp
             val activePair = app.profileStore.getActiveProfile() ?: return
             val settings = app.vpnSettingsStore.getSettings()
             val (meta, file) = activePair
             try {
+                currentCoroutineContext().ensureActive()
+                GeoDbSeeder.ensureGeoDatabasesForProfile(applicationContext, file)
+                currentCoroutineContext().ensureActive()
                 ConcordCore.applyProfileForSettings(
                     profilePath = file.absolutePath,
                     settings = settings,
@@ -548,18 +612,24 @@ class PrismeVpnService : VpnService() {
                     promoteToForeground(staticConnectedText(meta.name))
                 }
                 PrismeTileService.requestSync(applicationContext)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 Log.e(TAG, "Live config.apply failed", t)
+                updateState(
+                    _stateFlow.value.copy(
+                        error = t.message ?: "Failed to apply active profile",
+                    ),
+                )
             }
         }
     }
 
-    private suspend fun stopTunnelInternal(errorMessage: String?) {
+    private suspend fun stopTunnelInternal(errorMessage: String?, expectedStartId: Int) {
         lifecycleMutex.withLock {
             val prev = _stateFlow.value
             if (prev.state == VpnState.OFF && !platformHostRegistered) {
-                stopForegroundCompat()
-                stopSelf()
+                stopServiceIfIdle(expectedStartId)
                 return
             }
 
@@ -579,9 +649,35 @@ class PrismeVpnService : VpnService() {
                     startedAtElapsedMs = null,
                 ),
             )
-            stopForegroundCompat()
             PrismeTileService.requestSync(applicationContext)
-            stopSelf()
+            stopServiceIfIdle(expectedStartId)
+        }
+    }
+
+    /**
+     * Serializes the final FGS removal and `stopSelf` on the main thread with `onStartCommand`
+     * so a late IO teardown can never strip foreground status from a newer `ACTION_START`/`RESTART`.
+     */
+    private suspend fun stopServiceIfIdle(expectedStartId: Int) {
+        withContext(Dispatchers.Main.immediate) {
+            if (!desiredRunning && (expectedStartId < 0 || expectedStartId == latestStartId)) {
+                stopForegroundCompat()
+                if (expectedStartId >= 0) {
+                    stopSelf(expectedStartId)
+                } else {
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private suspend fun stopServiceOnStartError(expectedStartId: Int) {
+        withContext(Dispatchers.Main.immediate) {
+            if (expectedStartId == latestStartId) {
+                desiredRunning = false
+                stopForegroundCompat()
+                stopSelf(expectedStartId)
+            }
         }
     }
 
@@ -675,6 +771,10 @@ class PrismeVpnService : VpnService() {
             trackedNetworks.clear()
             activePrimaryNetwork = null
             lastDnsSignature = null
+            hadOfflineGap = false
+            pendingNetworkUpdate = false
+            pendingNetworkDns = null
+            pendingNetworkInterfaceChanged = false
         }
 
         val request = NetworkRequest.Builder()
@@ -733,20 +833,28 @@ class PrismeVpnService : VpnService() {
     }
 
     private fun unregisterUnderlyingNetworkCallback() {
-        val cb = networkCallback ?: return
+        val cb = networkCallback
         networkCallback = null
-        runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        if (cb != null) {
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        val jobToCancel: Job?
         synchronized(networkLock) {
             trackedNetworks.clear()
             activePrimaryNetwork = null
             lastDnsSignature = null
+            hadOfflineGap = false
+            pendingNetworkUpdate = false
+            pendingNetworkDns = null
+            pendingNetworkInterfaceChanged = false
+            jobToCancel = networkUpdateJob
+            networkUpdateJob = null
         }
+        jobToCancel?.cancel()
     }
 
     private fun reconcileUnderlyingNetworks(mutate: () -> Unit) {
-        var dispatchDns: List<String>? = null
-        var dispatchInterfaceChanged = false
-        var shouldDispatch = false
+        var startDrain = false
 
         synchronized(networkLock) {
             mutate()
@@ -755,35 +863,61 @@ class PrismeVpnService : VpnService() {
                 if (activePrimaryNetwork != null) {
                     activePrimaryNetwork = null
                     lastDnsSignature = null
-                    dispatchDns = null
-                    dispatchInterfaceChanged = true
-                    shouldDispatch = true
+                    hadOfflineGap = true
+                    pendingNetworkDns = null
+                    pendingNetworkInterfaceChanged = true
+                    pendingNetworkUpdate = true
                 }
             } else {
                 val (network, info) = selected
-                val changed = activePrimaryNetwork != null && activePrimaryNetwork != network
+                val changed = hadOfflineGap || (activePrimaryNetwork != null && activePrimaryNetwork != network)
                 activePrimaryNetwork = network
+                hadOfflineGap = false
                 val dnsList = formatSystemDnsSocketAddresses(info.linkProperties)
                 val sig = dnsList?.joinToString(",")
                 if (changed || sig != lastDnsSignature) {
                     lastDnsSignature = sig
-                    dispatchDns = dnsList
-                    dispatchInterfaceChanged = changed
-                    shouldDispatch = true
+                    pendingNetworkDns = dnsList
+                    pendingNetworkInterfaceChanged = pendingNetworkInterfaceChanged || changed
+                    pendingNetworkUpdate = true
+                }
+            }
+            if (pendingNetworkUpdate && (networkUpdateJob == null || networkUpdateJob?.isActive != true)) {
+                startDrain = true
+                networkUpdateJob = serviceScope.launch {
+                    drainPendingNetworkUpdates()
                 }
             }
         }
+        if (startDrain) {
+            Log.d(TAG, "Scheduled serialized network.update drain")
+        }
+    }
 
-        if (shouldDispatch) {
-            serviceScope.launch {
-                runCatching {
-                    ConcordCore.networkUpdate(
-                        dnsServers = dispatchDns,
-                        interfaceChanged = dispatchInterfaceChanged,
-                    )
-                }.onFailure {
-                    Log.w(TAG, "network.update failed: ${it.message}")
+    private suspend fun drainPendingNetworkUpdates() {
+        while (!destroyed && currentCoroutineContext().isActive) {
+            var nextDns: List<String>? = null
+            var nextChanged = false
+            var hasWork = false
+            synchronized(networkLock) {
+                if (pendingNetworkUpdate) {
+                    nextDns = pendingNetworkDns
+                    nextChanged = pendingNetworkInterfaceChanged
+                    pendingNetworkUpdate = false
+                    pendingNetworkInterfaceChanged = false
+                    hasWork = true
+                } else {
+                    networkUpdateJob = null
                 }
+            }
+            if (!hasWork) break
+            runCatching {
+                ConcordCore.networkUpdate(
+                    dnsServers = nextDns,
+                    interfaceChanged = nextChanged,
+                )
+            }.onFailure {
+                Log.w(TAG, "network.update failed: ${it.message}")
             }
         }
     }
@@ -828,94 +962,6 @@ class PrismeVpnService : VpnService() {
         return score
     }
 
-    private suspend fun ensureGeoDatabasesIfMissing() {
-        val homeDir = File(applicationContext.filesDir, "concord").apply { mkdirs() }
-        val hasMmdb = listOf("Country.mmdb", "geoip.db", "geoip.metadb", "GEOIP.metadb")
-            .any { File(homeDir, it).let { f -> f.isFile && f.length() > 1024L } }
-        if (!hasMmdb) {
-            downloadFromMirrors(
-                target = File(homeDir, "geoip.metadb"),
-                mirrors = GEOIP_MIRRORS,
-            )
-        }
-        val hasGeoSite = listOf("GeoSite.dat", "GEOSITE.dat")
-            .any { File(homeDir, it).let { f -> f.isFile && f.length() > 1024L } }
-        if (!hasGeoSite) {
-            downloadFromMirrors(
-                target = File(homeDir, "GeoSite.dat"),
-                mirrors = GEOSITE_MIRRORS,
-            )
-        }
-    }
-
-    private suspend fun downloadFromMirrors(target: File, mirrors: List<String>) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        for (mirrorUrl in mirrors) {
-            currentCoroutineContext().ensureActive()
-            try {
-                var currentUrl = URL(mirrorUrl)
-                var redirects = 0
-                while (redirects <= 5) {
-                    currentCoroutineContext().ensureActive()
-                    if (currentUrl.protocol != "https") {
-                        throw SecurityException("Refusing non-HTTPS GeoDB redirect")
-                    }
-                    val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 8_000
-                        readTimeout = 25_000
-                        instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "PrismeConcord/${BuildConfig.VERSION_NAME}")
-                    }
-                    try {
-                        val code = conn.responseCode
-                        if (code in 301..308) {
-                            val loc = conn.getHeaderField("Location") ?: break
-                            currentUrl = URL(currentUrl, loc)
-                            redirects++
-                            continue
-                        }
-                        if (code !in 200..299) break
-                        var total = 0L
-                        val buf = ByteArray(16 * 1024)
-                        conn.inputStream.use { input ->
-                            FileOutputStream(tmp).use { out ->
-                                while (true) {
-                                    if (!currentCoroutineContext().isActive) {
-                                        throw CancellationException("GeoDB download cancelled")
-                                    }
-                                    val n = input.read(buf)
-                                    if (n < 0) break
-                                    total += n
-                                    if (total > MAX_GEO_DB_BYTES) {
-                                        throw IllegalStateException("Geo database exceeds size limit")
-                                    }
-                                    out.write(buf, 0, n)
-                                }
-                            }
-                        }
-                        if (total > 1024L) {
-                            if (target.exists()) target.delete()
-                            if (tmp.renameTo(target)) {
-                                Log.i(TAG, "Pre-seeded ${target.name} ($total bytes)")
-                                return
-                            }
-                        }
-                        break
-                    } finally {
-                        conn.disconnect()
-                    }
-                }
-            } catch (e: CancellationException) {
-                tmp.delete()
-                throw e
-            } catch (t: Throwable) {
-                Log.w(TAG, "Geo mirror skipped for ${target.name}: ${t.message}")
-                tmp.delete()
-            }
-        }
-        tmp.delete()
-    }
-
     private suspend fun seedInitialSystemDns() {
         val props = runCatching {
             val active = connectivityManager.activeNetwork ?: return@runCatching null
@@ -937,13 +983,15 @@ class PrismeVpnService : VpnService() {
 
     /**
      * Converts Android [LinkProperties.dnsServers] to Concord `SocketAddr` strings (`ip:53` or
-     * `[ipv6]:53` with `%scope` stripped), excluding our own TUN DNS address.
+     * `[ipv6]:53` with `%scope` stripped), excluding our own TUN DNS and unroutable
+     * link-local/loopback/unspecified addresses.
      */
     private fun formatSystemDnsSocketAddresses(linkProperties: LinkProperties?): List<String>? {
         val servers = linkProperties?.dnsServers ?: return null
         val out = ArrayList<String>(servers.size)
         val selfDns = activeTunDnsIp
         for (addr in servers) {
+            if (addr.isLinkLocalAddress || addr.isLoopbackAddress || addr.isAnyLocalAddress) continue
             val raw = addr.hostAddress ?: continue
             val clean = raw.substringBefore('%')
             if (clean.isEmpty() || clean == selfDns || clean == DEFAULT_TUN_DNS_IP) continue
@@ -955,13 +1003,9 @@ class PrismeVpnService : VpnService() {
         return out.ifEmpty { null }
     }
 
-    internal fun onSpeedSettingChanged(enabled: Boolean) {
+    internal fun onSpeedSettingChanged(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
         serviceScope.launch {
-            if (enabled) {
-                reconcileSpeedWatcher()
-            } else {
-                stopSpeedWatcher(resetNotification = true)
-            }
+            reconcileSpeedWatcher()
         }
     }
 
@@ -975,8 +1019,8 @@ class PrismeVpnService : VpnService() {
                 ?: screenInteractive
             screenInteractive = isInteractive
 
-            if (snapshot.state != VpnState.CONNECTED || !enabled || !isInteractive) {
-                stopSpeedWatcherLocked(resetNotification = (snapshot.state == VpnState.CONNECTED))
+            if (destroyed || snapshot.state != VpnState.CONNECTED || !enabled || !isInteractive) {
+                stopSpeedWatcherLocked(resetNotification = (!destroyed && snapshot.state == VpnState.CONNECTED))
                 return
             }
 
@@ -984,26 +1028,56 @@ class PrismeVpnService : VpnService() {
                 return
             }
 
+            val expectedSubId = java.util.concurrent.atomic.AtomicLong(0L)
+            val listener: (JSONObject) -> Unit = { eventObj ->
+                val sub = expectedSubId.get()
+                if (sub != 0L) {
+                    handleTrafficStreamEvent(sub, eventObj)
+                }
+            }
+            // Pre-register listener before openStream so immediate $/event or resync frames
+            // arriving right after the ACK on Concord's Tokio thread are never dropped.
+            ConcordCore.addNotificationListener(listener)
             try {
                 val params = JSONObject()
                     .put("intervalMs", SPEED_WATCH_INTERVAL_MS)
                     .put("onlyProxy", false)
                     .put("changesOnly", false)
                     .put("credit", 4)
-                val handle = ConcordCore.openStream("traffic.watch", params, timeoutMs = 5_000L)
+                val handle = ConcordCore.openStream(
+                    "traffic.watch",
+                    params = params,
+                    timeoutMs = 5_000L,
+                    onSubReady = { subId -> expectedSubId.set(subId) },
+                )
+                expectedSubId.set(handle.subId)
+                val stillEnabled = runCatching { app.vpnSettingsStore.getSettings().showNotificationSpeed }
+                    .getOrDefault(true)
+                val stillInteractive = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive
+                    ?: screenInteractive
+                screenInteractive = stillInteractive
+                if (destroyed ||
+                    !currentCoroutineContext().isActive ||
+                    _stateFlow.value.state != VpnState.CONNECTED ||
+                    !stillEnabled ||
+                    !stillInteractive
+                ) {
+                    ConcordCore.removeNotificationListener(listener)
+                    ConcordCore.cancelStream(handle.requestId)
+                    return
+                }
                 activeTrafficStream = handle
+                trafficStreamListener = listener
                 lastSpeedNotifAtMs = 0L
                 lastSpeedNotifSignature = null
 
-                val listener: (JSONObject) -> Unit = { eventObj ->
-                    handleTrafficStreamEvent(handle.subId, eventObj)
-                }
-                trafficStreamListener = listener
-                ConcordCore.addNotificationListener(listener)
-
                 // Immediately show initial snapshot in notification.
-                renderSpeedNotification(handle.snapshot, force = true)
+                renderSpeedNotificationLocked(handle.snapshot, force = true)
+            } catch (e: CancellationException) {
+                ConcordCore.removeNotificationListener(listener)
+                throw e
             } catch (t: Throwable) {
+                ConcordCore.removeNotificationListener(listener)
                 Log.w(TAG, "Unable to start notification traffic.watch: ${t.message}")
             }
         }
@@ -1027,7 +1101,7 @@ class PrismeVpnService : VpnService() {
         lastSpeedNotifAtMs = 0L
         lastSpeedNotifSignature = null
 
-        if (resetNotification && _stateFlow.value.state == VpnState.CONNECTED) {
+        if (resetNotification && !destroyed && _stateFlow.value.state == VpnState.CONNECTED) {
             val profileName = _stateFlow.value.activeProfileName
             val notif = buildNotification(
                 title = getString(R.string.app_name),
@@ -1053,17 +1127,29 @@ class PrismeVpnService : VpnService() {
         // Refill 1 credit per consumed batch so Concord never stalls at credit 0.
         ConcordCore.sendStreamCredit(expectedSubId, 1)
 
-        if (!screenInteractive || _stateFlow.value.state != VpnState.CONNECTED) {
+        if (destroyed || !screenInteractive || _stateFlow.value.state != VpnState.CONNECTED) {
             return
         }
 
         val dataArr = params.optJSONArray("data") ?: return
         if (dataArr.length() == 0) return
         val latest = dataArr.optJSONObject(dataArr.length() - 1) ?: return
-        renderSpeedNotification(latest, force = false)
+        // Offload NotificationManager Binder IPC from Concord's Tokio callback thread and serialize
+        // under speedWatchMutex so disconnect/stopForeground can never race with a late notification.
+        serviceScope.launch {
+            speedWatchMutex.withLock {
+                if (destroyed || !screenInteractive || _stateFlow.value.state != VpnState.CONNECTED) {
+                    return@withLock
+                }
+                if (activeTrafficStream?.subId != expectedSubId) {
+                    return@withLock
+                }
+                renderSpeedNotificationLocked(latest, force = false)
+            }
+        }
     }
 
-    private fun renderSpeedNotification(sample: JSONObject, force: Boolean) {
+    private fun renderSpeedNotificationLocked(sample: JSONObject, force: Boolean) {
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastSpeedNotifAtMs < SPEED_NOTIF_THROTTLE_MS) {
             return
@@ -1171,7 +1257,6 @@ class PrismeVpnService : VpnService() {
         private const val DEFAULT_TUN_DNS_IP = "172.19.0.2"
         private const val TUN_IPV6_ADDRESS = "fdfe:dcba:9876::1"
         private const val TUN_IPV6_PREFIX = 126
-        private const val MAX_GEO_DB_BYTES = 32L * 1024L * 1024L
         private const val SPEED_WATCH_INTERVAL_MS = 2_000
         private const val SPEED_NOTIF_THROTTLE_MS = 1_500L
 
@@ -1198,17 +1283,6 @@ class PrismeVpnService : VpnService() {
         const val ACTION_STOP = "dev.prisme.concord.action.STOP_VPN"
         const val ACTION_RESTART = "dev.prisme.concord.action.RESTART_VPN"
         const val ACTION_APPLY_ACTIVE_PROFILE = "dev.prisme.concord.action.APPLY_ACTIVE_PROFILE"
-
-        private val GEOIP_MIRRORS = listOf(
-            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
-            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
-        )
-        private val GEOSITE_MIRRORS = listOf(
-            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
-            "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
-            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
-        )
 
         private const val TAILSCALE_IPV4_CIDR_IP = "100.64.0.0"
         private const val TAILSCALE_IPV4_PREFIX = 10
@@ -1367,8 +1441,10 @@ class PrismeVpnService : VpnService() {
         fun requestStop(context: Context) {
             val app = context.applicationContext as? PrismeApp
             if (app?.isVpnProcess == true) {
+                val inst = activeInstance
+                val inFlight = inst != null && (inst.desiredRunning || inst.startJob?.isActive == true)
                 val state = _stateFlow.value.state
-                if (state == VpnState.OFF || state == VpnState.ERROR) {
+                if (!inFlight && (state == VpnState.OFF || state == VpnState.ERROR)) {
                     updateState(_stateFlow.value.copy(state = VpnState.OFF, error = null, startedAtElapsedMs = null))
                     PrismeTileService.requestSync(context)
                     return
@@ -1382,9 +1458,13 @@ class PrismeVpnService : VpnService() {
         }
 
         fun notifyActiveProfileChanged(context: Context) {
-            if (_stateFlow.value.state != VpnState.CONNECTED) return
+            val action = when (_stateFlow.value.state) {
+                VpnState.CONNECTED -> ACTION_APPLY_ACTIVE_PROFILE
+                VpnState.STARTING -> ACTION_RESTART
+                else -> return
+            }
             val intent = Intent(context, PrismeVpnService::class.java).apply {
-                action = ACTION_APPLY_ACTIVE_PROFILE
+                this.action = action
             }
             runCatching { context.startService(intent) }
         }

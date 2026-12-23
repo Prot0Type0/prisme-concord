@@ -1,6 +1,6 @@
 param(
   [string]$NdkVersion = "28.2.13676358",
-  [int]$Api = 24,
+  [int]$Api = 26,
   [string]$Target = "aarch64-linux-android",
   [string]$ClangPrefix = "aarch64-linux-android",
   [string]$Abi = "arm64-v8a",
@@ -42,8 +42,12 @@ function Assert-Elf16KbAlignment {
   $loads = @($lines | Where-Object { $_ -match '^\s*LOAD\s+' })
   if ($loads.Count -eq 0) { throw "No PT_LOAD segments found in $SoPath" }
   foreach ($line in $loads) {
-    if ($line -notmatch '0x4000\s*$') {
-      throw "ELF 16 KB alignment check failed for ${SoPath}: $line"
+    if ($line -notmatch '(0x[0-9a-fA-F]+)\s*$') {
+      throw "ELF 16 KB alignment parse error for ${SoPath}: $line"
+    }
+    $alignVal = [Convert]::ToInt64($Matches[1], 16)
+    if ($alignVal -le 0 -or ($alignVal % 16384) -ne 0) {
+      throw "ELF 16 KB alignment check failed for ${SoPath} (align=$($Matches[1])): $line"
     }
   }
   Write-Host "Verified 16 KB ELF alignment ($($loads.Count) LOAD segments): $SoPath"
@@ -132,10 +136,10 @@ include("$NdkToolchainCmake")
   $ClangResourceDir = Get-ChildItem (Join-Path $HostPrebuilt "lib\clang") -Directory -ErrorAction SilentlyContinue |
     Sort-Object Name -Descending |
     Select-Object -First 1
-  $BindgenArgs = "--sysroot=$Sysroot --target=${ClangPrefix}${Api}"
+  $BindgenArgs = "--sysroot=`"$Sysroot`" --target=${ClangPrefix}${Api}"
   if ($ClangResourceDir) {
     $ClangResourceInclude = (Join-Path $ClangResourceDir.FullName "include") -replace '\\', '/'
-    $BindgenArgs = "$BindgenArgs -isystem $ClangResourceInclude"
+    $BindgenArgs = "$BindgenArgs -isystem `"$ClangResourceInclude`""
   }
 
   $env:ANDROID_NDK_HOME = $Ndk
@@ -171,7 +175,7 @@ include("$NdkToolchainCmake")
       }
     }
 
-    Set-Content -Path $ToolchainWrapper -Value $WrapperContent -Encoding ASCII
+    [System.IO.File]::WriteAllText($ToolchainWrapper, $WrapperContent, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "Building concord-android ($Target / $Abi) with NDK $NdkVersion, CMake $($CmakeDir.Name), libclang at $LibclangDir..."
     Push-Location $ConcordDir
@@ -212,12 +216,23 @@ include("$NdkToolchainCmake")
 
 if (-not $SkipTsnet) {
   $TsnetGoDir = Join-Path $ConcordDir "crates\tsnet\go"
-  $GoModLine = Select-String -Path (Join-Path $TsnetGoDir "go.mod") -Pattern '^toolchain\s+(\S+)' | Select-Object -First 1
-  if (-not $GoModLine) { throw "go.mod toolchain line not found in $TsnetGoDir" }
-  $WantedGo = $GoModLine.Matches[0].Groups[1].Value
+  $GoModPath = Join-Path $TsnetGoDir "go.mod"
+  $GoModLine = Select-String -Path $GoModPath -Pattern '^toolchain\s+(\S+)' | Select-Object -First 1
+  $ExactGoMatch = $true
+  if ($GoModLine) {
+    $WantedGo = $GoModLine.Matches[0].Groups[1].Value
+  } else {
+    $GoDirLine = Select-String -Path $GoModPath -Pattern '^go\s+(\S+)' | Select-Object -First 1
+    if (-not $GoDirLine) { throw "go.mod toolchain/go line not found in $TsnetGoDir" }
+    $GoVer = $GoDirLine.Matches[0].Groups[1].Value
+    $WantedGo = if ($GoVer.StartsWith("go")) { $GoVer } else { "go$GoVer" }
+    if ($WantedGo -match '^go\d+\.\d+$') {
+      $ExactGoMatch = $false
+    }
+  }
 
   function Resolve-PinnedGo {
-    param([string]$Explicit, [string]$ExpectedVer)
+    param([string]$Explicit, [string]$ExpectedVer, [bool]$ExactMatch = $true)
     $candidates = @()
     if ($Explicit) { $candidates += $Explicit }
     if ($env:GO) { $candidates += $env:GO }
@@ -233,7 +248,8 @@ if (-not $SkipTsnet) {
         } finally {
           $env:GOTOOLCHAIN = $prevTc
         }
-        if ($ver -and $ver.Trim() -eq $ExpectedVer) {
+        $trimmed = if ($ver) { $ver.Trim() } else { "" }
+        if ($trimmed -eq $ExpectedVer -or (-not $ExactMatch -and $trimmed.StartsWith("$ExpectedVer."))) {
           return $c
         }
       }
@@ -241,7 +257,7 @@ if (-not $SkipTsnet) {
     throw "Required Go toolchain $ExpectedVer not found (install into `$env:LOCALAPPDATA\Android\$ExpectedVer or set GO / -GoExe, or pass -SkipTsnet)."
   }
 
-  $GoBin = Resolve-PinnedGo -Explicit $GoExe -ExpectedVer $WantedGo
+  $GoBin = Resolve-PinnedGo -Explicit $GoExe -ExpectedVer $WantedGo -ExactMatch $ExactGoMatch
   $GoArch = switch ($Target) {
     "aarch64-linux-android" { "arm64" }
     "x86_64-linux-android" { "amd64" }
@@ -252,7 +268,7 @@ if (-not $SkipTsnet) {
   $DestTsnetSo = Join-Path $OutDir "libconcord_tsnet.so"
   $DestTsnetHdr = Join-Path $OutDir "libconcord_tsnet.h"
 
-  $ClangForCgo = ($ClangExe -replace '\\', '/') + " --target=${ClangPrefix}${Api}"
+  $ClangForCgo = "`"" + ($ClangExe -replace '\\', '/') + "`" --target=${ClangPrefix}${Api}"
   $LdFlags = "-s -w -buildid="
   $CgoLdFlags = ""
   if ($Abi -in @("arm64-v8a", "x86_64")) {

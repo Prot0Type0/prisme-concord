@@ -95,8 +95,32 @@ interface EmpathySnapshot {
 
 const GYRO_STORAGE_KEY = 'prisme-companion-gyro-v1'
 const AUTO_THEME_VARIANT_KEY = 'prisme-companion-auto-variant-v1'
+const VARIANT_STORAGE_KEY = 'prisme-companion-variant-v1'
 const FRAMING_STORAGE_KEY = 'prisme-companion-framing-v1'
 const DEFAULT_FRAMING: CompanionFraming = { zoom: 1, offsetY: 0 }
+
+function loadSavedPackVariant(packId: string): string | null {
+  try {
+    const raw = localStorage.getItem(VARIANT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const val = parsed?.[packId]
+    return typeof val === 'string' && val.trim() ? val : null
+  } catch {
+    return null
+  }
+}
+
+function savePackVariant(packId: string, variantId: string): void {
+  try {
+    const raw = localStorage.getItem(VARIANT_STORAGE_KEY)
+    const parsed = raw ? (JSON.parse(raw) as Record<string, string>) : {}
+    const next = parsed && typeof parsed === 'object' ? { ...parsed, [packId]: variantId } : { [packId]: variantId }
+    localStorage.setItem(VARIANT_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    // ignore
+  }
+}
 
 function loadFramingPref(): CompanionFraming {
   try {
@@ -237,6 +261,12 @@ function SoftMeshLive2dCanvas({
   const burstRef = useRef(0)
   const bounceVelRef = useRef(0)
   const lastTapAtRef = useRef(0)
+  const tapPointerRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    cancelled: boolean
+  } | null>(null)
   const boostUntilRef = useRef(0)
   const empathyRef = useRef<EmpathySnapshot>(empathy)
   empathyRef.current = empathy
@@ -248,6 +278,7 @@ function SoftMeshLive2dCanvas({
   const effectiveLayersRef = useRef<Live2dLayerSpec[]>(effectiveLayers)
   effectiveLayersRef.current = effectiveLayers
   const reloadLayersRef = useRef<((layers: Live2dLayerSpec[]) => void) | null>(null)
+  const scheduleRenderRef = useRef<(() => void) | null>(null)
 
   const headZoneV = rig.interaction?.headZoneV ?? [0, 0.38]
   const gyroScale = rig.interaction?.gyroScale ?? 1.0
@@ -345,6 +376,7 @@ function SoftMeshLive2dCanvas({
     let isVisible = true
     let rafId = 0
     let loadGeneration = 0
+    let requestedLayersRef: Live2dLayerSpec[] | null = null
     let loadedLayersRef: Live2dLayerSpec[] | null = null
     let compiledLayers: CompiledLayer[] = []
     let maskById = new Map<string, WebGLTexture>()
@@ -455,25 +487,31 @@ function SoftMeshLive2dCanvas({
       return true
     }
 
-    const resize = () => {
+    let pendingWidth = 2
+    let pendingHeight = 2
+
+    const measureCanvas = (applyNow = false) => {
       if (disposed || contextLost) return
       const rect = canvas.getBoundingClientRect()
       const isSmallMedallion = rect.width <= 160 || rect.height <= 160
       const dpr = Math.min(window.devicePixelRatio || 1, isSmallMedallion ? 3 : 2)
-      const w = Math.max(2, Math.round(rect.width * dpr))
-      const h = Math.max(2, Math.round(rect.height * dpr))
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w
-        canvas.height = h
+      pendingWidth = Math.max(2, Math.round(rect.width * dpr))
+      pendingHeight = Math.max(2, Math.round(rect.height * dpr))
+      if (applyNow) {
+        if (canvas.width !== pendingWidth || canvas.height !== pendingHeight) {
+          canvas.width = pendingWidth
+          canvas.height = pendingHeight
+        }
+        gl.viewport(0, 0, canvas.width, canvas.height)
+      } else {
+        scheduleRender()
       }
-      gl.viewport(0, 0, canvas.width, canvas.height)
     }
 
     const loadAllLayers = async (layers: Live2dLayerSpec[], force = false) => {
-      if (!force && layers === loadedLayersRef) return
-      loadedLayersRef = layers
+      if (!force && (layers === loadedLayersRef || layers === requestedLayersRef)) return
+      requestedLayersRef = layers
       const gen = ++loadGeneration
-      syncBodyParams(layers)
 
       // Decode all bitmaps before touching GPU state so variant switches are 100% flicker-free
       const decoded: Array<{ spec: Live2dLayerSpec; bitmap: ImageBitmap }> = []
@@ -510,6 +548,7 @@ function SoftMeshLive2dCanvas({
         return
       }
 
+      syncBodyParams(layers)
       freeLayerResources()
       const defaultPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
       for (const { spec, bitmap } of decoded) {
@@ -606,6 +645,7 @@ function SoftMeshLive2dCanvas({
           springV: 0,
         })
       }
+      loadedLayersRef = layers
       scheduleRender()
     }
 
@@ -617,8 +657,8 @@ function SoftMeshLive2dCanvas({
       return
     }
 
-    resize()
-    const ro = new ResizeObserver(resize)
+    measureCanvas(true)
+    const ro = new ResizeObserver(() => measureCanvas(false))
     ro.observe(canvas)
 
     const io = new IntersectionObserver(
@@ -686,7 +726,8 @@ function SoftMeshLive2dCanvas({
     let eyeY = 0
     let bounceY = 0
     let peekBlend = empathyRef.current.compact ? 1 : 0
-    let medallionBlend = 0
+    let medallionBlend =
+      empathyRef.current.chatMode && canvas.clientWidth > 0 && canvas.clientWidth <= 110 ? 1 : 0
 
     const render = (now: number) => {
       rafId = 0
@@ -694,7 +735,7 @@ function SoftMeshLive2dCanvas({
 
       // Pause WebGL mesh uploads & draws during active scrolling so 120Hz scroll gets full GPU bandwidth
       if (lastDrawMs > 0 && now - lastScrollAt < SCROLL_PAUSE_MS) {
-        if (!reducedMotion) rafId = requestAnimationFrame(render)
+        rafId = requestAnimationFrame(render)
         return
       }
 
@@ -709,10 +750,13 @@ function SoftMeshLive2dCanvas({
       }
       prevMoodKey = currentMoodKey
 
+      const needsResize = canvas.width !== pendingWidth || canvas.height !== pendingHeight
       const blendingStage =
         Math.abs(peekBlend - (isBustPeekTarget ? 1 : 0)) > 0.01 ||
         Math.abs(medallionBlend - (isMedallionTarget ? 1 : 0)) > 0.01
       const isBoosted =
+        needsResize ||
+        reducedMotion ||
         now < boostUntilRef.current ||
         emp.gyroEnabled ||
         (now < emp.reactionUntil && emp.reaction !== 'none') ||
@@ -725,6 +769,12 @@ function SoftMeshLive2dCanvas({
       }
       lastDrawMs = now
 
+      if (needsResize) {
+        canvas.width = pendingWidth
+        canvas.height = pendingHeight
+        gl.viewport(0, 0, canvas.width, canvas.height)
+      }
+
       const dt = clamp((now - lastMs) / 1000, 0.001, 0.05)
       lastMs = now
       const t = (now - startMs) / 1000
@@ -732,8 +782,16 @@ function SoftMeshLive2dCanvas({
       // Smoothly transition between full stage (0), bust-up peek (1), and <720px circular medallion portrait zoom
       const isMedallion = isMedallionTarget
       const isBustPeek = isBustPeekTarget
-      peekBlend = lerp(peekBlend, isBustPeek ? 1 : 0, dt * 8)
-      medallionBlend = lerp(medallionBlend, isMedallion ? 1 : 0, dt * 10)
+      peekBlend = reducedMotion
+        ? isBustPeek
+          ? 1
+          : 0
+        : lerp(peekBlend, isBustPeek ? 1 : 0, dt * 8)
+      medallionBlend = reducedMotion
+        ? isMedallion
+          ? 1
+          : 0
+        : lerp(medallionBlend, isMedallion ? 1 : 0, dt * 10)
 
       // Full-body 2.5D gyroscope filter: 5s slow baseline auto-recenter + 1.5° deadzone
       const ptr = pointerRef.current
@@ -1161,6 +1219,14 @@ function SoftMeshLive2dCanvas({
     const onContextLost = (e: Event) => {
       e.preventDefault()
       contextLost = true
+      loadGeneration += 1
+      requestedLayersRef = null
+      loadedLayersRef = null
+      compiledLayers = []
+      maskById = new Map()
+      program = null
+      vs = null
+      fs = null
       if (rafId !== 0) {
         cancelAnimationFrame(rafId)
         rafId = 0
@@ -1171,7 +1237,7 @@ function SoftMeshLive2dCanvas({
       if (disposed) return
       contextLost = false
       if (initPipeline()) {
-        resize()
+        measureCanvas(true)
         void loadAllLayers(effectiveLayersRef.current, true)
       }
     }
@@ -1183,11 +1249,13 @@ function SoftMeshLive2dCanvas({
     reloadLayersRef.current = (layers) => {
       void loadAllLayers(layers)
     }
+    scheduleRenderRef.current = scheduleRender
     void loadAllLayers(effectiveLayersRef.current)
 
     return () => {
       disposed = true
       reloadLayersRef.current = null
+      scheduleRenderRef.current = null
       if (rafId !== 0) cancelAnimationFrame(rafId)
       window.removeEventListener('scroll', onScroll)
       document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -1209,11 +1277,29 @@ function SoftMeshLive2dCanvas({
     reloadLayersRef.current?.(effectiveLayers)
   }, [effectiveLayers])
 
+  // Redraw immediately on framing/layout/mood changes even when prefers-reduced-motion disables continuous rAF
+  useEffect(() => {
+    scheduleRenderRef.current?.()
+  }, [
+    empathy.framing.zoom,
+    empathy.framing.offsetY,
+    empathy.compact,
+    empathy.chatMode,
+    empathy.vpnState,
+    empathy.externalMood,
+  ])
+
   return (
     <div
       ref={hostRef}
       onPointerMove={(e) => {
         boostUntilRef.current = performance.now() + 1800
+        const tap = tapPointerRef.current
+        if (tap && tap.pointerId === e.pointerId && !tap.cancelled) {
+          if (Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY) > 10) {
+            tap.cancelled = true
+          }
+        }
         const rect = e.currentTarget.getBoundingClientRect()
         pointerRef.current.tx = clamp(
           ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2,
@@ -1231,6 +1317,27 @@ function SoftMeshLive2dCanvas({
         pointerRef.current.ty = 0
       }}
       onPointerDown={(e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return
+        boostUntilRef.current = performance.now() + 1800
+        tapPointerRef.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          cancelled: false,
+        }
+      }}
+      onPointerCancel={(e) => {
+        if (tapPointerRef.current?.pointerId === e.pointerId) {
+          tapPointerRef.current = null
+        }
+      }}
+      onPointerUp={(e) => {
+        const tap = tapPointerRef.current
+        if (!tap || tap.pointerId !== e.pointerId) return
+        tapPointerRef.current = null
+        if (tap.cancelled || Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY) > 10) {
+          return
+        }
         boostUntilRef.current = performance.now() + 1800
         if (empathyRef.current.chatMode && typeof window !== 'undefined' && window.innerWidth < 720 && onMedallionTap) {
           bounceVelRef.current = -0.065
@@ -1357,13 +1464,15 @@ export function CompanionStage({
       setVariantId(null)
       return
     }
+    const savedVar = loadSavedPackVariant(activePack.id)
     const defaultVar = activePack.manifest.companion?.defaultVariant ?? null
-    setVariantId(defaultVar)
+    setVariantId(savedVar ?? defaultVar)
 
     if (activePack.source === 'browser') {
       setRig(activePack.live2dRig ?? null)
       return
     }
+    setRig(null)
     void loadNativePackLive2dRig(activePack).then((loaded) => {
       if (active) setRig(loaded)
     })
@@ -1389,11 +1498,15 @@ export function CompanionStage({
 
   // Derive active outfit immediately so light/dark auto-theme never causes a double texture fetch
   const activeVariantId = useMemo(() => {
+    const fallbackVariant =
+      variantId && (!rig?.variants || Object.prototype.hasOwnProperty.call(rig.variants, variantId))
+        ? variantId
+        : (activePack?.manifest.companion?.defaultVariant ?? variantEntries[0]?.id ?? null)
     if (autoThemeVariant && rig && hasThemeHintVariants) {
-      return pickVariantForTheme(rig, isDark) ?? variantId
+      return pickVariantForTheme(rig, isDark) ?? fallbackVariant
     }
-    return variantId
-  }, [autoThemeVariant, rig, hasThemeHintVariants, isDark, variantId])
+    return fallbackVariant
+  }, [autoThemeVariant, rig, hasThemeHintVariants, isDark, variantId, activePack, variantEntries])
 
   // Expire temporary headPat / poke bubble after 2.6s
   useEffect(() => {
@@ -1433,6 +1546,17 @@ export function CompanionStage({
     setAutoThemeVariant(next)
     try {
       localStorage.setItem(AUTO_THEME_VARIANT_KEY, next ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleSelectManualVariant = (nextVariantId: string) => {
+    setAutoThemeVariant(false)
+    setVariantId(nextVariantId)
+    try {
+      localStorage.setItem(AUTO_THEME_VARIANT_KEY, '0')
+      if (activePack) savePackVariant(activePack.id, nextVariantId)
     } catch {
       // ignore
     }
@@ -1922,10 +2046,7 @@ export function CompanionStage({
                         key={v.id}
                         type="button"
                         aria-pressed={active}
-                        onClick={() => {
-                          setAutoThemeVariant(false)
-                          setVariantId(v.id)
-                        }}
+                        onClick={() => handleSelectManualVariant(v.id)}
                         className="min-h-[36px] cursor-pointer rounded-full border px-2.5 text-[11px] font-medium"
                         style={
                           active
@@ -2128,10 +2249,7 @@ export function CompanionStage({
                       type="button"
                       data-variant-btn={v.id}
                       aria-pressed={active}
-                      onClick={() => {
-                        setAutoThemeVariant(false)
-                        setVariantId(v.id)
-                      }}
+                      onClick={() => handleSelectManualVariant(v.id)}
                       className="min-h-[44px] cursor-pointer rounded-full border px-3 text-[11px] font-medium transition-colors"
                       style={
                         active

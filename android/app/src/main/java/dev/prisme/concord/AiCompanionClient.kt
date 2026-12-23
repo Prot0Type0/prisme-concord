@@ -12,6 +12,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 
 /**
@@ -24,10 +25,10 @@ import java.util.Locale
  * - Requires `https://` for all remote hosts; permits `http://` ONLY for `127.0.0.1` / `localhost`.
  * - Rejects embedded userinfo (`@`), non-HTTP(S) schemes, cloud metadata IPs (`169.254.169.254`,
  *   `::ffff:169.254.169.254`, `169.254.0.0/16`, `metadata.google.internal`), link-local IPv6,
- *   and cross-host HTTP redirects (preventing credential exfiltration).
+ *   non-standard hex/octal/integer IPv4 encodings, and cross-host HTTP redirects.
  * - Gemini authentication is sent strictly via the `x-goog-api-key` HTTP header (never query params).
- * - Enforces 30s connect / 120s read timeouts for chat (15s for model listing), a hard 1 MiB
- *   response cap, and secret redaction on errors.
+ * - Enforces 30s connect / 120s read timeouts for chat (15s for model listing), bounded response
+ *   caps (1 MiB chat / 4 MiB model catalog), and secret redaction on errors.
  */
 object AiCompanionClient {
 
@@ -48,7 +49,9 @@ object AiCompanionClient {
     private const val MAX_OPENAI_MAX_TOKENS = 16_384
     private const val MIN_GEMINI_EXPLICIT_MAX_OUTPUT_TOKENS = 8192
     private const val MAX_GEMINI_EXPLICIT_MAX_OUTPUT_TOKENS = 65_536
-    private const val MAX_RESPONSE_BYTES = 1024 * 1024 // 1 MiB
+    private const val MAX_RESPONSE_BYTES = 1024 * 1024 // 1 MiB for chat completions
+    private const val MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MiB for large model catalogs (e.g. OpenRouter)
+    private const val MAX_MODEL_PAGES = 3
     private const val MAX_MODELS_RETURNED = 120
     private const val MAX_BASE_URL_LENGTH = 1024
     private const val MAX_MESSAGES = 32
@@ -157,7 +160,7 @@ object AiCompanionClient {
             throw IllegalArgumentException("AI base URL must not contain query parameters or fragments")
         }
 
-        val rawHost = uri.host?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")
+        val rawHost = uri.host?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.')
             ?: throw IllegalArgumentException("AI base URL is missing a valid host")
         if (rawHost.isEmpty()) {
             throw IllegalArgumentException("AI base URL is missing a valid host")
@@ -196,13 +199,28 @@ object AiCompanionClient {
         )
     }
 
+    private val INTERNAL_HOST_SUFFIXES = listOf(
+        ".localhost",
+        ".local",
+        ".lan",
+        ".internal",
+        ".home.arpa",
+        ".ts.net",
+    )
+
     internal fun isBlockedHostLiteral(host: String): Boolean {
-        val clean = host.trim().lowercase(Locale.US).removeSurrounding("[", "]")
+        val clean = host.trim().lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+        if (clean.isEmpty()) return true
         if (clean in METADATA_HOSTS) return true
         if (clean == "0.0.0.0" || clean == "::" || clean == "::1") return true
+        if (INTERNAL_HOST_SUFFIXES.any { clean.endsWith(it) }) return true
         if (clean.startsWith("169.254.") || clean.contains("169.254.169.254")) return true
         if (clean.startsWith("::ffff:169.254.") || clean.startsWith("::ffff:a9fe:")) return true
         if (clean.startsWith("fe80:") || clean.startsWith("fe9") || clean.startsWith("fea") || clean.startsWith("feb")) {
+            return true
+        }
+        // Reject non-standard IPv4 encodings (single integer, short form like 127.1, hex 0x..., octal 0177...).
+        if (isNonStandardIpv4Literal(clean)) {
             return true
         }
         // Check numeric IPv4 / IPv6 literals directly without DNS resolution.
@@ -212,6 +230,20 @@ object AiCompanionClient {
                 return true
             }
         }
+        return false
+    }
+
+    internal fun isBlockedIpv4Bytes(b0: Int, b1: Int, b2: Int, @Suppress("UNUSED_PARAMETER") b3: Int): Boolean {
+        if (b0 == 0 || b0 == 10 || b0 == 127) return true
+        if (b0 == 100 && b1 in 64..127) return true // CGNAT / Tailscale
+        if (b0 == 169 && b1 == 254) return true // Link-local / Cloud metadata
+        if (b0 == 172 && b1 in 16..31) return true // RFC1918
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true // IETF protocol / TEST-NET-1
+        if (b0 == 192 && b1 == 168) return true // RFC1918
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true // Benchmark / Concord Fake-IP pool
+        if (b0 == 198 && b1 == 51 && b2 == 100) return true // TEST-NET-2
+        if (b0 == 203 && b1 == 0 && b2 == 113) return true // TEST-NET-3
+        if (b0 >= 224) return true // Multicast (224/4), Reserved (240/4), Broadcast (255.255.255.255)
         return false
     }
 
@@ -226,28 +258,76 @@ object AiCompanionClient {
         }
         val bytes = addr.address
         if (addr is Inet4Address && bytes.size == 4) {
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            if (b0 == 169 && b1 == 254) return true
-            if (b0 == 127 || b0 == 0) return true
-            if (b0 == 10) return true
-            if (b0 == 172 && b1 in 16..31) return true
-            if (b0 == 192 && b1 == 168) return true
-            if (b0 == 100 && b1 in 64..127) return true
+            return isBlockedIpv4Bytes(
+                bytes[0].toInt() and 0xFF,
+                bytes[1].toInt() and 0xFF,
+                bytes[2].toInt() and 0xFF,
+                bytes[3].toInt() and 0xFF,
+            )
         }
         if (addr is Inet6Address && bytes.size == 16) {
-            val firstByte = bytes[0].toInt() and 0xFF
-            // Reject IPv6 Unique Local Addresses (fc00::/7)
-            if ((firstByte and 0xFE) == 0xFC) return true
-            // Check IPv4-mapped IPv6 (::ffff:w.x.y.z) for metadata/loopback/RFC1918/CGNAT
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            // IPv6 Unique Local Addresses (fc00::/7)
+            if ((b0 and 0xFE) == 0xFC) return true
+            // IPv6 Link-Local (fe80::/10)
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+            // Discard-Only Address Block (100::/64)
+            if (b0 == 0x01 && b1 == 0x00 && (2 until 8).all { bytes[it] == 0.toByte() }) return true
+            // Local-use NAT64 (64:ff9b:1::/48, RFC 8215)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                bytes[4] == 0x00.toByte() && bytes[5] == 0x01.toByte()
+            ) {
+                return true
+            }
+            // Well-known NAT64 (64:ff9b::/96, RFC 6052) -> embedded IPv4 in bytes[12..15]
+            val isNat64 = b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B &&
+                (4 until 12).all { bytes[it] == 0.toByte() }
+            // IPv4-mapped (::ffff:0:0/96)
             val isV4Mapped = (0 until 10).all { bytes[it] == 0.toByte() } &&
                 bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
-            if (isV4Mapped) {
-                val b0 = bytes[12].toInt() and 0xFF
-                val b1 = bytes[13].toInt() and 0xFF
-                if ((b0 == 169 && b1 == 254) || b0 == 127 || b0 == 0) return true
-                if (b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)) return true
-                if (b0 == 100 && b1 in 64..127) return true
+            // IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+            val isV4Translated = (0 until 8).all { bytes[it] == 0.toByte() } &&
+                bytes[8] == 0xFF.toByte() && bytes[9] == 0xFF.toByte() &&
+                bytes[10] == 0.toByte() && bytes[11] == 0.toByte()
+            // IPv4-compatible (::/96, deprecated RFC 4291)
+            val isV4Compat = (0 until 12).all { bytes[it] == 0.toByte() }
+            if (isNat64 || isV4Mapped || isV4Translated || isV4Compat) {
+                if (isBlockedIpv4Bytes(
+                        bytes[12].toInt() and 0xFF,
+                        bytes[13].toInt() and 0xFF,
+                        bytes[14].toInt() and 0xFF,
+                        bytes[15].toInt() and 0xFF,
+                    )
+                ) {
+                    return true
+                }
+            }
+            // 6to4 (2002::/16) -> embedded IPv4 in bytes[2..5]
+            if (b0 == 0x20 && b1 == 0x02) {
+                if (isBlockedIpv4Bytes(
+                        bytes[2].toInt() and 0xFF,
+                        bytes[3].toInt() and 0xFF,
+                        bytes[4].toInt() and 0xFF,
+                        bytes[5].toInt() and 0xFF,
+                    )
+                ) {
+                    return true
+                }
+            }
+            // Teredo (2001:0000::/32) -> obfuscated IPv4 client in bytes[12..15] XOR 0xFF
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
+                if (isBlockedIpv4Bytes(
+                        (bytes[12].toInt() and 0xFF) xor 0xFF,
+                        (bytes[13].toInt() and 0xFF) xor 0xFF,
+                        (bytes[14].toInt() and 0xFF) xor 0xFF,
+                        (bytes[15].toInt() and 0xFF) xor 0xFF,
+                    )
+                ) {
+                    return true
+                }
             }
         }
         return false
@@ -258,6 +338,24 @@ object AiCompanionClient {
             return Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localHttpProxyPort))
         }
         return Proxy.NO_PROXY
+    }
+
+    private fun isNonStandardIpv4Literal(host: String): Boolean {
+        if (host.isEmpty() || host.contains(':')) return false
+        val parts = host.split('.')
+        val allNumericParts = parts.all { part ->
+            part.isNotEmpty() && (
+                part.all { it in '0'..'9' } ||
+                    ((part.startsWith("0x") || part.startsWith("0X")) && part.length > 2 &&
+                        part.substring(2).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+                )
+        }
+        if (!allNumericParts) return false
+        if (parts.size != 4) return true
+        return parts.any { part ->
+            part.startsWith("0x", ignoreCase = true) ||
+                (part.length > 1 && part.startsWith("0"))
+        }
     }
 
     private fun looksLikeIpLiteral(host: String): Boolean {
@@ -560,7 +658,7 @@ object AiCompanionClient {
                 headers["x-goog-api-key"] = key
             }
             val baseNoTrailing = endpoint.baseUrl.removeSuffix("/v1beta").removeSuffix("/")
-            "$baseNoTrailing/v1beta/models"
+            "$baseNoTrailing/v1beta/models?pageSize=1000"
         } else {
             if (sendCloudKey) {
                 headers["Authorization"] = "Bearer $key"
@@ -578,12 +676,41 @@ object AiCompanionClient {
 
     internal fun parseModelsResponse(provider: String, rawResponseBody: String): JSONObject {
         val normalizedProvider = normalizeProvider(provider)
+        if (normalizedProvider == PROVIDER_GEMINI) {
+            return parseGeminiModelsPages(listOf(rawResponseBody))
+        }
         val json = JSONObject(rawResponseBody)
         val ids = LinkedHashSet<String>()
+        val dataArr = json.optJSONArray("data")
+            ?: throw IllegalStateException("Models response missing data array")
+        for (i in 0 until dataArr.length()) {
+            val item = dataArr.optJSONObject(i) ?: continue
+            val cleanId = item.optNullableString("id")?.trim().orEmpty()
+            if (isValidModelId(cleanId, normalizedProvider)) {
+                ids.add(cleanId)
+            }
+        }
+        val filtered = ids.filterNot { id ->
+            val lower = id.lowercase(Locale.US)
+            NON_CHAT_MODEL_TOKENS.any { token -> lower.contains(token) }
+        }
+        val effective = if (filtered.isNotEmpty()) filtered else ids.toList()
+        val sorted = effective.sortedWith(
+            compareBy<String> { chatModelSortPriority(normalizedProvider, it) }
+                .thenBy { it.lowercase(Locale.US) },
+        ).take(MAX_MODELS_RETURNED)
+        return JSONObject()
+            .put("models", JSONArray(sorted))
+            .put("provider", normalizedProvider)
+    }
 
-        if (normalizedProvider == PROVIDER_GEMINI) {
-            val modelsArr = json.optJSONArray("models")
-                ?: throw IllegalStateException("Gemini models response missing models array")
+    internal fun parseGeminiModelsPages(rawPages: List<String>): JSONObject {
+        val ids = LinkedHashSet<String>()
+        var sawModelsArray = false
+        for (rawPage in rawPages) {
+            val json = JSONObject(rawPage)
+            val modelsArr = json.optJSONArray("models") ?: continue
+            sawModelsArray = true
             for (i in 0 until modelsArr.length()) {
                 val item = modelsArr.optJSONObject(i) ?: continue
                 val methods = item.optJSONArray("supportedGenerationMethods")
@@ -606,46 +733,29 @@ object AiCompanionClient {
                     ids.add(cleanId)
                 }
             }
-            val sorted = ids.sortedWith(
-                compareBy<String> { geminiSortPriority(it) }.thenBy { it.lowercase(Locale.US) },
-            ).take(MAX_MODELS_RETURNED)
-            return JSONObject()
-                .put("models", JSONArray(sorted))
-                .put("provider", normalizedProvider)
-        } else {
-            val dataArr = json.optJSONArray("data")
-                ?: throw IllegalStateException("Models response missing data array")
-            for (i in 0 until dataArr.length()) {
-                val item = dataArr.optJSONObject(i) ?: continue
-                val cleanId = item.optNullableString("id")?.trim().orEmpty()
-                if (isValidModelId(cleanId, normalizedProvider)) {
-                    ids.add(cleanId)
-                }
-            }
-            val filtered = ids.filterNot { id ->
-                val lower = id.lowercase(Locale.US)
-                NON_CHAT_MODEL_TOKENS.any { token -> lower.contains(token) }
-            }
-            val effective = if (filtered.isNotEmpty()) filtered else ids.toList()
-            val sorted = effective.sortedWith(
-                compareBy<String> { chatModelSortPriority(normalizedProvider, it) }
-                    .thenBy { it.lowercase(Locale.US) },
-            ).take(MAX_MODELS_RETURNED)
-            return JSONObject()
-                .put("models", JSONArray(sorted))
-                .put("provider", normalizedProvider)
         }
+        if (!sawModelsArray) {
+            throw IllegalStateException("Gemini models response missing models array")
+        }
+        val sorted = ids.sortedWith(
+            compareBy<String> { geminiSortPriority(it) }.thenBy { it.lowercase(Locale.US) },
+        ).take(MAX_MODELS_RETURNED)
+        return JSONObject()
+            .put("models", JSONArray(sorted))
+            .put("provider", PROVIDER_GEMINI)
     }
 
     private fun geminiSortPriority(id: String): Int {
         val lower = id.lowercase(Locale.US)
         return when {
             lower == DEFAULT_GEMINI_MODEL -> 0
-            lower.startsWith("gemini-2.5-") -> 1
-            lower.startsWith("gemini-2.0-") -> 2
-            lower.startsWith("gemini-1.5-") -> 3
-            lower.startsWith("gemini-") -> 4
-            else -> 5
+            lower.startsWith("gemini-4") -> 1
+            lower.startsWith("gemini-3") -> 2
+            lower.startsWith("gemini-2.5-") -> 3
+            lower.startsWith("gemini-2.0-") -> 4
+            lower.startsWith("gemini-1.5-") -> 5
+            lower.startsWith("gemini-") -> 6
+            else -> 7
         }
     }
 
@@ -676,11 +786,41 @@ object AiCompanionClient {
     ): JSONObject {
         val spec = buildListModelsSpec(settings, apiKey)
         val proxy = selectProxy(spec.endpoint, localHttpProxyPort)
+        val usingProxy = proxy !== Proxy.NO_PROXY
         try {
-            if (proxy === Proxy.NO_PROXY && !spec.endpoint.isLocalhost) {
-                verifyResolvedAddressesSafe(spec.endpoint.host)
+            if (!spec.endpoint.isLocalhost) {
+                verifyResolvedAddressesSafe(spec.endpoint.host, usingProxy)
             }
-            val (statusCode, responseBody) = executeHttpGet(spec, proxy)
+            if (spec.provider == PROVIDER_GEMINI) {
+                val pages = ArrayList<String>(MAX_MODEL_PAGES)
+                var nextUrl = spec.url
+                var pageIndex = 0
+                while (pageIndex < MAX_MODEL_PAGES) {
+                    val pageSpec = spec.copy(url = nextUrl)
+                    val (statusCode, responseBody) = executeHttpGet(pageSpec, proxy, MAX_MODELS_RESPONSE_BYTES)
+                    if (statusCode !in 200..299) {
+                        val errDetail = extractApiErrorMessage(responseBody)
+                        val rawErr = if (errDetail.isNotEmpty()) {
+                            "HTTP $statusCode: $errDetail"
+                        } else {
+                            "AI provider returned HTTP $statusCode while listing models"
+                        }
+                        throw IllegalStateException(redactSecrets(rawErr, apiKey))
+                    }
+                    pages.add(responseBody)
+                    val nextPageToken = runCatching {
+                        JSONObject(responseBody).optNullableString("nextPageToken")?.trim()
+                    }.getOrNull()
+                    if (nextPageToken.isNullOrEmpty()) break
+                    val encodedToken = URLEncoder.encode(nextPageToken, "UTF-8")
+                    val sep = if (spec.url.contains('?')) '&' else '?'
+                    nextUrl = "${spec.url}${sep}pageToken=$encodedToken"
+                    pageIndex++
+                }
+                return parseGeminiModelsPages(pages)
+            }
+
+            val (statusCode, responseBody) = executeHttpGet(spec, proxy, MAX_MODELS_RESPONSE_BYTES)
             if (statusCode !in 200..299) {
                 val errDetail = extractApiErrorMessage(responseBody)
                 val rawErr = if (errDetail.isNotEmpty()) {
@@ -697,7 +837,32 @@ object AiCompanionClient {
         }
     }
 
-    private fun executeHttpGet(spec: ListModelsSpec, proxy: Proxy): Pair<Int, String> {
+    private fun validateSameOriginRedirect(nextUrl: URL, expected: NormalizedEndpoint) {
+        if (!nextUrl.userInfo.isNullOrEmpty()) {
+            throw SecurityException("Refusing redirect with embedded credentials for AI endpoint")
+        }
+        val nextScheme = nextUrl.protocol.lowercase(Locale.US)
+        val nextHost = nextUrl.host.trim().lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+        val nextPort = if (nextUrl.port != -1) {
+            nextUrl.port
+        } else if (nextScheme == "https") {
+            443
+        } else {
+            80
+        }
+        if (nextScheme != expected.scheme ||
+            nextHost != expected.host ||
+            nextPort != expected.effectivePort
+        ) {
+            throw SecurityException("Refusing cross-host HTTP redirect for AI endpoint")
+        }
+    }
+
+    private fun executeHttpGet(
+        spec: ListModelsSpec,
+        proxy: Proxy,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES,
+    ): Pair<Int, String> {
         var currentUrl = URL(spec.url)
         var redirects = 0
 
@@ -718,27 +883,13 @@ object AiCompanionClient {
                     val location = conn.getHeaderField("Location")
                         ?: throw IllegalStateException("Redirect missing Location header")
                     val nextUrl = URL(currentUrl, location)
-                    val nextScheme = nextUrl.protocol.lowercase(Locale.US)
-                    val nextHost = nextUrl.host.lowercase(Locale.US)
-                    val nextPort = if (nextUrl.port != -1) {
-                        nextUrl.port
-                    } else if (nextScheme == "https") {
-                        443
-                    } else {
-                        80
-                    }
-                    if (nextScheme != spec.endpoint.scheme ||
-                        nextHost != spec.endpoint.host ||
-                        nextPort != spec.endpoint.effectivePort
-                    ) {
-                        throw SecurityException("Refusing cross-host HTTP redirect for AI endpoint")
-                    }
+                    validateSameOriginRedirect(nextUrl, spec.endpoint)
                     currentUrl = nextUrl
                     redirects++
                     continue
                 }
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = if (stream != null) readBoundedUtf8(stream, MAX_RESPONSE_BYTES) else ""
+                val text = if (stream != null) readBoundedUtf8(stream, maxResponseBytes) else ""
                 return code to text
             } finally {
                 conn.disconnect()
@@ -758,12 +909,14 @@ object AiCompanionClient {
         }
         val spec = buildRequestSpec(settings, apiKey, payload)
         val proxy = selectProxy(spec.endpoint, localHttpProxyPort)
+        val usingProxy = proxy !== Proxy.NO_PROXY
         try {
-            // On direct connections (no local Concord proxy), verify DNS resolution does not
-            // rebind to link-local, loopback, RFC1918, or ULA addresses. When routing through
-            // Concord's local mixed-port proxy, Concord performs remote resolution inside tunnel.
-            if (proxy === Proxy.NO_PROXY && !spec.endpoint.isLocalhost) {
-                verifyResolvedAddressesSafe(spec.endpoint.host)
+            // Verify local DNS resolution never rebinds to link-local, loopback, RFC1918, Fake-IP,
+            // NAT64/6to4, or ULA addresses. Direct connections fail closed on DNS error; proxied
+            // connections still block any private ISP answer while allowing censored domains to
+            // resolve through the remote proxy node.
+            if (!spec.endpoint.isLocalhost) {
+                verifyResolvedAddressesSafe(spec.endpoint.host, usingProxy)
             }
             val (statusCode, responseBody) = executeHttpPost(spec, proxy)
             if (statusCode !in 200..299) {
@@ -782,11 +935,14 @@ object AiCompanionClient {
         }
     }
 
-    private fun verifyResolvedAddressesSafe(host: String) {
+    private fun verifyResolvedAddressesSafe(host: String, usingProxy: Boolean) {
         val addresses = try {
             InetAddress.getAllByName(host)
-        } catch (_: Throwable) {
-            return // Let HttpURLConnection report DNS errors cleanly
+        } catch (t: Throwable) {
+            if (!usingProxy) {
+                throw IllegalStateException("Unable to resolve host $host: ${t.message}")
+            }
+            return
         }
         for (addr in addresses) {
             if (isBlockedResolvedAddress(addr)) {
@@ -823,21 +979,7 @@ object AiCompanionClient {
                     val location = conn.getHeaderField("Location")
                         ?: throw IllegalStateException("Redirect missing Location header")
                     val nextUrl = URL(currentUrl, location)
-                    val nextScheme = nextUrl.protocol.lowercase(Locale.US)
-                    val nextHost = nextUrl.host.lowercase(Locale.US)
-                    val nextPort = if (nextUrl.port != -1) {
-                        nextUrl.port
-                    } else if (nextScheme == "https") {
-                        443
-                    } else {
-                        80
-                    }
-                    if (nextScheme != spec.endpoint.scheme ||
-                        nextHost != spec.endpoint.host ||
-                        nextPort != spec.endpoint.effectivePort
-                    ) {
-                        throw SecurityException("Refusing cross-host HTTP redirect for AI endpoint")
-                    }
+                    validateSameOriginRedirect(nextUrl, spec.endpoint)
                     currentUrl = nextUrl
                     redirects++
                     continue
@@ -862,7 +1004,8 @@ object AiCompanionClient {
                 if (n < 0) break
                 total += n
                 if (total > maxBytes) {
-                    throw IllegalStateException("AI response exceeds 1 MiB safety limit")
+                    val limitMb = (maxBytes / (1024 * 1024)).coerceAtLeast(1)
+                    throw IllegalStateException("AI response exceeds $limitMb MiB safety limit")
                 }
                 out.write(buf, 0, n)
             }
@@ -890,11 +1033,11 @@ object AiCompanionClient {
         return parts.joinToString("\n\n").take(MAX_SYSTEM_PROMPT_CHARS)
     }
 
-    private fun extractValidatedMessages(arr: JSONArray?): List<Pair<String, String>> {
+    internal fun extractValidatedMessages(arr: JSONArray?): List<Pair<String, String>> {
         if (arr == null || arr.length() == 0) {
             throw IllegalArgumentException("At least one chat message is required")
         }
-        val result = ArrayList<Pair<String, String>>(arr.length().coerceAtMost(MAX_MESSAGES))
+        val raw = ArrayList<Pair<String, String>>(arr.length().coerceAtMost(MAX_MESSAGES))
         val start = (arr.length() - MAX_MESSAGES).coerceAtLeast(0)
         for (i in start until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -904,13 +1047,29 @@ object AiCompanionClient {
             }
             val content = obj.optNullableString("content")?.trim().orEmpty()
             if (content.isNotEmpty()) {
-                result.add(role to content.take(MAX_MESSAGE_CHARS))
+                raw.add(role to content.take(MAX_MESSAGE_CHARS))
             }
         }
-        if (result.isEmpty()) {
+        // Drop leading assistant turns after window slicing so Gemini and DeepSeek Reasoner
+        // always receive a user-first alternating conversation.
+        var firstUserIdx = 0
+        while (firstUserIdx < raw.size && raw[firstUserIdx].first == "assistant") {
+            firstUserIdx++
+        }
+        val coalesced = ArrayList<Pair<String, String>>(raw.size - firstUserIdx)
+        for (i in firstUserIdx until raw.size) {
+            val (role, content) = raw[i]
+            if (coalesced.isNotEmpty() && coalesced.last().first == role) {
+                val merged = (coalesced.last().second + "\n\n" + content).take(MAX_MESSAGE_CHARS)
+                coalesced[coalesced.lastIndex] = role to merged
+            } else {
+                coalesced.add(role to content)
+            }
+        }
+        if (coalesced.isEmpty()) {
             throw IllegalArgumentException("Chat messages cannot be empty")
         }
-        return result
+        return coalesced
     }
 
     internal data class RequestSpec(

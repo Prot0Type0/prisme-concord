@@ -272,7 +272,7 @@ class AiCompanionClientTest {
             VpnSettings(aiProvider = "gemini"),
             geminiListKey,
         )
-        assertEquals("https://generativelanguage.googleapis.com/v1beta/models", geminiModelsSpec.url)
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", geminiModelsSpec.url)
         assertFalse(geminiModelsSpec.url.contains("key="))
         assertEquals(geminiListKey, geminiModelsSpec.headers["x-goog-api-key"])
 
@@ -607,5 +607,116 @@ class AiCompanionClientTest {
         val normalBody = JSONObject(normalNamespaced.bodyJson)
         assertTrue(normalBody.has("temperature"))
         assertFalse(normalBody.has("max_tokens"))
+    }
+
+    @Test
+    fun blocksTrailingDotAndNonStandardIpv4SsrfAndMergesPaginatedGeminiModels() {
+        val sneakySsrfUrls = listOf(
+            "https://metadata.google.internal./computeMetadata/v1",
+            "https://169.254.169.254./latest/meta-data",
+            "https://2852039166/latest/meta-data",
+            "https://0xa9fea9fe/latest/meta-data",
+            "https://0x7f.0.0.1/v1",
+            "https://0177.0.0.1/v1",
+            "https://0251.0376.0251.0376/v1",
+            "https://127.1/v1",
+        )
+        for (url in sneakySsrfUrls) {
+            val rejected = runCatching { AiCompanionClient.validateAndNormalizeBaseUrl(url, "openai") }.isFailure
+            assertTrue("Must reject obfuscated SSRF URL: $url", rejected)
+        }
+
+        val page1 = JSONObject()
+            .put(
+                "models",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("name", "models/gemini-2.0-flash")
+                            .put("supportedGenerationMethods", JSONArray().put("generateContent")),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("name", "models/gemini-2.5-pro")
+                            .put("supportedGenerationMethods", JSONArray().put("generateContent")),
+                    ),
+            )
+            .toString()
+        val page2 = JSONObject()
+            .put(
+                "models",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("name", "models/gemini-3.0-flash")
+                            .put("supportedGenerationMethods", JSONArray().put("generateContent")),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("name", "models/gemini-4-pro")
+                            .put("supportedGenerationMethods", JSONArray().put("generateContent")),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("name", "models/gemini-2.5-flash")
+                            .put("supportedGenerationMethods", JSONArray().put("generateContent")),
+                    ),
+            )
+            .toString()
+        val merged = AiCompanionClient.parseGeminiModelsPages(listOf(page1, page2))
+        val list = (0 until merged.getJSONArray("models").length())
+            .map { merged.getJSONArray("models").getString(it) }
+        assertEquals(
+            listOf("gemini-2.5-flash", "gemini-4-pro", "gemini-3.0-flash", "gemini-2.5-pro", "gemini-2.0-flash"),
+            list,
+        )
+    }
+
+    @Test
+    fun blocksIpv6EmbeddedFakeIpInternalSuffixSsrfAndNormalizes33TurnMessageWindow() {
+        val advancedSsrfUrls = listOf(
+            "https://[64:ff9b::169.254.169.254]/latest",
+            "https://[64:ff9b::192.168.1.1]/v1",
+            "https://[64:ff9b:1::1]/v1",
+            "https://[::169.254.169.254]/latest",
+            "https://[::127.0.0.1]/v1",
+            "https://[2002:a9fe:a9fe::1]/v1",
+            "https://198.18.0.5/v1",
+            "https://198.19.255.1/v1",
+            "https://240.0.0.1/v1",
+            "https://255.255.255.255/v1",
+            "https://my-node.tail1234.ts.net/v1",
+            "https://router.lan/v1",
+            "https://printer.local/v1",
+        )
+        for (url in advancedSsrfUrls) {
+            val rejected = runCatching { AiCompanionClient.validateAndNormalizeBaseUrl(url, "openai") }.isFailure
+            assertTrue("Must reject advanced SSRF URL: $url", rejected)
+        }
+
+        // 33 alternating turns (16 user + 16 assistant + 1 user): slicing last 32 starts on assistant -> must drop leading assistant!
+        val msgs = JSONArray()
+        for (i in 0 until 16) {
+            msgs.put(JSONObject().put("role", "user").put("content", "u$i"))
+            msgs.put(JSONObject().put("role", "assistant").put("content", "a$i"))
+        }
+        msgs.put(JSONObject().put("role", "user").put("content", "final-user"))
+        val validated = AiCompanionClient.extractValidatedMessages(msgs)
+        assertEquals("user", validated.first().first)
+        assertEquals("u1", validated.first().second)
+        assertEquals("user", validated.last().first)
+        assertEquals("final-user", validated.last().second)
+
+        // Consecutive same-role turns must be coalesced
+        val consecutive = JSONArray()
+            .put(JSONObject().put("role", "assistant").put("content", "stale-leading"))
+            .put(JSONObject().put("role", "user").put("content", "part1"))
+            .put(JSONObject().put("role", "user").put("content", "part2"))
+            .put(JSONObject().put("role", "assistant").put("content", "reply1"))
+            .put(JSONObject().put("role", "assistant").put("content", "reply2"))
+        val coalesced = AiCompanionClient.extractValidatedMessages(consecutive)
+        assertEquals(2, coalesced.size)
+        assertEquals("user" to "part1\n\npart2", coalesced[0])
+        assertEquals("assistant" to "reply1\n\nreply2", coalesced[1])
     }
 }

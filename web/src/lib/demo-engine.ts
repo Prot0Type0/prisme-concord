@@ -44,7 +44,7 @@ const DEMO_STORAGE_SETTINGS = 'prisme-demo-vpn-settings-v1'
 export const DEFAULT_VPN_SETTINGS: VpnSettings = {
   bypassMode: 'blacklist',
   mtu: 1500,
-  ipv6: true,
+  ipv6: false,
   bypassLan: true,
   tunDns: '172.19.0.2',
   autoConnect: false,
@@ -74,6 +74,96 @@ export const DEFAULT_VPN_SETTINGS: VpnSettings = {
   aiModel: '',
   aiSystemPrompt: '',
   aiHasApiKey: false,
+}
+
+const VALID_LOG_LEVELS = new Set<LogLevel>(['debug', 'info', 'warning', 'error', 'silent'])
+const VALID_FIND_PROCESS_MODES = new Set<VpnSettings['findProcessMode']>(['always', 'strict', 'off'])
+const VALID_AI_PROVIDERS = new Set<VpnSettings['aiProvider']>(['openai', 'gemini', 'deepseek'])
+
+/**
+ * Strictly validates and strips untyped/secret fields from a partial VpnSettings payload
+ * (used by preferences import, demo localStorage recovery, and updateVpnSettings).
+ */
+export function sanitizeVpnSettingsPatch(raw: unknown): Partial<VpnSettings> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const src = raw as Record<string, unknown>
+  const out: Partial<VpnSettings> = {}
+
+  if (src.bypassMode === 'blacklist' || src.bypassMode === 'whitelist') {
+    out.bypassMode = src.bypassMode
+  }
+  if (typeof src.mtu === 'number' && Number.isFinite(src.mtu)) {
+    out.mtu = Math.max(1280, Math.min(9000, Math.round(src.mtu)))
+  }
+  if (typeof src.ipv6 === 'boolean') out.ipv6 = src.ipv6
+  if (typeof src.bypassLan === 'boolean') out.bypassLan = src.bypassLan
+  if (typeof src.tunDns === 'string') out.tunDns = src.tunDns.trim().slice(0, 64)
+  if (typeof src.autoConnect === 'boolean') out.autoConnect = src.autoConnect
+  if (typeof src.testUrl === 'string') out.testUrl = src.testUrl.trim().slice(0, 512)
+  if (typeof src.testTimeoutMs === 'number' && Number.isFinite(src.testTimeoutMs)) {
+    out.testTimeoutMs = Math.max(1000, Math.min(30_000, Math.round(src.testTimeoutMs)))
+  }
+  if (typeof src.testConcurrency === 'number' && Number.isFinite(src.testConcurrency)) {
+    out.testConcurrency = Math.max(1, Math.min(24, Math.round(src.testConcurrency)))
+  }
+  if (typeof src.logLevel === 'string' && VALID_LOG_LEVELS.has(src.logLevel as LogLevel)) {
+    out.logLevel = src.logLevel as LogLevel
+  }
+  if (
+    typeof src.findProcessMode === 'string' &&
+    VALID_FIND_PROCESS_MODES.has(src.findProcessMode as VpnSettings['findProcessMode'])
+  ) {
+    out.findProcessMode = src.findProcessMode as VpnSettings['findProcessMode']
+  }
+  if (typeof src.unifiedDelay === 'boolean') out.unifiedDelay = src.unifiedDelay
+  if (typeof src.tcpConcurrent === 'boolean') out.tcpConcurrent = src.tcpConcurrent
+  if (typeof src.allowLan === 'boolean') out.allowLan = src.allowLan
+  if (typeof src.mixedPort === 'number' && Number.isFinite(src.mixedPort)) {
+    const port = Math.round(src.mixedPort)
+    if (port === 0 || (port >= 1024 && port <= 65535)) {
+      out.mixedPort = port
+    }
+  }
+  if (typeof src.backgroundMemoryTrim === 'boolean') {
+    out.backgroundMemoryTrim = src.backgroundMemoryTrim
+  }
+  if (typeof src.showNotificationSpeed === 'boolean') {
+    out.showNotificationSpeed = src.showNotificationSpeed
+  }
+  if (typeof src.tailscaleEnabled === 'boolean') out.tailscaleEnabled = src.tailscaleEnabled
+  if (typeof src.tailscaleHostname === 'string') {
+    out.tailscaleHostname = src.tailscaleHostname.trim().slice(0, 63)
+  }
+  if (typeof src.tailscaleControlUrl === 'string') {
+    out.tailscaleControlUrl = src.tailscaleControlUrl.trim().slice(0, 512)
+  }
+  if (typeof src.tailscaleAcceptRoutes === 'boolean') {
+    out.tailscaleAcceptRoutes = src.tailscaleAcceptRoutes
+  }
+  if (typeof src.tailscaleExitNode === 'string') {
+    out.tailscaleExitNode = src.tailscaleExitNode.trim().slice(0, 128)
+  }
+  if (typeof src.tailscaleExitNodeAllowLan === 'boolean') {
+    out.tailscaleExitNodeAllowLan = src.tailscaleExitNodeAllowLan
+  }
+  if (typeof src.tailscaleEphemeral === 'boolean') out.tailscaleEphemeral = src.tailscaleEphemeral
+  if (typeof src.tailscaleDialerProxy === 'string') {
+    out.tailscaleDialerProxy = src.tailscaleDialerProxy.trim().slice(0, 128)
+  }
+  if (typeof src.aiEnabled === 'boolean') out.aiEnabled = src.aiEnabled
+  if (
+    typeof src.aiProvider === 'string' &&
+    VALID_AI_PROVIDERS.has(src.aiProvider as VpnSettings['aiProvider'])
+  ) {
+    out.aiProvider = src.aiProvider as VpnSettings['aiProvider']
+  }
+  if (typeof src.aiBaseUrl === 'string') out.aiBaseUrl = src.aiBaseUrl.trim().slice(0, 512)
+  if (typeof src.aiModel === 'string') out.aiModel = src.aiModel.trim().slice(0, 128)
+  if (typeof src.aiSystemPrompt === 'string') {
+    out.aiSystemPrompt = src.aiSystemPrompt.slice(0, 800)
+  }
+
+  return out
 }
 
 const INITIAL_PROFILES: ProfileRecord[] = [
@@ -347,6 +437,7 @@ const DEMO_APPS: InstalledAppInfo[] = [
 
 export class DemoConcordEngine {
   private seq = 1
+  private vpnTransitionSeq = 0
   private vpnState: VpnStatus = {
     state: 'CONNECTED',
     error: null,
@@ -358,7 +449,7 @@ export class DemoConcordEngine {
     seq: 1,
     mode: 'rule',
     logLevel: 'info',
-    ipv6: true,
+    ipv6: false,
     allowLan: false,
     mixedPort: 7890,
     unifiedDelay: true,
@@ -461,6 +552,10 @@ export class DemoConcordEngine {
       this.vpnState.activeProfileId = savedActive
     }
     this.general.ipv6 = this.vpnSettings.ipv6
+    this.general.allowLan = this.vpnSettings.allowLan
+    if (this.vpnSettings.mixedPort > 0) {
+      this.general.mixedPort = this.vpnSettings.mixedPort
+    }
     this.general.logLevel = this.vpnSettings.logLevel
     this.general.findProcessMode = this.vpnSettings.findProcessMode
     this.general.unifiedDelay = this.vpnSettings.unifiedDelay
@@ -473,7 +568,14 @@ export class DemoConcordEngine {
   private loadVpnSettings(): VpnSettings {
     try {
       const raw = localStorage.getItem(DEMO_STORAGE_SETTINGS)
-      if (raw) return { ...DEFAULT_VPN_SETTINGS, ...(JSON.parse(raw) as Partial<VpnSettings>) }
+      if (raw) {
+        return {
+          ...DEFAULT_VPN_SETTINGS,
+          ...sanitizeVpnSettingsPatch(JSON.parse(raw)),
+          tailscaleHasAuthKey: false,
+          aiHasApiKey: false,
+        }
+      }
     } catch {
       // ignore
     }
@@ -666,26 +768,47 @@ export class DemoConcordEngine {
         error: 'TAILSCALE cannot be used as its own dialer-proxy.',
       }
     }
+    const sanitizedPatch = sanitizeVpnSettingsPatch(patch)
+    const providerChanged =
+      sanitizedPatch.aiProvider !== undefined &&
+      sanitizedPatch.aiProvider !== this.vpnSettings.aiProvider
+    if (providerChanged && sanitizedPatch.aiModel === undefined) {
+      sanitizedPatch.aiModel = ''
+    }
+    const clearedTestUrl =
+      this.vpnSettings.testUrl.length > 0 &&
+      sanitizedPatch.testUrl !== undefined &&
+      sanitizedPatch.testUrl.length === 0
     const tunKeys: Array<keyof VpnSettings> = ['bypassMode', 'mtu', 'ipv6', 'bypassLan', 'tunDns', 'tailscaleEnabled']
     const restartRequired =
       this.vpnState.state === 'CONNECTED' &&
-      tunKeys.some((k) => patch[k] !== undefined && patch[k] !== this.vpnSettings[k])
-    const sanitizedPatch = { ...patch }
-    delete sanitizedPatch.tailscaleHasAuthKey
-    delete sanitizedPatch.aiHasApiKey
+      (clearedTestUrl ||
+        tunKeys.some(
+          (k) => sanitizedPatch[k] !== undefined && sanitizedPatch[k] !== this.vpnSettings[k]
+        ))
     this.vpnSettings = {
       ...this.vpnSettings,
       ...sanitizedPatch,
       tailscaleHasAuthKey: this.demoTailscaleAuthKey.length > 0,
       aiHasApiKey: this.demoAiApiKey.length > 0,
     }
-    if (patch.ipv6 !== undefined) this.general.ipv6 = patch.ipv6
-    if (patch.logLevel !== undefined) this.general.logLevel = patch.logLevel
-    if (patch.findProcessMode !== undefined) this.general.findProcessMode = patch.findProcessMode
-    if (patch.unifiedDelay !== undefined) this.general.unifiedDelay = patch.unifiedDelay
-    if (patch.tcpConcurrent !== undefined) this.general.tcpConcurrent = patch.tcpConcurrent
-    if (patch.mtu !== undefined) this.general.tun.mtu = patch.mtu
-    if (patch.tailscaleEnabled === true && this.demoTailscaleAuthKey.length > 0) {
+    if (sanitizedPatch.ipv6 !== undefined) this.general.ipv6 = sanitizedPatch.ipv6
+    if (sanitizedPatch.allowLan !== undefined) this.general.allowLan = sanitizedPatch.allowLan
+    if (sanitizedPatch.mixedPort !== undefined) {
+      this.general.mixedPort = sanitizedPatch.mixedPort > 0 ? sanitizedPatch.mixedPort : 7890
+    }
+    if (sanitizedPatch.logLevel !== undefined) this.general.logLevel = sanitizedPatch.logLevel
+    if (sanitizedPatch.findProcessMode !== undefined) {
+      this.general.findProcessMode = sanitizedPatch.findProcessMode
+    }
+    if (sanitizedPatch.unifiedDelay !== undefined) {
+      this.general.unifiedDelay = sanitizedPatch.unifiedDelay
+    }
+    if (sanitizedPatch.tcpConcurrent !== undefined) {
+      this.general.tcpConcurrent = sanitizedPatch.tcpConcurrent
+    }
+    if (sanitizedPatch.mtu !== undefined) this.general.tun.mtu = sanitizedPatch.mtu
+    if (sanitizedPatch.tailscaleEnabled === true && this.demoTailscaleAuthKey.length > 0) {
       this.demoTailscaleAuthed = true
     }
     this.saveVpnSettings()
@@ -986,9 +1109,11 @@ export class DemoConcordEngine {
     if (this.vpnState.state === 'CONNECTED' || this.vpnState.state === 'STARTING') {
       return this.getVpnState()
     }
+    const seq = ++this.vpnTransitionSeq
     this.vpnState = { ...this.vpnState, state: 'STARTING', error: null }
     this.emitVpnState()
     await new Promise((r) => setTimeout(r, 340))
+    if (seq !== this.vpnTransitionSeq) return this.getVpnState()
     this.vpnState = { ...this.vpnState, state: 'CONNECTED', error: null, uptimeSec: 1 }
     this.general.tun.enable = true
     if (this.connections.length === 0) this.seedConnections()
@@ -1000,9 +1125,11 @@ export class DemoConcordEngine {
     if (this.vpnState.state === 'OFF' || this.vpnState.state === 'STOPPING') {
       return this.getVpnState()
     }
+    const seq = ++this.vpnTransitionSeq
     this.vpnState = { ...this.vpnState, state: 'STOPPING', error: null }
     this.emitVpnState()
     await new Promise((r) => setTimeout(r, 240))
+    if (seq !== this.vpnTransitionSeq) return this.getVpnState()
     this.vpnState = { ...this.vpnState, state: 'OFF', error: null, uptimeSec: 0 }
     this.general.tun.enable = false
     this.connections = []
@@ -1011,7 +1138,9 @@ export class DemoConcordEngine {
   }
 
   async toggleVpn(): Promise<VpnStatus> {
-    return this.vpnState.state === 'CONNECTED' ? this.stopVpn() : this.startVpn()
+    return this.vpnState.state === 'CONNECTED' || this.vpnState.state === 'STARTING'
+      ? this.stopVpn()
+      : this.startVpn()
   }
 
   getGeneralState(): GeneralState {
@@ -1294,13 +1423,34 @@ export class DemoConcordEngine {
     return { warnings: this.getWarnings(), compose: this.getLastCompose() }
   }
 
+  private resolveDemoRegion(proxy: string): { ip: string; country: string; asn: string } {
+    if (/tokyo|osaka|saitama|\bjp\b|^jp-/i.test(proxy)) {
+      return { ip: '198.51.100.24', country: 'JP', asn: 'AS64512 Example Telecom JP' }
+    }
+    if (/hong\s*kong|central|kowloon|tsuen|shatin|\bhk\b|^hk-/i.test(proxy)) {
+      return { ip: '198.51.100.12', country: 'HK', asn: 'AS64511 Example Edge HK' }
+    }
+    if (/singapore|marina|jurong|changi|\bsg\b|^sg-/i.test(proxy)) {
+      return { ip: '203.0.113.52', country: 'SG', asn: 'AS64513 Example Cloud SG' }
+    }
+    if (/taipei|taichung|kaohsiung|\btw\b|^tw-/i.test(proxy)) {
+      return { ip: '203.0.113.64', country: 'TW', asn: 'AS64515 Example Fiber TW' }
+    }
+    if (/seoul|busan|\bkr\b|^kr-/i.test(proxy)) {
+      return { ip: '203.0.113.76', country: 'KR', asn: 'AS64516 Example Net KR' }
+    }
+    if (/zurich|\bch\b/i.test(proxy)) {
+      return { ip: '198.51.100.91', country: 'CH', asn: 'AS64517 Example Alpine CH' }
+    }
+    if (/frankfurt|london|paris|amsterdam|\beu\b|^eu-/i.test(proxy)) {
+      return { ip: '198.51.100.88', country: 'DE', asn: 'AS64514 Example Edge EU' }
+    }
+    return { ip: '203.0.113.104', country: 'US', asn: 'AS64518 Example Transit US' }
+  }
+
   async probeOutboundIp(proxy: string): Promise<OutboundIpResult> {
     await new Promise((r) => setTimeout(r, 220))
-    const region = proxy.startsWith('Tokyo') || proxy.startsWith('Osaka')
-      ? { ip: '198.51.100.24', country: 'JP', asn: 'AS64512 Example Telecom' }
-      : proxy.startsWith('Singapore')
-        ? { ip: '203.0.113.52', country: 'SG', asn: 'AS64513 Example Cloud SG' }
-        : { ip: '198.51.100.88', country: 'DE', asn: 'AS64514 Example Edge EU' }
+    const region = this.resolveDemoRegion(proxy)
     return {
       url: 'https://api.ip.sb/geoip',
       body: JSON.stringify({
@@ -1336,23 +1486,15 @@ export class DemoConcordEngine {
       'bilibili',
     ]
     const targetNames = names.length > 0 ? names : all13
-    const region = proxy.startsWith('Tokyo') || proxy.startsWith('Osaka')
-      ? 'JP'
-      : proxy.startsWith('Singapore')
-        ? 'SG'
-        : proxy.startsWith('Frankfurt')
-          ? 'DE'
-          : proxy.startsWith('Zurich')
-            ? 'CH'
-            : 'US'
+    const region = this.resolveDemoRegion(proxy).country
     const baseDelay = Math.max(18, DEMO_BASE_LATENCY[proxy] ?? 64)
     const now = Date.now()
     return targetNames.map((name, idx) => ({
       name,
       status:
-        name === 'bilibili' && region !== 'SG'
+        name === 'bilibili' && region !== 'SG' && region !== 'HK' && region !== 'TW'
           ? 'restricted'
-          : name === 'tiktok' && region === 'CH'
+          : name === 'tiktok' && (region === 'CH' || region === 'HK')
             ? 'unsupported-region'
             : 'available',
       region,
@@ -1494,6 +1636,15 @@ export class DemoConcordEngine {
     this.profiles = this.profiles.filter((p) => p.id !== id)
     if (this.vpnState.activeProfileId === id) {
       this.vpnState.activeProfileId = this.profiles[0]?.id ?? null
+      try {
+        if (this.vpnState.activeProfileId) {
+          localStorage.setItem(DEMO_STORAGE_ACTIVE, this.vpnState.activeProfileId)
+        } else {
+          localStorage.removeItem(DEMO_STORAGE_ACTIVE)
+        }
+      } catch {
+        // ignore
+      }
     }
     this.saveProfiles()
     this.emitVpnState()

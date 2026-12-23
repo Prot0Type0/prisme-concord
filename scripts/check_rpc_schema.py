@@ -46,8 +46,25 @@ REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
     "CoreInitParams": ("home", "sdkInt"),
     "SetPressureParams": ("level",),
     "ConfigApplyParams": ("source",),
-    "ConfigComposeParams": ("compose", "options", "host"),
-    "ConfigPatchParams": ("allowLan", "mixedPort", "findProcessMode"),
+    "ConfigComposeParams": ("compose", "options", "host", "tailscaleInbound"),
+    "Options": (
+        "delayTestTimeout",
+        "testUrl",
+        "memoryWatchdog",
+        "memoryLimit",
+        "memorySafetyMargin",
+        "memoryReportOnly",
+    ),
+    "ConfigPatchParams": (
+        "allowLan",
+        "mixedPort",
+        "findProcessMode",
+        "ipv6",
+        "logLevel",
+        "unifiedDelay",
+        "tcpConcurrent",
+        "options",
+    ),
     "GeoUpdateParams": ("type",),
     "TrafficWatchParams": ("intervalMs", "credit"),
     "Traffic": ("up", "down", "totalUp", "totalDown"),
@@ -98,21 +115,60 @@ REQUIRED_WEB_TYPE_TOKENS = (
 )
 
 
+def _skip_balanced_generics(source: str, pos: int) -> int:
+    """If `source[pos:]` starts with `<...>`, return index past the matching `>`."""
+    n = len(source)
+    while pos < n and source[pos].isspace():
+        pos += 1
+    if pos >= n or source[pos] != "<":
+        return pos
+    depth = 0
+    in_str: str | None = None
+    i = pos
+    while i < n:
+        ch = source[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "=" and i + 1 < n and source[i + 1] == ">":
+            i += 2
+            continue
+        elif ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return pos
+
+
 def extract_ts_rpc_calls(source: str) -> list[tuple[str, str]]:
     """Return list of `(method_name, expected_kind_group)` from concord-rpc.ts."""
     found: list[tuple[str, str]] = []
-    # Match rpcRaw<...>('foo.bar', ...) including generic types with semicolons/newlines
+    # Match rpcRaw<Nested<Type>>('foo.bar', ...) with balanced generic scanning
+    call_arg_re = re.compile(r"\s*\(\s*['\"]([a-z]+\.[a-zA-Z]+)['\"]")
+    for m in re.finditer(r"\.rpcRaw\b", source):
+        after_generics = _skip_balanced_generics(source, m.end())
+        arg_match = call_arg_re.match(source, after_generics)
+        if arg_match:
+            found.append((arg_match.group(1), "unary_or_rpc"))
+    # Match openStream / subscribeStream / subscribeNativeStream<TSnapshot, TEvent>('foo.bar', ...)
     for m in re.finditer(
-        r"\.rpcRaw(?:\s*<[\s\S]*?>)?\s*\(\s*['\"]([a-z]+\.[a-zA-Z]+)['\"]",
+        r"\b(?:openStream|subscribeStream|subscribeNativeStream|startStream|watchStream)\b",
         source,
     ):
-        found.append((m.group(1), "unary_or_rpc"))
-    # Match openStream / subscribeStream / subscribeNativeStream / startStream / watchStream('foo.bar', ...)
-    for m in re.finditer(
-        r"\b(?:openStream|subscribeStream|subscribeNativeStream|startStream|watchStream)\s*\(\s*['\"]([a-z]+\.[a-zA-Z]+)['\"]",
-        source,
-    ):
-        found.append((m.group(1), "stream"))
+        after_generics = _skip_balanced_generics(source, m.end())
+        arg_match = call_arg_re.match(source, after_generics)
+        if arg_match:
+            found.append((arg_match.group(1), "stream"))
     # Also scan explicit quoted known stream method literals passed to stream helpers
     for m in re.finditer(
         r"['\"]((?:delay\.run|(?:traffic|proxy|connection|log|dns|events|mesh)\.watch))['\"]",
@@ -125,14 +181,18 @@ def extract_ts_rpc_calls(source: str) -> list[tuple[str, str]]:
 def extract_kt_rpc_calls(source: str) -> list[tuple[str, str]]:
     """Return list of `(method_name, expected_kind_group)` from Kotlin core/VPN files."""
     found: list[tuple[str, str]] = []
+    stream_spans: list[tuple[int, int]] = []
+    for m in re.finditer(r'\bopenStream\(\s*(?:method\s*=\s*)?"([a-z]+\.[a-zA-Z]+)"', source):
+        found.append((m.group(1), "stream"))
+        stream_spans.append(m.span())
     for m in re.finditer(r'\bcall\(\s*"([a-z]+\.[a-zA-Z]+)"', source):
         found.append((m.group(1), "unary_or_rpc"))
     for m in re.finditer(r'\bmethod\s*=\s*"([a-z]+\.[a-zA-Z]+)"', source):
+        if any(s <= m.start() and m.end() <= e for s, e in stream_spans):
+            continue
         found.append((m.group(1), "unary_or_rpc"))
     for m in re.finditer(r'\.put\(\s*"method"\s*,\s*"([a-z]+\.[a-zA-Z]+)"', source):
         found.append((m.group(1), "unary_or_rpc"))
-    for m in re.finditer(r'\bopenStream\(\s*"([a-z]+\.[a-zA-Z]+)"', source):
-        found.append((m.group(1), "stream"))
     return found
 
 

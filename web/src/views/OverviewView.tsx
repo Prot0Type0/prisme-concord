@@ -11,6 +11,7 @@ import {
   Globe2,
   GripHorizontal,
   HardDrive,
+  Loader2,
   Network,
   Power,
   Radio,
@@ -23,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -47,6 +49,7 @@ import {
   type HomeWidgetSize,
 } from '@/lib/home-layout'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { parseOutboundIpSummary } from '@/lib/proxy-selection'
 import type {
   CoreStats,
   GeneralState,
@@ -95,6 +98,7 @@ interface OverviewViewProps {
   onChangeMode: (mode: TunnelMode) => Promise<void>
   onProbeServices: () => void
   onProbeOutboundIp: () => void
+  onQuickProbe?: () => void
   onReleaseMemory: () => Promise<void>
   onOpenStudio: () => void
   onSwitchNode?: (nodeName: string) => void
@@ -148,53 +152,7 @@ function formatServiceName(raw: string): string {
   return SERVICE_LABELS[raw] ?? raw
 }
 
-interface ParsedIpSummary {
-  ip: string
-  cc: string
-  org: string
-  delayMs: number | null
-  meta: string
-  error: string | null
-}
-
-function parseIpSummary(result: OutboundIpResult | null): ParsedIpSummary | null {
-  if (!result) return null
-  const delayMs = typeof result.delay === 'number' && result.delay > 0 ? result.delay : null
-  if (result.error) {
-    return {
-      ip: result.error,
-      cc: '',
-      org: '',
-      delayMs,
-      meta: delayMs ? `${delayMs}ms` : '',
-      error: result.error,
-    }
-  }
-  try {
-    const parsed = JSON.parse(result.body) as Record<string, unknown>
-    const ip = String(parsed.ip || parsed.query || '—')
-    const cc = String(parsed.country_code || parsed.country || '')
-    const org = String(parsed.organization || parsed.org || parsed.isp || parsed.asn || '')
-    return {
-      ip,
-      cc,
-      org,
-      delayMs,
-      meta: [cc, org, delayMs ? `${delayMs}ms` : ''].filter(Boolean).join(' · '),
-      error: null,
-    }
-  } catch {
-    const text = result.body.trim().slice(0, 64)
-    return {
-      ip: text || '—',
-      cc: '',
-      org: '',
-      delayMs,
-      meta: delayMs ? `${delayMs}ms` : '',
-      error: null,
-    }
-  }
-}
+const parseIpSummary = parseOutboundIpSummary
 
 export function OverviewView({
   vpn,
@@ -227,6 +185,7 @@ export function OverviewView({
   onChangeMode,
   onProbeServices,
   onProbeOutboundIp,
+  onQuickProbe,
   onReleaseMemory,
   onOpenStudio,
   onSwitchNode,
@@ -304,8 +263,6 @@ export function OverviewView({
   const dnsLimit = stats?.dns?.mainCache?.limit ?? 4096
   const tunPackets = stats?.tun?.rxPackets ?? 0
   const ipSummary = parseIpSummary(outboundIp)
-  const unlockedCount = services.filter((s) => s.status === 'available').length
-  const totalServices = services.length
 
   const displayServices = useMemo<
     Array<Pick<ServiceProbeItem, 'name' | 'status' | 'region' | 'delay'> & { probed: boolean }>
@@ -329,6 +286,9 @@ export function OverviewView({
     }
     return out
   }, [services])
+
+  const probedCount = displayServices.filter((s) => s.probed).length
+  const unlockedCount = displayServices.filter((s) => s.probed && s.status === 'available').length
 
   const vpnPssBytes = processMem?.vpnProcess ? processMem.vpnProcess.totalPssKb * 1024 : rssBytes
   const uiPssBytes = processMem?.uiProcess ? processMem.uiProcess.totalPssKb * 1024 : 0
@@ -768,6 +728,7 @@ export function OverviewView({
 
   const startCardDrag = (e: React.PointerEvent<HTMLElement>, id: HomeWidgetId) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (resizeRef.current) return
     e.stopPropagation()
     e.preventDefault()
     beginCardDrag(id, e.pointerId, e.clientX, e.clientY)
@@ -779,7 +740,7 @@ export function OverviewView({
   ) => {
     if (!editing) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
-    if (activeDragRef.current) return
+    if (activeDragRef.current || resizeRef.current) return
     const targetEl = e.target as HTMLElement | null
     if (targetEl?.closest('[data-edit-control]')) return
 
@@ -823,6 +784,10 @@ export function OverviewView({
     const timerId = window.setTimeout(() => {
       const pending = pendingHoldRef.current
       if (!pending) return
+      if (resizeRef.current) {
+        cancelPendingHold()
+        return
+      }
       const { lastX, lastY } = pending
       cancelPendingHold()
       try {
@@ -851,6 +816,7 @@ export function OverviewView({
     initialSize: HomeWidgetSize
   ) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (activeDragRef.current || pendingHoldRef.current || resizeRef.current) return
     e.stopPropagation()
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
@@ -873,6 +839,10 @@ export function OverviewView({
   const moveCornerResize = (e: React.PointerEvent<HTMLElement>) => {
     const cur = resizeRef.current
     if (!cur || cur.pointerId !== e.pointerId) return
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      cancelCornerResize(e)
+      return
+    }
     const dx = e.clientX - cur.startX
     const dy = e.clientY - cur.startY
     const moved = cur.moved || Math.hypot(dx, dy) >= 10
@@ -898,6 +868,21 @@ export function OverviewView({
     }
     resizeRef.current = next
     setResizeState(next)
+  }
+
+  const cancelCornerResize = (e: React.PointerEvent<HTMLElement>) => {
+    const cur = resizeRef.current
+    if (!cur || cur.pointerId !== e.pointerId) return
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch {
+      // ignore
+    }
+    pendingFlipRef.current = null
+    resizeRef.current = null
+    setResizeState(null)
   }
 
   const endCornerResize = (e: React.PointerEvent<HTMLElement>) => {
@@ -942,7 +927,14 @@ export function OverviewView({
           data-drag-grip={widget.id}
           aria-label={`${t('overview.dragHandle')}: ${widgetLabel(widget.id)}`}
           onPointerDown={(e) => startCardDrag(e, widget.id)}
-          onPointerCancel={() => finishCardDrag(false)}
+          onPointerCancel={(e) => {
+            if (
+              activeDragRef.current?.pointerId === e.pointerId ||
+              pendingHoldRef.current?.pointerId === e.pointerId
+            ) {
+              finishCardDrag(false)
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
               e.preventDefault()
@@ -994,7 +986,8 @@ export function OverviewView({
         onPointerDown={(e) => startCornerResize(e, widget.id, widget.size)}
         onPointerMove={moveCornerResize}
         onPointerUp={endCornerResize}
-        onPointerCancel={endCornerResize}
+        onPointerCancel={cancelCornerResize}
+        onLostPointerCapture={cancelCornerResize}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
@@ -1108,24 +1101,63 @@ export function OverviewView({
                 </h1>
 
                 <div className="pt-0.5">
-                  <GlassActionButton
-                    size="sm"
-                    material="tinted"
-                    resetKey={vpn.state}
-                    resetAfter={900}
-                    disabled={isBusy}
-                    icon={<Power className="size-3.5" />}
-                    pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
-                    successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
-                    className={
-                      isConnected
-                        ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                        : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                    }
-                    onAction={onToggleVpn}
-                  >
-                    {compactActionLabel}
-                  </GlassActionButton>
+                  {isNative ? (
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      disabled={isBusy}
+                      className={
+                        isConnected
+                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
+                      }
+                      onClick={() => void onToggleVpn()}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {isBusy ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Power className="size-3.5" />
+                        )}
+                        <span>
+                          {vpn.state === 'STARTING'
+                            ? t('vpn.starting')
+                            : vpn.state === 'STOPPING'
+                              ? t('vpn.stopping')
+                              : compactActionLabel}
+                        </span>
+                      </span>
+                    </GlassButton>
+                  ) : (
+                    <GlassActionButton
+                      size="sm"
+                      material="tinted"
+                      resetKey={vpn.state}
+                      resetAfter={900}
+                      disabled={isBusy}
+                      icon={
+                        isBusy ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Power className="size-3.5" />
+                        )
+                      }
+                      pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
+                      successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
+                      className={
+                        isConnected
+                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
+                      }
+                      onAction={onToggleVpn}
+                    >
+                      {vpn.state === 'STARTING'
+                        ? t('vpn.starting')
+                        : vpn.state === 'STOPPING'
+                          ? t('vpn.stopping')
+                          : compactActionLabel}
+                    </GlassActionButton>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-1 pt-1">
@@ -1198,24 +1230,67 @@ export function OverviewView({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-                  <GlassActionButton
-                    size="lg"
-                    material="tinted"
-                    resetKey={vpn.state}
-                    resetAfter={900}
-                    disabled={isBusy}
-                    icon={<Power className="size-4" />}
-                    pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
-                    successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
-                    className={
-                      isConnected
-                        ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                        : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                    }
-                    onAction={onToggleVpn}
-                  >
-                    {isConnected ? t('vpn.disconnect') : t('vpn.connect')}
-                  </GlassActionButton>
+                  {isNative ? (
+                    <GlassButton
+                      size="lg"
+                      material="tinted"
+                      disabled={isBusy}
+                      className={
+                        isConnected
+                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
+                      }
+                      onClick={() => void onToggleVpn()}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {isBusy ? (
+                          <Loader2 className="size-4 animate-spin" />
+                        ) : (
+                          <Power className="size-4" />
+                        )}
+                        <span>
+                          {vpn.state === 'STARTING'
+                            ? t('vpn.starting')
+                            : vpn.state === 'STOPPING'
+                              ? t('vpn.stopping')
+                              : isConnected
+                                ? t('vpn.disconnect')
+                                : t('vpn.connect')}
+                        </span>
+                      </span>
+                    </GlassButton>
+                  ) : (
+                    <GlassActionButton
+                      size="lg"
+                      material="tinted"
+                      resetKey={vpn.state}
+                      resetAfter={900}
+                      disabled={isBusy}
+                      icon={
+                        isBusy ? (
+                          <Loader2 className="size-4 animate-spin" />
+                        ) : (
+                          <Power className="size-4" />
+                        )
+                      }
+                      pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
+                      successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
+                      className={
+                        isConnected
+                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
+                      }
+                      onAction={onToggleVpn}
+                    >
+                      {vpn.state === 'STARTING'
+                        ? t('vpn.starting')
+                        : vpn.state === 'STOPPING'
+                          ? t('vpn.stopping')
+                          : isConnected
+                            ? t('vpn.disconnect')
+                            : t('vpn.connect')}
+                    </GlassActionButton>
+                  )}
 
                   <div className="flex items-center gap-2 text-xs text-[var(--prisme-ink-muted)]">
                     <Shield className="size-4 shrink-0" style={{ color: accentHex }} />
@@ -1339,7 +1414,7 @@ export function OverviewView({
                     <span className="inline-flex min-w-0 items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
                       <CheckCircle2 className="size-3.5 shrink-0" />
                       <span className="truncate tabular-nums">
-                        {totalServices > 0 ? `${unlockedCount}/${totalServices}` : '—'}
+                        {probedCount > 0 ? `${unlockedCount}/${displayServices.length}` : '—'}
                       </span>
                     </span>
                     <span className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
@@ -1353,8 +1428,12 @@ export function OverviewView({
                   data-probe-run-btn=""
                   disabled={busyProbe}
                   onClick={() => {
-                    onProbeOutboundIp()
-                    onProbeServices()
+                    if (onQuickProbe) {
+                      onQuickProbe()
+                    } else {
+                      onProbeOutboundIp()
+                      onProbeServices()
+                    }
                   }}
                   className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-2.5 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] disabled:opacity-60 dark:hover:bg-white/[0.08]"
                 >
@@ -1437,7 +1516,7 @@ export function OverviewView({
                 </div>
 
                 <div className="grid max-h-60 grid-cols-2 gap-2 overflow-y-auto pr-0.5 sm:grid-cols-3">
-                  {services.map((item) => {
+                  {displayServices.map((item) => {
                     const ok = item.status === 'available'
                     return (
                       <div
@@ -1504,8 +1583,12 @@ export function OverviewView({
               onOpenStudio={onOpenStudio}
               onToggleVpn={onToggleVpn}
               onQuickProbe={() => {
-                onProbeOutboundIp()
-                onProbeServices()
+                if (onQuickProbe) {
+                  onQuickProbe()
+                } else {
+                  onProbeOutboundIp()
+                  onProbeServices()
+                }
               }}
               onReleaseMemory={onReleaseMemory}
               onSwitchNode={onSwitchNode}
@@ -1683,7 +1766,13 @@ export function OverviewView({
           <div className="flex shrink-0 items-center justify-end gap-2">
             <button
               type="button"
-              onClick={onResetHomeLayout}
+              onClick={() => {
+                finishCardDrag(false)
+                pendingFlipRef.current = null
+                resizeRef.current = null
+                setResizeState(null)
+                onResetHomeLayout()
+              }}
               className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
             >
               <RotateCcw className="size-3.5 shrink-0" />
@@ -1843,7 +1932,7 @@ export function OverviewView({
               className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
               style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
             >
-              {totalServices > 0 ? `${unlockedCount}/${displayServices.length}` : `0/${displayServices.length}`}
+              {probedCount > 0 ? `${unlockedCount}/${displayServices.length}` : `0/${displayServices.length}`}
             </span>
           </div>
 

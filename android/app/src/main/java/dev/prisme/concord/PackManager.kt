@@ -42,7 +42,10 @@ class PackManager internal constructor(
         private const val MAX_SINGLE_FILE_BYTES = 16L * 1024L * 1024L       // 16 MiB
         private const val MAX_MANIFEST_BYTES = 1L * 1024L * 1024L           // 1 MiB
         private const val MAX_ENTRY_COUNT = 160
+        private const val MAX_RAW_ZIP_ENTRIES = 512
+        private const val MAX_PERSONA_HINT_CHARS = 400
         private val SAFE_PACK_ID = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+        private val SAFE_ACCENT_HEX = Regex("^#[0-9a-fA-F]{6}$")
         private val ALLOWED_EXTENSIONS = setOf("json", "webp", "png", "jpg", "jpeg", "avif", "svg")
     }
 
@@ -83,6 +86,7 @@ class PackManager internal constructor(
             if (!manifestFile.isFile || manifestFile.length() > MAX_MANIFEST_BYTES) continue
             try {
                 val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+                if (manifest.optInt("schemaVersion", -1) != 1) continue
                 val id = dir.name
                 validIds.add(id)
                 packsArray.put(buildPackSummary(id, manifest))
@@ -155,19 +159,24 @@ class PackManager internal constructor(
             val canonicalStagePrefix = stagingDir.canonicalPath + File.separator
 
             var totalBytes = 0L
-            var entryCount = 0
+            var rawEntryCount = 0
+            var fileCount = 0
             val buffer = ByteArray(16 * 1024)
 
             ZipInputStream(BufferedInputStream(input)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    entryCount++
-                    if (entryCount > MAX_ENTRY_COUNT) {
-                        throw IllegalArgumentException("Pack archive exceeds $MAX_ENTRY_COUNT entries")
+                    rawEntryCount++
+                    if (rawEntryCount > MAX_RAW_ZIP_ENTRIES) {
+                        throw IllegalArgumentException("Pack archive exceeds $MAX_RAW_ZIP_ENTRIES raw entries")
                     }
 
                     val rawName = entry.name
                     validateEntryPath(rawName)
+                    if (isIgnoredArchiveMetadata(rawName)) {
+                        zis.closeEntry()
+                        continue
+                    }
 
                     val outFile = File(stagingDir, rawName)
                     val canonicalOut = outFile.canonicalFile
@@ -179,6 +188,10 @@ class PackManager internal constructor(
                         }
                         canonicalOut.mkdirs()
                     } else {
+                        fileCount++
+                        if (fileCount > MAX_ENTRY_COUNT) {
+                            throw IllegalArgumentException("Pack archive exceeds $MAX_ENTRY_COUNT files")
+                        }
                         val ext = canonicalOut.name.substringAfterLast('.', "").lowercase()
                         if (ext !in ALLOWED_EXTENSIONS) {
                             throw SecurityException("Disallowed file extension in pack archive: $rawName")
@@ -229,20 +242,57 @@ class PackManager internal constructor(
                 throw IllegalArgumentException("Invalid pack.json id: must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
             }
 
+            manifest.optNullableString("accentHex")?.trim()?.takeIf { it.isNotEmpty() }?.let { accent ->
+                if (!SAFE_ACCENT_HEX.matches(accent)) {
+                    throw IllegalArgumentException("Invalid pack.json accentHex: expected #RRGGBB")
+                }
+            }
+
             validateManifestPaths(packContentRoot, manifest)
 
             synchronized(lock) {
+                packsRootDir.mkdirs()
                 val finalDir = File(packsRootDir, packId)
                 val canonicalPacksPrefix = packsRootDir.canonicalPath + File.separator
                 if (!finalDir.canonicalPath.startsWith(canonicalPacksPrefix)) {
                     throw SecurityException("Invalid pack destination path")
                 }
-                if (finalDir.exists()) {
-                    finalDir.deleteRecursively()
+
+                // Stage into a sibling directory inside packsRootDir first so final swap is atomic
+                // and a failed copy/rename never destroys an existing installed pack.
+                val siblingStage = File(
+                    packsRootDir,
+                    ".stage_" + UUID.randomUUID().toString().replace("-", ""),
+                )
+                var backupDir: File? = null
+                try {
+                    if (!packContentRoot.renameTo(siblingStage)) {
+                        packContentRoot.copyRecursively(siblingStage, overwrite = true)
+                    }
+                    if (finalDir.exists()) {
+                        val bak = File(
+                            packsRootDir,
+                            ".bak_" + UUID.randomUUID().toString().replace("-", ""),
+                        )
+                        if (!finalDir.renameTo(bak)) {
+                            throw IllegalStateException("Failed to prepare atomic pack replacement")
+                        }
+                        backupDir = bak
+                    }
+                    if (!siblingStage.renameTo(finalDir)) {
+                        backupDir?.renameTo(finalDir)
+                        throw IllegalStateException("Failed to commit companion pack directory")
+                    }
+                    backupDir?.deleteRecursively()
+                    backupDir = null
+                } catch (t: Throwable) {
+                    runCatching { siblingStage.deleteRecursively() }
+                    if (backupDir != null && !finalDir.exists()) {
+                        runCatching { backupDir.renameTo(finalDir) }
+                    }
+                    throw t
                 }
-                if (!packContentRoot.renameTo(finalDir)) {
-                    packContentRoot.copyRecursively(finalDir, overwrite = true)
-                }
+
                 val state = readStateLocked()
                 state.put("activePackId", packId)
                 writeStateLocked(state)
@@ -252,6 +302,33 @@ class PackManager internal constructor(
         } finally {
             stagingDir.deleteRecursively()
         }
+    }
+
+    private fun isIgnoredArchiveMetadata(rawName: String): Boolean {
+        val segments = rawName.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return false
+        if (segments.any { it == "__MACOSX" }) return true
+        val leaf = segments.last()
+        return leaf == ".DS_Store" || leaf.startsWith("._")
+    }
+
+    private fun validatePersonaHint(rawHint: String?, contextLabel: String) {
+        val hint = rawHint ?: return
+        if (hint.length > MAX_PERSONA_HINT_CHARS) {
+            throw IllegalArgumentException("$contextLabel exceeds $MAX_PERSONA_HINT_CHARS characters")
+        }
+        if (hint.any { it == '<' || it == '>' || it.isISOControl() || isBidiControl(it) }) {
+            throw SecurityException("$contextLabel contains forbidden characters")
+        }
+    }
+
+    private fun isBidiControl(ch: Char): Boolean {
+        val code = ch.code
+        return code == 0x061C ||
+            code == 0x200E ||
+            code == 0x200F ||
+            code in 0x202A..0x202E ||
+            code in 0x2066..0x2069
     }
 
     private fun resolvePackRoot(stagingDir: File): File {
@@ -287,7 +364,7 @@ class PackManager internal constructor(
         val canonicalRootPrefix = packRoot.canonicalPath + File.separator
         fun checkRelative(rel: String?, baseDir: File = packRoot): File? {
             val clean = rel?.trim()?.ifEmpty { null } ?: return null
-            if (clean.startsWith("/") || clean.contains('\\') || clean.contains("://") || clean.contains('\u0000')) {
+            if (clean.startsWith("/") || clean.contains('\\') || clean.contains(':') || clean.contains('\u0000')) {
                 throw SecurityException("Unsafe manifest path: $clean")
             }
             if (clean.split('/').any { it == ".." || it == "." }) {
@@ -296,6 +373,10 @@ class PackManager internal constructor(
             val resolved = File(baseDir, clean).canonicalFile
             if (!resolved.path.startsWith(canonicalRootPrefix)) {
                 throw SecurityException("Manifest path escapes pack root: $clean")
+            }
+            val ext = resolved.name.substringAfterLast('.', "").lowercase()
+            if (ext !in ALLOWED_EXTENSIONS) {
+                throw SecurityException("Disallowed extension in manifest path: $clean")
             }
             return resolved
         }
@@ -309,6 +390,7 @@ class PackManager internal constructor(
             }
             val subManifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
             val subBaseDir = manifestFile.parentFile ?: packRoot
+            validatePersonaHint(subManifest.optNullableString("personaHint"), "${manifestFile.name} personaHint")
             subManifest.optJSONArray("layers")?.let { layers ->
                 for (i in 0 until layers.length()) {
                     val layer = layers.optJSONObject(i) ?: continue
@@ -340,6 +422,23 @@ class PackManager internal constructor(
                             checkRelative(lRel, packRoot)
                         }
                     }
+                    vObj.optJSONObject("overrides")?.let { overrides ->
+                        val ovKeys = overrides.keys()
+                        while (ovKeys.hasNext()) {
+                            val ovKey = ovKeys.next()
+                            if (overrides.isNull(ovKey)) continue
+                            val rawOv = overrides.opt(ovKey)
+                            val ovRel = when (rawOv) {
+                                is String -> rawOv
+                                is JSONObject -> rawOv.optNullableString("file") ?: rawOv.optNullableString("src")
+                                else -> null
+                            }
+                            if (ovRel != null) {
+                                checkRelative(ovRel, subBaseDir)
+                                checkRelative(ovRel, packRoot)
+                            }
+                        }
+                    }
                 }
             }
             checkRelative(subManifest.optNullableString("fallbackSprite"), subBaseDir)
@@ -354,6 +453,7 @@ class PackManager internal constructor(
             }
         }
         manifest.optJSONObject("companion")?.let { comp ->
+            validatePersonaHint(comp.optNullableString("personaHint"), "pack.json companion.personaHint")
             val primaryManifest = checkRelative(comp.optNullableString("live2dManifest"))
             validateLive2dManifestFile(primaryManifest)
             checkRelative(comp.optNullableString("fallbackSprite"))
@@ -374,11 +474,17 @@ class PackManager internal constructor(
     }
 
     private fun buildPackSummary(id: String, manifest: JSONObject): JSONObject {
+        val rawAccent = manifest.optNullableString("accentHex")?.trim()
+        val safeAccent = if (rawAccent != null && SAFE_ACCENT_HEX.matches(rawAccent)) {
+            rawAccent
+        } else {
+            "#C8A97E"
+        }
         return JSONObject()
             .put("id", id)
             .put("name", manifest.optNullableString("name") ?: id)
             .put("author", manifest.optNullableString("author") ?: "")
-            .put("accentHex", manifest.optNullableString("accentHex") ?: "#C8A97E")
+            .put("accentHex", safeAccent)
             .put("baseUrl", "/packs/$id/")
             .put("manifest", manifest)
     }

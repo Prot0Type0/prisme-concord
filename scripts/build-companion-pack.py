@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -337,8 +338,8 @@ def _has_forbidden_text_chars(text: str) -> str | None:
         code = ord(ch)
         if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
             return f"control character U+{code:04X} is forbidden in dialogues"
-        if (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
-            return f"bidirectional override U+{code:04X} is forbidden in dialogues"
+        if code in (0x061C, 0x200E, 0x200F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
+            return f"bidirectional control U+{code:04X} is forbidden in dialogues"
     return None
 
 
@@ -535,6 +536,12 @@ def validate_rig_manifest(
     if not isinstance(layers, list) or not layers:
         raise PackError(f"{rig_rel_path} requires a non-empty 'layers' array.")
 
+    def _is_finite_num(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    def _is_strict_int(v: Any) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool)
+
     anchors = rig.get("anchors")
     if anchors is not None:
         if not isinstance(anchors, dict):
@@ -543,9 +550,9 @@ def validate_rig_manifest(
             if (
                 not isinstance(aval, list)
                 or len(aval) != 2
-                or not all(isinstance(v, (int, float)) for v in aval)
+                or not all(_is_finite_num(v) for v in aval)
             ):
-                raise PackError(f"{rig_rel_path}: anchor {akey!r} must be a [u, v] numeric pair.")
+                raise PackError(f"{rig_rel_path}: anchor {akey!r} must be a finite [u, v] numeric pair.")
 
     seen_ids: set[str] = set()
     mask_refs: list[tuple[str, str]] = []
@@ -583,15 +590,15 @@ def validate_rig_manifest(
             if (
                 not isinstance(uv, list)
                 or len(uv) != 4
-                or not all(isinstance(v, (int, float)) for v in uv)
+                or not all(_is_finite_num(v) for v in uv)
             ):
-                raise PackError(f"{rig_rel_path}: layer {lid!r} 'uv' must be [u0, v0, u1, v1].")
+                raise PackError(f"{rig_rel_path}: layer {lid!r} 'uv' must be finite [u0, v0, u1, v1].")
         grid = layer.get("grid")
         if grid is not None:
             if (
                 not isinstance(grid, list)
                 or len(grid) != 2
-                or not all(isinstance(v, int) and 1 <= v <= 32 for v in grid)
+                or not all(_is_strict_int(v) and 1 <= v <= 32 for v in grid)
             ):
                 raise PackError(f"{rig_rel_path}: layer {lid!r} 'grid' must be [nx, ny] in 1..32.")
 
@@ -619,8 +626,8 @@ def validate_rig_manifest(
                     continue
                 if isinstance(ov, str):
                     resolve_layer_ref(ov, f"{rig_rel_path}: variant {vid!r}.{target_id}")
-                elif isinstance(ov, dict) and ov.get("file"):
-                    resolve_layer_ref(ov["file"], f"{rig_rel_path}: variant {vid!r}.{target_id}")
+                elif isinstance(ov, dict) and (ov.get("file") or ov.get("src")):
+                    resolve_layer_ref(ov.get("file") or ov.get("src"), f"{rig_rel_path}: variant {vid!r}.{target_id}")
 
     validate_dialogues(rig.get("dialogues"), f"{rig_rel_path}: dialogues")
     validate_interaction(rig.get("interaction"), f"{rig_rel_path}: interaction")
@@ -846,8 +853,8 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
                 for ov in (vdef.get("overrides") or {}).values():
                     if isinstance(ov, str):
                         copy_rig_asset(ov)
-                    elif isinstance(ov, dict) and ov.get("file"):
-                        copy_rig_asset(ov["file"])
+                    elif isinstance(ov, dict) and (ov.get("file") or ov.get("src")):
+                        copy_rig_asset(ov.get("file") or ov.get("src"))
         elif isinstance(raw_rig.get("layers"), dict):
             rig_dict, layer_files = convert_legacy_rig_manifest(raw_rig, l2d_dir)
             for dest_rel, src_path in layer_files.items():
@@ -884,25 +891,38 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
                     if ov is None:
                         overrides[lid] = None
                         continue
-                    fname = ov if isinstance(ov, str) else ov.get("file", "")
+                    fname = ov if isinstance(ov, str) else (ov.get("file") or ov.get("src") or "")
                     clean = validate_rel_path(fname)
-                    src_p = (vdir / clean).resolve()
-                    if not src_p.is_file():
-                        raise PackError(f"Variant {vid!r} file missing: {src_p}")
+                    raw_src = vdir / clean
+                    if raw_src.is_symlink():
+                        raise PackError(f"Symlink asset rejected inside variant {vid!r}: {raw_src}")
+                    src_p = raw_src.resolve()
+                    if not src_p.is_relative_to(vdir) or not src_p.is_file():
+                        raise PackError(f"Variant {vid!r} file missing or outside {vdir}: {clean}")
+                    check_allowed_extension(src_p.name)
                     dest_in_comp = f"variants/{vid}/{Path(clean).name}"
                     payload[f"companion/{dest_in_comp}"] = src_p.read_bytes()
                     overrides[lid] = (
-                        dest_in_comp if isinstance(ov, str) else {**ov, "file": dest_in_comp}
+                        dest_in_comp
+                        if isinstance(ov, str)
+                        else {**{k: v for k, v in ov.items() if k != "src"}, "file": dest_in_comp}
                     )
             else:
                 label = vid
-                by_filename = {Path(l["file"]).name: l["id"] for l in rig_dict["layers"]}
+                by_filename: dict[str, str] = {}
+                for layer in rig_dict["layers"]:
+                    layer_ref = layer.get("file") or layer.get("src") or ""
+                    if layer_ref:
+                        by_filename[Path(layer_ref).name] = layer["id"]
                 for p in sorted(vdir.iterdir()):
-                    if not p.is_file() or p.suffix.lower() not in ALLOWED_EXTS - {".json"}:
+                    if p.is_symlink() or not p.is_file() or p.suffix.lower() not in ALLOWED_EXTS - {".json"}:
                         continue
+                    resolved_p = p.resolve()
+                    if not resolved_p.is_relative_to(vdir):
+                        raise PackError(f"Variant {vid!r} file escapes directory: {p}")
                     target_lid = by_filename.get(p.name) or p.stem
                     dest_in_comp = f"variants/{vid}/{p.name}"
-                    payload[f"companion/{dest_in_comp}"] = p.read_bytes()
+                    payload[f"companion/{dest_in_comp}"] = resolved_p.read_bytes()
                     overrides[target_lid] = dest_in_comp
             v_entry: dict[str, Any] = {"label": label, "overrides": overrides}
             if v_theme_hint is not None:
@@ -1111,8 +1131,9 @@ def verify_zip_archive(zip_path: Path) -> dict[str, Any]:
     payload: dict[str, bytes] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = zf.infolist()
-        if len(infos) > MAX_ENTRY_COUNT:
-            raise PackError(f"Archive entry count ({len(infos)}) exceeds {MAX_ENTRY_COUNT}.")
+        if len(infos) > 512:
+            raise PackError(f"Archive raw entry count ({len(infos)}) exceeds 512.")
+        file_count = 0
         total = 0
         for info in infos:
             # Reject POSIX symlinks encoded in external_attr.
@@ -1122,6 +1143,9 @@ def verify_zip_archive(zip_path: Path) -> dict[str, Any]:
             if info.is_dir():
                 validate_rel_path(info.filename, allow_dir=True)
                 continue
+            file_count += 1
+            if file_count > MAX_ENTRY_COUNT:
+                raise PackError(f"Archive file count ({file_count}) exceeds {MAX_ENTRY_COUNT}.")
             clean = validate_rel_path(info.filename)
             check_allowed_extension(clean)
             if clean in payload:

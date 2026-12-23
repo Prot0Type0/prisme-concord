@@ -29,9 +29,11 @@ import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassToggle } from '@/components/GlassToggle'
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
+import { notifyError } from '@/lib/notify'
 import type { BypassMode, CoreWarning, InstalledAppInfo, ProfileRecord, VpnState } from '@/lib/types'
 
 interface ProfilesBypassViewProps {
+  isActive?: boolean
   profiles: ProfileRecord[]
   activeProfileId: string | null
   warnings: CoreWarning[]
@@ -84,6 +86,7 @@ function saveDismissedWarnings(map: Record<string, string>): void {
 }
 
 export const ProfilesBypassView = memo(function ProfilesBypassView({
+  isActive = true,
   profiles,
   activeProfileId,
   warnings,
@@ -110,7 +113,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const [appQuery, setAppQuery] = useState('')
   const [appFilter, setAppFilter] = useState<AppFilter>('all')
   const [showSystemApps, setShowSystemApps] = useState(false)
-  const [refreshingId, setRefreshingId] = useState<string | null>(null)
+  const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set())
   const [pendingDelete, setPendingDelete] = useState<ProfileRecord | null>(null)
   const [warningsExpanded, setWarningsExpanded] = useState(false)
   const [dismissedWarnings, setDismissedWarnings] = useState<Record<string, string>>(
@@ -140,9 +143,17 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   bypassPackagesRef.current = bypassPackages
 
   // Freeze sort order while user checks/unchecks apps so rows never jump mid-tap.
-  // Refreshes on view mount, initial app list arrival, filter tab switch, mode switch, or system-apps toggle.
+  // Refreshes on view mount, tab re-entry, initial app list arrival, filter tab switch, mode switch, or system-apps toggle.
   const [sortSnapshot, setSortSnapshot] = useState<Set<string>>(() => new Set(bypassPackages))
   const prevAppsLenRef = useRef(apps.length)
+  const prevActiveRef = useRef(isActive)
+
+  useEffect(() => {
+    if (!prevActiveRef.current && isActive) {
+      setSortSnapshot(new Set(bypassPackagesRef.current))
+    }
+    prevActiveRef.current = isActive
+  }, [isActive])
 
   useEffect(() => {
     if (prevAppsLenRef.current === 0 && apps.length > 0) {
@@ -157,6 +168,9 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
 
   useEffect(() => {
     setVisibleAppCount(APP_PAGE_SIZE)
+    if (appListRef.current) {
+      appListRef.current.scrollTop = 0
+    }
   }, [appQuery, appFilter, bypassMode, showSystemApps])
 
   const bypassSet = useMemo(() => new Set(bypassPackages), [bypassPackages])
@@ -203,7 +217,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     )
     io.observe(sentinel)
     return () => io.disconnect()
-  }, [hasMoreApps, filteredApps.length])
+  }, [hasMoreApps, filteredApps.length, visibleAppCount])
 
   const handleLocalYamlPick = () => {
     if (isNative) {
@@ -257,6 +271,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                 await onImportUrl(subName, subUrl)
                 setSubName('')
                 setSubUrl('')
+              }}
+              onActionError={(err) => {
+                notifyError('URL import failed', {
+                  description: err instanceof Error ? err.message : String(err),
+                })
               }}
             >
               {t('profiles.importUrl')}
@@ -351,7 +370,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           <div className="flex flex-col gap-2.5">
             {profiles.map((prof) => {
               const active = prof.id === activeProfileId
-              const isRefreshing = refreshingId === prof.id
+              const isRefreshing = refreshingIds.has(prof.id)
               return (
                 <div
                   key={prof.id}
@@ -368,8 +387,9 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                   <div className="flex items-start justify-between gap-2">
                     <button
                       type="button"
+                      disabled={isRefreshing}
                       onClick={() => onSelectProfile(prof.id)}
-                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start text-left"
+                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start text-left disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <div className="flex w-full items-center gap-2">
                         <span className="truncate text-sm font-semibold">{prof.name}</span>
@@ -398,11 +418,19 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                         icon={<RefreshCw className={isRefreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
                         disabled={isRefreshing}
                         onClick={async () => {
-                          setRefreshingId(prof.id)
+                          setRefreshingIds((prev) => {
+                            const next = new Set(prev)
+                            next.add(prof.id)
+                            return next
+                          })
                           try {
                             await onRefreshProfile(prof.id)
                           } finally {
-                            setRefreshingId(null)
+                            setRefreshingIds((prev) => {
+                              const next = new Set(prev)
+                              next.delete(prof.id)
+                              return next
+                            })
                           }
                         }}
                       >
@@ -413,7 +441,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                     <GlassPillButton
                       size="sm"
                       icon={<Trash2 className="size-3.5" />}
-                      disabled={profiles.length <= 1}
+                      disabled={profiles.length <= 1 || isRefreshing}
                       onClick={() => setPendingDelete(prof)}
                     >
                       {t('profiles.delete')}
@@ -446,7 +474,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               size="md"
               value={bypassMode}
               onValueChange={(v) => {
-                if (v) onChangeBypassMode(v)
+                if (v) {
+                  setVisibleAppCount(APP_PAGE_SIZE)
+                  if (appListRef.current) appListRef.current.scrollTop = 0
+                  onChangeBypassMode(v)
+                }
               }}
               options={[
                 { value: 'blacklist', label: 'Blacklist' },
@@ -478,7 +510,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             placeholder={t('bypass.searchPlaceholder')}
             start={<Search className="size-4 opacity-60" />}
             value={appQuery}
-            onValueChange={setAppQuery}
+            onValueChange={(nextQuery) => {
+              setVisibleAppCount(APP_PAGE_SIZE)
+              if (appListRef.current) appListRef.current.scrollTop = 0
+              setAppQuery(nextQuery)
+            }}
             clearable
           />
 
@@ -496,7 +532,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                     key={tab.value}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => setAppFilter(tab.value)}
+                    onClick={() => {
+                      setVisibleAppCount(APP_PAGE_SIZE)
+                      if (appListRef.current) appListRef.current.scrollTop = 0
+                      setAppFilter(tab.value)
+                    }}
                     className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border px-3.5 text-xs font-medium transition-colors"
                     style={
                       active
@@ -522,7 +562,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                 label={t('bypass.systemApps')}
                 color={accentHex}
                 checked={showSystemApps}
-                onChange={setShowSystemApps}
+                onChange={(nextShow) => {
+                  setVisibleAppCount(APP_PAGE_SIZE)
+                  if (appListRef.current) appListRef.current.scrollTop = 0
+                  setShowSystemApps(nextShow)
+                }}
               />
             </div>
           </div>

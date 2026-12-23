@@ -1,8 +1,11 @@
 package dev.prisme.concord
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.util.Locale
 
@@ -22,9 +25,12 @@ object GitHubReleaseChecker {
     private const val MAX_NOTES_CHARS = 1_200
     private const val MAX_REDIRECTS = 3
 
+    private val INCOMPATIBLE_ARCH_TOKENS = listOf("x86_64", "x86", "armeabi", "mips")
+
     fun checkLatestRelease(
         currentVersion: String,
         rawGithubRepo: String,
+        localHttpProxyPort: Int = 0,
     ): JSONObject {
         val repo = ExternalUrlValidator.normalizeGithubRepo(rawGithubRepo)
             ?: return JSONObject()
@@ -37,7 +43,7 @@ object GitHubReleaseChecker {
         val releasesUrl = "$repoUrl/releases"
         val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
 
-        val (statusCode, bodyText) = fetchApiJson(apiUrl, currentVersion)
+        val (statusCode, bodyText) = fetchApiJson(apiUrl, currentVersion, localHttpProxyPort)
         if (statusCode == 404) {
             return JSONObject()
                 .put("status", "no_release")
@@ -68,25 +74,10 @@ object GitHubReleaseChecker {
             rawNotes
         }
 
-        val htmlUrl = ExternalUrlValidator.normalizeAllowedUrl(json.optNullableString("html_url"))
+        val htmlUrl = ExternalUrlValidator.normalizeGithubUrl(json.optNullableString("html_url"))
             ?: releasesUrl
 
-        var apkUrl: String? = null
-        val assets = json.optJSONArray("assets")
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val asset = assets.optJSONObject(i) ?: continue
-                val assetName = asset.optNullableString("name")?.lowercase(Locale.US) ?: continue
-                if (!assetName.endsWith(".apk")) continue
-                val candidateUrl = ExternalUrlValidator.normalizeAllowedUrl(
-                    asset.optNullableString("browser_download_url"),
-                )
-                if (candidateUrl != null) {
-                    apkUrl = candidateUrl
-                    if (assetName.contains("arm64")) break
-                }
-            }
-        }
+        val apkUrl = selectPreferredApkUrl(json.optJSONArray("assets"))
 
         val updateAvailable = SemverComparator.isUpdateAvailable(currentVersion, latestVersion)
         return JSONObject()
@@ -100,7 +91,42 @@ object GitHubReleaseChecker {
             .put("apkDownloadUrl", apkUrl ?: JSONObject.NULL)
     }
 
-    private fun fetchApiJson(initialUrl: String, currentVersion: String): Pair<Int, String> {
+    internal fun selectPreferredApkUrl(assets: JSONArray?): String? {
+        if (assets == null) return null
+        var bestRank = Int.MAX_VALUE
+        var bestUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val assetName = asset.optNullableString("name")?.lowercase(Locale.US) ?: continue
+            if (!assetName.endsWith(".apk")) continue
+            if (INCOMPATIBLE_ARCH_TOKENS.any { token -> assetName.contains(token) }) continue
+            val candidateUrl = ExternalUrlValidator.normalizeGithubUrl(
+                asset.optNullableString("browser_download_url"),
+            ) ?: continue
+            val rank = when {
+                assetName.contains("arm64") || assetName.contains("aarch64") -> 0
+                assetName.contains("universal") -> 1
+                else -> 2
+            }
+            if (rank < bestRank) {
+                bestRank = rank
+                bestUrl = candidateUrl
+                if (rank == 0) break
+            }
+        }
+        return bestUrl
+    }
+
+    private fun fetchApiJson(
+        initialUrl: String,
+        currentVersion: String,
+        localHttpProxyPort: Int = 0,
+    ): Pair<Int, String> {
+        val preferredProxy = if (localHttpProxyPort in 1..65535) {
+            Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localHttpProxyPort))
+        } else {
+            Proxy.NO_PROXY
+        }
         var currentUrl = URL(initialUrl)
         var redirects = 0
         while (redirects <= MAX_REDIRECTS) {
@@ -110,17 +136,8 @@ object GitHubReleaseChecker {
                 throw SecurityException("Refusing redirect outside https://api.github.com")
             }
 
-            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = false
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                setRequestProperty("User-Agent", "PrismeConcord/$currentVersion")
-            }
+            val (conn, code) = openApiConnection(currentUrl, currentVersion, preferredProxy)
             try {
-                val code = conn.responseCode
                 if (code in 301..308) {
                     val location = conn.getHeaderField("Location")
                         ?: throw IllegalStateException("GitHub API redirect missing Location header")
@@ -158,5 +175,44 @@ object GitHubReleaseChecker {
             }
         }
         throw IllegalStateException("Too many GitHub API redirects")
+    }
+
+    private fun openApiConnection(
+        target: URL,
+        currentVersion: String,
+        preferredProxy: Proxy,
+    ): Pair<HttpURLConnection, Int> {
+        fun configure(proxy: Proxy): HttpURLConnection {
+            return (target.openConnection(proxy) as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("User-Agent", "PrismeConcord/$currentVersion")
+            }
+        }
+        val firstConn = configure(preferredProxy)
+        try {
+            return firstConn to firstConn.responseCode
+        } catch (ce: java.net.ConnectException) {
+            firstConn.disconnect()
+            // Only fall back to direct when local loopback proxy listener refused connection;
+            // never fail-open on upstream node timeouts or TLS errors while VPN is active.
+            if (preferredProxy === Proxy.NO_PROXY) {
+                throw ce
+            }
+            val directConn = configure(Proxy.NO_PROXY)
+            try {
+                return directConn to directConn.responseCode
+            } catch (t: Throwable) {
+                directConn.disconnect()
+                throw t
+            }
+        } catch (t: Throwable) {
+            firstConn.disconnect()
+            throw t
+        }
     }
 }

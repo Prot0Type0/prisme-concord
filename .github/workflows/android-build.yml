@@ -96,11 +96,16 @@ jobs:
           for so in android/app/src/main/jniLibs/arm64-v8a/libconcord.so android/app/src/main/jniLibs/arm64-v8a/libconcord_tsnet.so; do
             LOADS="$("$LLVM_READELF" -l "$so" | grep -E '^[[:space:]]*LOAD[[:space:]]+')"
             test -n "$LOADS"
-            if echo "$LOADS" | grep -vE '0x4000[[:space:]]*$' >/dev/null; then
-              echo "16 KB ELF alignment check failed for $so" >&2
-              echo "$LOADS" >&2
-              exit 1
-            fi
+            while IFS= read -r line; do
+              ALIGN_HEX="$(echo "$line" | awk '{print $NF}')"
+              [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for $so: $line" >&2; exit 1; }
+              ALIGN_DEC=$((ALIGN_HEX))
+              if [ "$ALIGN_DEC" -le 0 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
+                echo "16 KB ELF alignment check failed for $so (align=$ALIGN_HEX)" >&2
+                echo "$LOADS" >&2
+                exit 1
+              fi
+            done <<< "$LOADS"
           done
 
           test -z "$(git -C third_party/concord status --porcelain)" || {
@@ -120,14 +125,40 @@ jobs:
           mkdir -p ../android/app/src/main/assets/www
           cp -r dist/* ../android/app/src/main/assets/www/
 
+      - name: Fetch and bundle MetaCubeX GeoIP, GeoSite & ASN databases into APK assets
+        run: |
+          python3 scripts/fetch-geodb.py
+          test -s android/app/src/main/assets/geodb/geoip.metadb
+          test -s android/app/src/main/assets/geodb/GeoSite.dat
+          test -s android/app/src/main/assets/geodb/ASN.mmdb
+          test -s android/app/src/main/assets/geodb/manifest.json
+
       - name: Run Android JVM unit tests & build Debug APK
         working-directory: android
         run: ./gradlew testDebugUnitTest assembleDebug
 
-      - name: Verify 16 KB page alignment
+      - name: Verify 16 KB page alignment & libprisme_jni.so ELF alignment
         run: |
           "$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
             android/app/build/outputs/apk/debug/app-debug.apk
+
+          LLVM_READELF="$ANDROID_SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          TMP_JNI="$(mktemp /tmp/libprisme_jni-XXXXXX.so)"
+          trap 'rm -f "$TMP_JNI"' EXIT
+          unzip -p android/app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libprisme_jni.so > "$TMP_JNI"
+          test -s "$TMP_JNI"
+          LOADS="$("$LLVM_READELF" -l "$TMP_JNI" | grep -E '^[[:space:]]*LOAD[[:space:]]+')"
+          test -n "$LOADS"
+          while IFS= read -r line; do
+            ALIGN_HEX="$(echo "$line" | awk '{print $NF}')"
+            [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for libprisme_jni.so: $line" >&2; exit 1; }
+            ALIGN_DEC=$((ALIGN_HEX))
+            if [ "$ALIGN_DEC" -le 0 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
+              echo "16 KB ELF alignment check failed for libprisme_jni.so (align=$ALIGN_HEX)" >&2
+              echo "$LOADS" >&2
+              exit 1
+            fi
+          done <<< "$LOADS"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

@@ -262,4 +262,68 @@ class VpnSettingsStoreTest {
         val (_, clampedHigh) = store.updateSettings(JSONObject().put("testConcurrency", 64))
         assertEquals(32, clampedHigh.testConcurrency)
     }
+
+    @Test
+    fun aiProviderSwitchDoesNotPoisonPersistedSettingsAndTunDnsRejectsNonUnicast() {
+        val settingsDir = tempFolder.newFolder("ai_switch_settings")
+        val secretDir = tempFolder.newFolder("ai_switch_secrets")
+        val store = VpnSettingsStore(settingsDir, secretDir)
+
+        // Configure custom MTU + OpenRouter aggregator model containing '/'.
+        store.updateSettings(
+            JSONObject()
+                .put("mtu", 1420)
+                .put("aiEnabled", true)
+                .put("aiProvider", "openai")
+                .put("aiBaseUrl", "https://openrouter.ai/api/v1")
+                .put("aiModel", "openai/gpt-4o-mini"),
+        )
+
+        // Partial patch switching provider to gemini must clear old baseUrl and incompatible model.
+        val (_, switched) = store.updateSettings(JSONObject().put("aiProvider", "gemini"))
+        assertEquals("gemini", switched.aiProvider)
+        assertEquals("", switched.aiBaseUrl)
+        assertEquals("", switched.aiModel)
+        assertEquals(1420, switched.mtu)
+
+        // Cold-start reload from disk must preserve all settings instead of resetting to defaults.
+        val reloaded = VpnSettingsStore(settingsDir, secretDir).getSettings()
+        assertEquals(1420, reloaded.mtu)
+        assertTrue(reloaded.aiEnabled)
+        assertEquals("gemini", reloaded.aiProvider)
+        assertEquals("", reloaded.aiBaseUrl)
+        assertEquals("", reloaded.aiModel)
+
+        // tunDns must reject unspecified, loopback, multicast, broadcast, and TUN self IP.
+        for (badDns in listOf("0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "172.19.0.1")) {
+            val (_, next) = store.updateSettings(JSONObject().put("tunDns", badDns))
+            assertEquals("Invalid tunDns $badDns must fall back to default", "172.19.0.2", next.tunDns)
+        }
+        val (_, goodDns) = store.updateSettings(JSONObject().put("tunDns", "1.1.1.1"))
+        assertEquals("1.1.1.1", goodDns.tunDns)
+
+        // Switching provider with a non-slash model (e.g. gpt-4o-mini -> deepseek) must also reset aiModel.
+        store.updateSettings(
+            JSONObject()
+                .put("aiProvider", "openai")
+                .put("aiModel", "gpt-4o-mini"),
+        )
+        val (_, toDeepSeek) = store.updateSettings(JSONObject().put("aiProvider", "deepseek"))
+        assertEquals("deepseek", toDeepSeek.aiProvider)
+        assertEquals("", toDeepSeek.aiModel)
+
+        // testUrl must reject SSRF / loopback / metadata / Fake-IP / userinfo / whitespace URLs.
+        val baselineUrl = store.getSettings().testUrl
+        for (badTestUrl in listOf(
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:7890/",
+            "http://198.18.0.1/generate_204",
+            "https://user:pass@www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204\r\nX-Injected: 1",
+            "https://box.tail123.ts.net/generate_204",
+        )) {
+            val (_, next) = store.updateSettings(JSONObject().put("testUrl", badTestUrl))
+            assertEquals("Unsafe testUrl $badTestUrl must be rejected", baselineUrl, next.testUrl)
+        }
+    }
 }

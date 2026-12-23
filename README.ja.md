@@ -158,7 +158,14 @@ New-Item -ItemType Directory -Path android\app\src\main\assets\www -Force | Out-
 Copy-Item web\dist\* android\app\src\main\assets\www\ -Recurse -Force
 ```
 
-#### 4. Debug APK のビルドと 16 KB アライメント検証
+#### 4. 同梱用 GeoDB アセットを `android/app/src/main/assets/geodb/` へ取得
+> **注意：** `android/app/src/main/assets/geodb/` は `.gitignore` 対象です。`fetch-geodb.py` で `geoip.metadb`・`GeoSite.dat`・`ASN.mmdb` を APK に同梱（DEFLATE 圧縮）することで、初回 VPN 接続時のオンラインダウンロード待ちを解消します。
+
+```bash
+python3 scripts/fetch-geodb.py
+```
+
+#### 5. Debug APK のビルドと 16 KB アライメント検証
 ```bash
 cd android
 ./gradlew testDebugUnitTest assembleDebug

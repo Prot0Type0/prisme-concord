@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -31,6 +31,7 @@ import { TailscalePanel } from '@/components/TailscalePanel'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
+import { notifyError } from '@/lib/notify'
 import type {
   ComposeOp,
   ComposePatchEntry,
@@ -53,6 +54,7 @@ import type {
 } from '@/lib/types'
 
 interface NetworkViewProps {
+  isActive?: boolean
   connections: ConnectionInfo[]
   rules: RuleEntry[]
   modules: MitmModuleStatus[]
@@ -64,7 +66,7 @@ interface NetworkViewProps {
   bypassDirty: boolean
   accentHex: string
   isNative: boolean
-  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => void
+  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => boolean | Promise<boolean> | void
   onRefreshVpnSettings: () => void
   onRefreshStats: () => void
   onRestartVpn: () => Promise<void>
@@ -118,6 +120,7 @@ const COMPOSE_RECIPES: Array<{
 const COMPOSE_OPS: ComposeOp[] = ['replace', 'merge', 'delete', 'fill', 'prepend', 'append']
 
 export const NetworkView = memo(function NetworkView({
+  isActive = true,
   connections,
   rules,
   modules,
@@ -180,27 +183,50 @@ export const NetworkView = memo(function NetworkView({
   const [dnsQtype, setDnsQtype] = useState('A')
   const [dnsResult, setDnsResult] = useState<DnsQueryResult | null>(null)
 
-  // Load MITM state lazily only when Modules tab is open
-  useEffect(() => {
-    if (subTab !== 'modules') return
-    void concordRpc.getMitmCertificate().then(setMitmCert).catch(() => {})
-    void concordRpc.queryMitmExchanges(captureFilter, 24).then(setMitmCapture).catch(() => {})
-  }, [subTab, captureFilter])
+  const captureSeqRef = useRef(0)
+  const [captureRefreshSeq, setCaptureRefreshSeq] = useState(0)
 
-  // Subscribe to log.watch & dns.watch ONLY while Logs & DNS tab is active (saves :vpn RAM!)
+  // Load MITM CA certificate lazily only when visible and Modules sub-tab is open
   useEffect(() => {
-    if (subTab !== 'logs' || logsPaused) return
+    if (!isActive || subTab !== 'modules') return
+    let cancelled = false
+    void concordRpc
+      .getMitmCertificate()
+      .then((cert) => {
+        if (!cancelled) setMitmCert(cert)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [isActive, subTab])
+
+  // Query live MITM exchanges with sequence guard to prevent out-of-order keystroke overwrites
+  useEffect(() => {
+    if (!isActive || subTab !== 'modules') return
+    const seq = ++captureSeqRef.current
+    void concordRpc
+      .queryMitmExchanges(captureFilter, 24)
+      .then((res) => {
+        if (seq === captureSeqRef.current) setMitmCapture(res)
+      })
+      .catch(() => {})
+  }, [isActive, subTab, captureFilter, captureRefreshSeq])
+
+  // Subscribe to log.watch & dns.watch ONLY while visible and Logs & DNS tab is active (saves :vpn RAM!)
+  useEffect(() => {
+    if (!isActive || subTab !== 'logs' || logsPaused) return
     const unsubLogs = concordRpc.subscribeLogs(logLevel, (batch) => {
-      setLogs((prev) => [...batch.reverse(), ...prev].slice(0, 120))
+      setLogs((prev) => [...[...batch].reverse(), ...prev].slice(0, 120))
     })
     const unsubDns = concordRpc.subscribeDns((batch) => {
-      setDnsEntries((prev) => [...batch.reverse(), ...prev].slice(0, 60))
+      setDnsEntries((prev) => [...[...batch].reverse(), ...prev].slice(0, 60))
     })
     return () => {
       unsubLogs()
       unsubDns()
     }
-  }, [subTab, logLevel, logsPaused])
+  }, [isActive, subTab, logLevel, logsPaused])
 
   const filteredConnections = useMemo(() => {
     const q = connQuery.trim().toLowerCase()
@@ -221,6 +247,12 @@ export const NetworkView = memo(function NetworkView({
     const set = new Set(rules.map((r) => r.type))
     return ['all', ...Array.from(set)]
   }, [rules])
+
+  useEffect(() => {
+    if (ruleType !== 'all' && !ruleTypes.includes(ruleType)) {
+      setRuleType('all')
+    }
+  }, [ruleType, ruleTypes])
 
   const filteredRules = useMemo(() => {
     const q = ruleQuery.trim().toLowerCase()
@@ -247,8 +279,13 @@ export const NetworkView = memo(function NetworkView({
   const handleAddPatchEntry = () => {
     setPatchError(null)
     const cleanPath = newPath.trim()
-    if (!cleanPath.startsWith('/')) {
-      setPatchError('RFC 6901 JSON Pointer must start with "/" (e.g. /dns/enhanced-mode).')
+    const allowsRootPointer = newOp === 'merge' && cleanPath === ''
+    if (!allowsRootPointer && !cleanPath.startsWith('/')) {
+      setPatchError(
+        newOp === 'merge'
+          ? 'RFC 6901 JSON Pointer must start with "/" or be empty "" for root merge.'
+          : 'RFC 6901 JSON Pointer must start with "/" (e.g. /dns/enhanced-mode).'
+      )
       return
     }
     if (newOp === 'delete' || newOp === 'fill') {
@@ -263,6 +300,13 @@ export const NetworkView = memo(function NetworkView({
     }
     if ((newOp === 'prepend' || newOp === 'append') && !Array.isArray(parsed)) {
       setPatchError(`"${newOp}" requires a JSON array value (e.g. ["DOMAIN,example.com,DIRECT"]).`)
+      return
+    }
+    if (
+      newOp === 'merge' &&
+      (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+    ) {
+      setPatchError('"merge" requires a JSON object value (e.g. {"ipv6":false}).')
       return
     }
     setCustomPatches((prev) => [...prev, { op: newOp, path: cleanPath, value: parsed }])
@@ -320,6 +364,7 @@ export const NetworkView = memo(function NetworkView({
       {/* 0. Tailscale / Concord Mesh (`mesh.*`, RPC_CONTRACT §4.9) */}
       {subTab === 'tailscale' && (
         <TailscalePanel
+          isActive={isActive}
           vpnState={vpnState}
           vpnSettings={vpnSettings}
           stats={stats}
@@ -471,29 +516,35 @@ export const NetworkView = memo(function NetworkView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2 min-[720px]:grid-cols-2">
-            {filteredRules.map((rule, idx) => (
-              <div
-                key={`${rule.type}-${rule.payload}-${idx}`}
-                className="bento-subpanel flex items-center justify-between gap-3 rounded-2xl px-3.5 py-3"
-              >
-                <div className="min-w-0">
-                  <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-white/[0.08]">
-                    {rule.type}
-                  </span>
-                  <p className="mt-1 truncate font-mono text-xs">
-                    {rule.payload || t('rules.fallback')}
-                  </p>
-                </div>
-                <span
-                  className="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold"
-                  style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+          {filteredRules.length === 0 ? (
+            <div className="bento-subpanel rounded-2xl p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
+              {t('rules.empty')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 min-[720px]:grid-cols-2">
+              {filteredRules.map((rule, idx) => (
+                <div
+                  key={`${rule.type}-${rule.payload}-${idx}`}
+                  className="bento-subpanel flex items-center justify-between gap-3 rounded-2xl px-3.5 py-3"
                 >
-                  {rule.target}
-                </span>
-              </div>
-            ))}
-          </div>
+                  <div className="min-w-0">
+                    <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-white/[0.08]">
+                      {rule.type}
+                    </span>
+                    <p className="mt-1 truncate font-mono text-xs">
+                      {rule.payload || t('rules.fallback')}
+                    </p>
+                  </div>
+                  <span
+                    className="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold"
+                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                  >
+                    {rule.target}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -595,8 +646,14 @@ export const NetworkView = memo(function NetworkView({
                 <GlassPillButton
                   size="sm"
                   onClick={async () => {
-                    const view = await concordRpc.readMitmModule(moduleSnippet)
-                    setModulePreview(view)
+                    try {
+                      const view = await concordRpc.readMitmModule(moduleSnippet)
+                      setModulePreview(view)
+                    } catch (err) {
+                      notifyError('Module inspect failed', {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }
                   }}
                 >
                   {t('mitm.inspectBtn')}
@@ -676,6 +733,11 @@ export const NetworkView = memo(function NetworkView({
                     const cert = await concordRpc.generateMitmCertificate()
                     setMitmCert(cert)
                   }}
+                  onActionError={(err) => {
+                    notifyError('CA generation failed', {
+                      description: err instanceof Error ? err.message : String(err),
+                    })
+                  }}
                 >
                   {t('mitm.caGenerate')}
                 </GlassActionButton>
@@ -706,9 +768,19 @@ export const NetworkView = memo(function NetworkView({
             <section className="bento-panel flex flex-col gap-3 rounded-[26px] p-5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">{t('mitm.captureTitle')}</h2>
-                <span className="font-mono text-[11px] text-[var(--prisme-ink-muted)]">
-                  {mitmCapture ? `${mitmCapture.matched} / ${mitmCapture.held}` : '0'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                    {mitmCapture ? `${mitmCapture.matched} / ${mitmCapture.held}` : '0'}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={t('mitm.refresh')}
+                    onClick={() => setCaptureRefreshSeq((n) => n + 1)}
+                    className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                  >
+                    <RefreshCw className="size-3.5" />
+                  </button>
+                </div>
               </div>
               <GlassField
                 size="md"
@@ -768,8 +840,14 @@ export const NetworkView = memo(function NetworkView({
                   size="md"
                   disabled={!scriptName.trim()}
                   onClick={async () => {
-                    const out = await concordRpc.runMitmScript(scriptName.trim())
-                    setScriptOutput(out)
+                    try {
+                      const out = await concordRpc.runMitmScript(scriptName.trim())
+                      setScriptOutput(out)
+                    } catch (err) {
+                      notifyError('Script run failed', {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }
                   }}
                 >
                   {t('mitm.scriptRun')}
@@ -1075,6 +1153,11 @@ export const NetworkView = memo(function NetworkView({
                   onAction={async () => {
                     const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
                     setDnsResult(res)
+                  }}
+                  onActionError={(err) => {
+                    notifyError('DNS query failed', {
+                      description: err instanceof Error ? err.message : String(err),
+                    })
                   }}
                 >
                   {t('dns.resolve')}

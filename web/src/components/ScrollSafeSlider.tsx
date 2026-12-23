@@ -111,6 +111,10 @@ export function ScrollSafeSlider({
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const st = dragRef.current
     if (!st || st.pointerId !== e.pointerId) return
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      endDrag(e)
+      return
+    }
     if (st.lock === 'vertical') return
 
     const dx = e.clientX - st.startX
@@ -222,6 +226,7 @@ export function ScrollSafeSlider({
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
           className="relative flex h-11 min-w-0 flex-1 touch-pan-y items-center select-none"
         >
           <div className="relative h-2 w-full overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.12]">
@@ -238,9 +243,22 @@ export function ScrollSafeSlider({
               e.stopPropagation()
               handlePointerDown(e, true)
             }}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
+            onPointerMove={(e) => {
+              e.stopPropagation()
+              handlePointerMove(e)
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation()
+              endDrag(e)
+            }}
+            onPointerCancel={(e) => {
+              e.stopPropagation()
+              endDrag(e)
+            }}
+            onLostPointerCapture={(e) => {
+              e.stopPropagation()
+              endDrag(e)
+            }}
             style={{
               left: `calc(${pct}% - 15px)`,
               borderColor: color,

@@ -64,22 +64,51 @@ export const DEFAULT_OPTICAL_PREFS: OpticalPreferences = {
   reducedEffects: false,
 }
 
+export function sanitizeOpticalPrefs(
+  raw: Partial<OpticalPreferences> | null | undefined,
+  base: OpticalPreferences = DEFAULT_OPTICAL_PREFS
+): OpticalPreferences {
+  const themeMode: ThemeMode =
+    raw?.themeMode === 'light' || raw?.themeMode === 'dark' || raw?.themeMode === 'system'
+      ? raw.themeMode
+      : base.themeMode
+  const accentId =
+    typeof raw?.accentId === 'string' && ACCENT_PRESETS.some((p) => p.id === raw.accentId)
+      ? raw.accentId
+      : base.accentId
+  const glassTint =
+    typeof raw?.glassTint === 'number' && Number.isFinite(raw.glassTint)
+      ? Math.max(0, Math.min(100, raw.glassTint))
+      : base.glassTint
+  const glassBlur =
+    typeof raw?.glassBlur === 'number' && Number.isFinite(raw.glassBlur)
+      ? Math.max(0, Math.min(12, raw.glassBlur))
+      : base.glassBlur
+  const backdropIntensity =
+    typeof raw?.backdropIntensity === 'number' && Number.isFinite(raw.backdropIntensity)
+      ? Math.max(0, Math.min(100, raw.backdropIntensity))
+      : base.backdropIntensity
+  const reducedEffects =
+    typeof raw?.reducedEffects === 'boolean' ? raw.reducedEffects : base.reducedEffects
+  return {
+    themeMode,
+    accentId,
+    glassTint,
+    glassBlur,
+    backdropIntensity,
+    reducedEffects,
+  }
+}
+
 export function loadOpticalPrefs(): OpticalPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY)
     const themeRaw = localStorage.getItem(THEME_KEY) as ThemeMode | null
     const parsed = raw ? (JSON.parse(raw) as Partial<OpticalPreferences>) : {}
-    return {
-      themeMode: themeRaw ?? parsed.themeMode ?? DEFAULT_OPTICAL_PREFS.themeMode,
-      accentId: parsed.accentId ?? DEFAULT_OPTICAL_PREFS.accentId,
-      glassTint: typeof parsed.glassTint === 'number' ? parsed.glassTint : DEFAULT_OPTICAL_PREFS.glassTint,
-      glassBlur: typeof parsed.glassBlur === 'number' ? parsed.glassBlur : DEFAULT_OPTICAL_PREFS.glassBlur,
-      backdropIntensity:
-        typeof parsed.backdropIntensity === 'number'
-          ? parsed.backdropIntensity
-          : DEFAULT_OPTICAL_PREFS.backdropIntensity,
-      reducedEffects: Boolean(parsed.reducedEffects),
-    }
+    return sanitizeOpticalPrefs({
+      ...parsed,
+      themeMode: themeRaw ?? parsed.themeMode,
+    })
   } catch {
     return { ...DEFAULT_OPTICAL_PREFS }
   }

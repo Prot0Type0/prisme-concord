@@ -186,6 +186,7 @@ export interface BridgeInfo {
   vpnState: VpnState
   vpnError?: string | null
   activeProfileId?: string | null
+  ipcGeneration?: number
   safeTop?: number
   safeBottom?: number
 }
@@ -647,6 +648,7 @@ export interface Live2dLayerSpec {
 
 export interface Live2dVariantOverride {
   file?: string
+  src?: string
   uv?: [number, number, number, number]
   texW?: number
   texH?: number
@@ -797,6 +799,9 @@ export interface NativePrismeBridge {
   setAiApiKey?: (reqId: string, key: string) => void
   aiCompanionChatAsync?: (reqId: string, payloadJson: string) => void
   listAiModelsAsync?: (reqId: string) => void
+  // v7 Bridge Contract: Native preferences JSON export & async settings apply
+  exportPreferencesJson?: (jsonText: string) => string
+  updateVpnSettingsAsync?: (reqId: string, partialJson: string) => void
 }
 
 declare global {

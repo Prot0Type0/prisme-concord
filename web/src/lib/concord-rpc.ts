@@ -1,4 +1,5 @@
-import { DEFAULT_VPN_SETTINGS, DemoConcordEngine } from './demo-engine'
+import { DEFAULT_VPN_SETTINGS, DemoConcordEngine, sanitizeVpnSettingsPatch } from './demo-engine'
+export { sanitizeVpnSettingsPatch }
 import type {
   AiChatRequest,
   AiChatResponse,
@@ -45,13 +46,25 @@ import type {
   VpnStatus,
 } from './types'
 
+export const OUTBOUND_IP_PROBE_URLS: readonly string[] = [
+  'https://api.ip.sb/geoip',
+  'https://ipwho.is/',
+  'https://ipapi.co/json/',
+  'https://ipinfo.io/json',
+  'https://api.myip.la/en?json',
+  'https://1.1.1.1/cdn-cgi/trace',
+]
+
 interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: number
   method: string
   params: unknown
+  timeoutMs: number
   retriedHello?: boolean
+  onRetryId?: (newId: number) => void
+  isCancelled?: () => boolean
 }
 
 interface StreamSub {
@@ -62,6 +75,12 @@ interface StreamSub {
   onEvent: (events: unknown[]) => void
   onResync?: () => void
   active: boolean
+}
+
+interface SubscribeStreamOptions {
+  onError?: (err: Error) => void
+  autoRestart?: boolean
+  openTimeoutMs?: number
 }
 
 interface PendingBridgeCall {
@@ -115,7 +134,7 @@ export function validateExternalUrl(
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
     return { ok: false, error: 'Only HTTPS URLs without credentials are allowed.' }
   }
-  const host = parsed.hostname.toLowerCase()
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
   const port = effectivePort(parsed)
   if ((host === 'github.com' || host === 'objects.githubusercontent.com') && port === '443') {
     return { ok: true, kind: 'github', host: parsed.host, normalizedUrl: parsed.toString() }
@@ -131,7 +150,7 @@ export function validateExternalUrl(
         ctrl.protocol === 'https:' &&
         !ctrl.username &&
         !ctrl.password &&
-        ctrl.hostname.toLowerCase() === host &&
+        ctrl.hostname.toLowerCase().replace(/\.+$/, '') === host &&
         effectivePort(ctrl) === port
       ) {
         return { ok: true, kind: 'tailscale-custom', host: parsed.host, normalizedUrl: parsed.toString() }
@@ -169,6 +188,37 @@ export function sanitizeVpnSettingsForExport(
   return clean as Omit<VpnSettings, 'tailscaleHasAuthKey' | 'aiHasApiKey'>
 }
 
+function isBlockedMetadataOrLinkLocalHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host) return true
+  if (
+    host === 'metadata' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.metadata.google.internal') ||
+    host === 'fd00:ec2::254' ||
+    host === '0.0.0.0' ||
+    host === '::'
+  ) {
+    return true
+  }
+  if (/^169\.254\./.test(host) || /^198\.1[89]\./.test(host)) {
+    return true
+  }
+  // WHATWG URL normalizes IPv4-mapped IPv6 to hex (e.g. [::ffff:169.254.169.254] -> ::ffff:a9fe:a9fe)
+  if (
+    /^::ffff:a9fe:[0-9a-f]{1,4}$/.test(host) ||
+    /^::ffff:0:a9fe:[0-9a-f]{1,4}$/.test(host) ||
+    /^::a9fe:[0-9a-f]{1,4}$/.test(host) ||
+    /^64:ff9b::a9fe:[0-9a-f]{1,4}$/.test(host) ||
+    /^::ffff:169\.254\./.test(host) ||
+    /^::ffff:c61[23]:[0-9a-f]{1,4}$/.test(host) ||
+    /^fe[89ab][0-9a-f]:/.test(host)
+  ) {
+    return true
+  }
+  return false
+}
+
 export function validateAiBaseUrl(rawUrl: string): { ok: boolean; error?: string } {
   const trimmed = rawUrl.trim()
   if (!trimmed) return { ok: true }
@@ -184,9 +234,9 @@ export function validateAiBaseUrl(rawUrl: string): { ok: boolean; error?: string
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'AI Base URL must not contain credentials.' }
   }
-  const host = parsed.hostname.toLowerCase()
-  if (host === '169.254.169.254' || host === '[::ffff:169.254.169.254]' || host === '::ffff:169.254.169.254') {
-    return { ok: false, error: 'Metadata IP endpoints are blocked.' }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (isBlockedMetadataOrLinkLocalHost(host)) {
+    return { ok: false, error: 'Metadata or link-local IP endpoints are blocked.' }
   }
   if (parsed.protocol === 'https:') {
     return { ok: true }
@@ -200,21 +250,41 @@ export function validateAiBaseUrl(rawUrl: string): { ok: boolean; error?: string
   }
 }
 
+function parseBridgeError(raw: string): Error {
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; message?: string }
+    return new Error(parsed.error || parsed.message || raw)
+  } catch {
+    return new Error(raw)
+  }
+}
+
 export class ConcordRpcClient {
-  private readonly demo = new DemoConcordEngine()
+  private _demo: DemoConcordEngine | null = null
   private nextRpcId = 100
   private nextBridgeReq = 1
   private pendingRpc = new Map<string, PendingRpc>()
   private pendingBridge = new Map<string, PendingBridgeCall>()
   private streamsBySub = new Map<number, StreamSub>()
-  private activeStreamRestarters = new Set<() => void>()
+  private activeStreamRestarters = new Set<(sendCancel: boolean) => void>()
   private vpnListeners = new Set<(status: VpnStatus) => void>()
   private reconnectListeners = new Set<() => void>()
+  private lastVpnStatus: VpnStatus | null = null
+  private hasPushedVpnState = false
+  private lastHandledGeneration = 0
+  private pendingReconnectBeforeListener = false
   private helloPromise: Promise<void> | null = null
   private initializedWindowHooks = false
 
   constructor() {
     this.installWindowHooks()
+  }
+
+  private get demo(): DemoConcordEngine {
+    if (!this._demo) {
+      this._demo = new DemoConcordEngine()
+    }
+    return this._demo
   }
 
   get isNative(): boolean {
@@ -241,8 +311,24 @@ export class ConcordRpcClient {
           if (msg.error && typeof msg.error === 'object') {
             const errObj = msg.error as { message?: string; data?: { state?: string; kind?: string } }
             if (errObj.data?.state === 'hello_required' && !pending.retriedHello) {
+              if (pending.isCancelled?.()) {
+                pending.reject(new Error('Request cancelled'))
+                return
+              }
               this.ensureHello()
-                .then(() => this.rpcRaw(pending.method, pending.params, true))
+                .then(() => {
+                  if (pending.isCancelled?.()) {
+                    throw new Error('Request cancelled')
+                  }
+                  return this.rpcRaw(
+                    pending.method,
+                    pending.params,
+                    true,
+                    pending.timeoutMs,
+                    pending.onRetryId,
+                    pending.isCancelled
+                  )
+                })
                 .then(pending.resolve, pending.reject)
               return
             }
@@ -265,6 +351,8 @@ export class ConcordRpcClient {
           activeProfileId: parsed.activeProfileId ?? null,
           uptimeSec: typeof parsed.uptimeSec === 'number' ? parsed.uptimeSec : 0,
         }
+        this.lastVpnStatus = normalized
+        this.hasPushedVpnState = true
         for (const fn of this.vpnListeners) fn(normalized)
       } catch (err) {
         console.warn('[prisme-concord] failed to parse VPN state:', err)
@@ -303,17 +391,33 @@ export class ConcordRpcClient {
 
     window.__prismeIpcReconnected = (infoJson?: string) => {
       let shouldResubscribe = true
+      let generation: number | null = null
       if (infoJson && infoJson.trim().startsWith('{')) {
         try {
-          const parsed = JSON.parse(infoJson) as { ready?: boolean; reconnected?: boolean }
+          const parsed = JSON.parse(infoJson) as {
+            ready?: boolean
+            reconnected?: boolean
+            generation?: number
+          }
           if (parsed.ready === false || parsed.reconnected === false) {
             shouldResubscribe = false
+          }
+          if (
+            typeof parsed.generation === 'number' &&
+            Number.isFinite(parsed.generation) &&
+            parsed.generation > 0
+          ) {
+            generation = parsed.generation
           }
         } catch {
           // Treat plain string trigger as reconnect
         }
       }
       if (!shouldResubscribe) return
+      if (generation !== null) {
+        if (generation <= this.lastHandledGeneration) return
+        this.lastHandledGeneration = generation
+      }
       this.handleIpcReconnect()
     }
   }
@@ -321,16 +425,44 @@ export class ConcordRpcClient {
   private handleIpcReconnect(): void {
     this.helloPromise = null
     this.streamsBySub.clear()
-    for (const restart of this.activeStreamRestarters) {
-      restart()
+
+    // Drain all in-flight RPCs tied to the previous WebRpcSession so callers never hang 20s-120s.
+    const stalePending = Array.from(this.pendingRpc.values())
+    this.pendingRpc.clear()
+    for (const p of stalePending) {
+      window.clearTimeout(p.timer)
     }
-    for (const fn of this.reconnectListeners) {
+
+    // Restart active persistent streams on the new session (do not send $/cancel for old-session reqIds).
+    for (const restart of Array.from(this.activeStreamRestarters)) {
+      restart(false)
+    }
+
+    const reconnectErr = new Error('IPC reconnected')
+    for (const p of stalePending) {
+      p.reject(reconnectErr)
+    }
+
+    if (this.reconnectListeners.size === 0) {
+      this.pendingReconnectBeforeListener = true
+      return
+    }
+    this.pendingReconnectBeforeListener = false
+    for (const fn of Array.from(this.reconnectListeners)) {
       fn()
     }
   }
 
   onIpcReconnected(listener: () => void): () => void {
     this.reconnectListeners.add(listener)
+    if (this.pendingReconnectBeforeListener) {
+      this.pendingReconnectBeforeListener = false
+      queueMicrotask(() => {
+        if (this.reconnectListeners.has(listener)) {
+          listener()
+        }
+      })
+    }
     return () => this.reconnectListeners.delete(listener)
   }
 
@@ -347,52 +479,73 @@ export class ConcordRpcClient {
     }
 
     const batch = Array.isArray(params.data) ? params.data : []
-    if (batch.length > 0) {
-      stream.onEvent(batch)
-    }
+    if (batch.length === 0) return
 
-    // Replenish Concord stream credit (`$/credit` uses `{ sub, n }`) so Pump never stalls.
-    this.sendRawFrame({
-      jsonrpc: '2.0',
-      method: '$/credit',
-      params: { sub: subId, n: 1 },
-    })
+    try {
+      stream.onEvent(batch)
+    } finally {
+      // Replenish Concord stream credit (`$/credit` uses `{ sub, n }`) only while stream stays active.
+      if (stream.active) {
+        this.sendRawFrame({
+          jsonrpc: '2.0',
+          method: '$/credit',
+          params: { sub: subId, n: 1 },
+        })
+      }
+    }
   }
 
-  private sendRawFrame(payload: Record<string, unknown>): void {
+  private sendRawFrame(payload: Record<string, unknown>): string {
     const bridge = window.PrismeConcordBridge
-    if (!bridge?.sendRpc) return
-    bridge.sendRpc(JSON.stringify(payload))
+    if (!bridge?.sendRpc) return 'Native bridge unavailable'
+    return bridge.sendRpc(JSON.stringify(payload)) || ''
   }
 
   private ensureHello(): Promise<void> {
     if (this.helloPromise) return this.helloPromise
-    this.helloPromise = this.rpcRaw(
+    const p = this.rpcRaw(
       'core.hello',
       {
         protocol: { min: 1, max: 1 },
-        client: { name: 'prisme-concord', version: '0.2.9' },
+        client: { name: 'prisme-concord', version: '0.2.10' },
       },
-      true
+      true,
+      10_000
     )
       .then(() => undefined)
       .finally(() => {
-        this.helloPromise = null
+        if (this.helloPromise === p) {
+          this.helloPromise = null
+        }
       })
-    return this.helloPromise
+    this.helloPromise = p
+    return p
   }
 
-  private rpcRaw<T>(method: string, params: unknown = {}, retriedHello = false, timeoutMs = 20_000): Promise<T> {
+  private rpcRaw<T>(
+    method: string,
+    params: unknown = {},
+    retriedHello = false,
+    timeoutMs = 20_000,
+    onRetryId?: (newId: number) => void,
+    isCancelled?: () => boolean
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const bridge = window.PrismeConcordBridge
       if (!bridge?.sendRpc) {
         reject(new Error('Native bridge unavailable'))
         return
       }
+      if (isCancelled?.()) {
+        reject(new Error('Request cancelled'))
+        return
+      }
       const id = this.nextRpcId++
+      onRetryId?.(id)
       const idKey = String(id)
       const timer = window.setTimeout(() => {
         if (this.pendingRpc.delete(idKey)) {
+          this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id } })
           reject(new Error(`RPC timeout: ${method}`))
         }
       }, timeoutMs)
@@ -402,7 +555,10 @@ export class ConcordRpcClient {
         timer,
         method,
         params,
+        timeoutMs,
         retriedHello,
+        onRetryId,
+        isCancelled,
       })
       const syncErr = bridge.sendRpc(
         JSON.stringify({
@@ -415,12 +571,7 @@ export class ConcordRpcClient {
       if (syncErr && syncErr.trim().length > 0) {
         this.pendingRpc.delete(idKey)
         window.clearTimeout(timer)
-        try {
-          const parsed = JSON.parse(syncErr) as { error?: string; message?: string }
-          reject(new Error(parsed.error || parsed.message || syncErr))
-        } catch {
-          reject(new Error(syncErr))
-        }
+        reject(parseBridgeError(syncErr))
       }
     })
   }
@@ -452,13 +603,70 @@ export class ConcordRpcClient {
     method: string,
     params: Record<string, unknown>,
     onSnapshot: (snapshot: TSnapshot) => void,
-    onEvents: (events: TEvent[]) => void
+    onEvents: (events: TEvent[]) => void,
+    options?: SubscribeStreamOptions
   ): () => void {
+    const autoRestart = options?.autoRestart !== false
+    const openTimeoutMs = options?.openTimeoutMs ?? 15_000
     let closed = false
     let currentSub: StreamSub | null = null
+    let currentPendingKey: string | null = null
+    let retryTimer: number | null = null
+    let retryAttempt = 0
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+    }
+
+    const scheduleAutoRetry = () => {
+      if (closed || !autoRestart) return
+      clearRetryTimer()
+      const delayMs = Math.min(8_000, 1_500 * Math.pow(2, retryAttempt))
+      retryAttempt = Math.min(retryAttempt + 1, 4)
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null
+        if (!closed) {
+          start()
+        }
+      }, delayMs)
+    }
+
+    const clearPendingOpen = () => {
+      if (!currentPendingKey) return
+      const pending = this.pendingRpc.get(currentPendingKey)
+      if (pending) {
+        this.pendingRpc.delete(currentPendingKey)
+        window.clearTimeout(pending.timer)
+      }
+      currentPendingKey = null
+    }
+
+    const failNonRestarting = (err: Error, sendCancel = true) => {
+      if (closed) return
+      closed = true
+      clearRetryTimer()
+      clearPendingOpen()
+      this.activeStreamRestarters.delete(restart)
+      if (currentSub) {
+        const prev = currentSub
+        prev.active = false
+        if (prev.subId != null) {
+          this.streamsBySub.delete(prev.subId)
+        }
+        if (sendCancel) {
+          this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: prev.reqId } })
+        }
+      }
+      options?.onError?.(err)
+    }
 
     const start = () => {
       if (closed) return
+      clearRetryTimer()
+      clearPendingOpen()
       const reqId = this.nextRpcId++
       const idKey = String(reqId)
       const stream: StreamSub = {
@@ -468,60 +676,135 @@ export class ConcordRpcClient {
         params,
         onEvent: (events) => onEvents(events as TEvent[]),
         onResync: () => {
-          if (currentSub?.subId != null) {
-            this.streamsBySub.delete(currentSub.subId)
+          if (closed) return
+          if (!autoRestart) {
+            failNonRestarting(new Error(`Stream resynced: ${method}`), true)
+            return
           }
-          start()
+          restart(true)
         },
         active: true,
       }
       currentSub = stream
+      currentPendingKey = idKey
 
       const timer = window.setTimeout(() => {
-        this.pendingRpc.delete(idKey)
-      }, 15_000)
+        if (this.pendingRpc.delete(idKey)) {
+          if (currentPendingKey === idKey) currentPendingKey = null
+          if (!closed && stream.active && currentSub === stream) {
+            stream.active = false
+            this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: stream.reqId } })
+            const err = new Error(`Stream open timeout: ${method}`)
+            if (!autoRestart) {
+              failNonRestarting(err, false)
+            } else {
+              options?.onError?.(err)
+              scheduleAutoRetry()
+            }
+          }
+        }
+      }, openTimeoutMs)
 
       const streamParams = { credit: 4, ...params }
 
       this.pendingRpc.set(idKey, {
         resolve: (res) => {
-          if (closed) {
-            this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: reqId } })
+          if (currentPendingKey === String(stream.reqId) || currentPendingKey === idKey) {
+            currentPendingKey = null
+          }
+          if (closed || !stream.active || currentSub !== stream) {
+            this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: stream.reqId } })
             return
           }
           const result = res as { sub?: number; snapshot?: TSnapshot } | undefined
           if (result && typeof result.sub === 'number') {
+            retryAttempt = 0
             stream.subId = result.sub
             this.streamsBySub.set(result.sub, stream)
             if (result.snapshot !== undefined) {
               onSnapshot(result.snapshot)
             }
+          } else if (!autoRestart) {
+            failNonRestarting(new Error(`Invalid stream acknowledgement: ${method}`), true)
+          } else {
+            stream.active = false
+            scheduleAutoRetry()
           }
         },
         reject: (err) => {
+          if (currentPendingKey === String(stream.reqId) || currentPendingKey === idKey) {
+            currentPendingKey = null
+          }
+          if (closed || !stream.active || currentSub !== stream) return
+          stream.active = false
           console.warn(`[prisme-concord] stream ${method} error:`, err.message)
+          if (!autoRestart) {
+            failNonRestarting(err, false)
+          } else {
+            options?.onError?.(err)
+            if (err.message !== 'IPC reconnected') {
+              scheduleAutoRetry()
+            }
+          }
         },
         timer,
         method,
         params: streamParams,
+        timeoutMs: openTimeoutMs,
+        isCancelled: () => closed || !stream.active || currentSub !== stream,
+        onRetryId: (newId) => {
+          stream.reqId = newId
+          if (!closed && stream.active && currentSub === stream) {
+            currentPendingKey = String(newId)
+          }
+        },
       })
 
-      this.sendRawFrame({
+      const syncErr = this.sendRawFrame({
         jsonrpc: '2.0',
         id: reqId,
         method,
         params: streamParams,
       })
-    }
-
-    const restart = () => {
-      if (closed) return
-      if (currentSub) {
-        currentSub.active = false
-        if (currentSub.subId != null) {
-          this.streamsBySub.delete(currentSub.subId)
+      if (syncErr && syncErr.trim().length > 0) {
+        this.pendingRpc.delete(idKey)
+        window.clearTimeout(timer)
+        if (currentPendingKey === idKey) currentPendingKey = null
+        stream.active = false
+        const err = parseBridgeError(syncErr)
+        console.warn(`[prisme-concord] stream ${method} sync send error:`, err.message)
+        if (!autoRestart) {
+          failNonRestarting(err, false)
+        } else {
+          options?.onError?.(err)
+          scheduleAutoRetry()
         }
       }
+    }
+
+    const restart = (sendCancel = false) => {
+      if (closed) return
+      clearRetryTimer()
+      clearPendingOpen()
+      if (currentSub) {
+        const prev = currentSub
+        prev.active = false
+        if (prev.subId != null) {
+          this.streamsBySub.delete(prev.subId)
+        }
+        if (sendCancel) {
+          this.sendRawFrame({
+            jsonrpc: '2.0',
+            method: '$/cancel',
+            params: { id: prev.reqId },
+          })
+        }
+      }
+      if (!autoRestart) {
+        failNonRestarting(new Error('IPC reconnected'), false)
+        return
+      }
+      retryAttempt = 0
       start()
     }
 
@@ -530,16 +813,19 @@ export class ConcordRpcClient {
 
     return () => {
       closed = true
+      clearRetryTimer()
+      clearPendingOpen()
       this.activeStreamRestarters.delete(restart)
       if (currentSub) {
-        currentSub.active = false
-        if (currentSub.subId != null) {
-          this.streamsBySub.delete(currentSub.subId)
+        const prev = currentSub
+        prev.active = false
+        if (prev.subId != null) {
+          this.streamsBySub.delete(prev.subId)
         }
         this.sendRawFrame({
           jsonrpc: '2.0',
           method: '$/cancel',
-          params: { id: currentSub.reqId },
+          params: { id: prev.reqId },
         })
       }
     }
@@ -550,6 +836,13 @@ export class ConcordRpcClient {
     if (bridge?.getBridgeInfo) {
       try {
         const parsed = JSON.parse(bridge.getBridgeInfo()) as Partial<BridgeInfo>
+        if (
+          typeof parsed.ipcGeneration === 'number' &&
+          Number.isFinite(parsed.ipcGeneration) &&
+          parsed.ipcGeneration > this.lastHandledGeneration
+        ) {
+          this.lastHandledGeneration = parsed.ipcGeneration
+        }
         if (typeof parsed.safeTop === 'number') {
           document.documentElement.style.setProperty('--safe-top', `${Math.round(parsed.safeTop)}px`)
         }
@@ -558,11 +851,12 @@ export class ConcordRpcClient {
         }
         return {
           platform: 'android',
-          version: parsed.version || '0.2.9',
+          version: parsed.version || '0.2.10',
           rpcReady: parsed.rpcReady ?? true,
           vpnState: parsed.vpnState ?? 'OFF',
           vpnError: parsed.vpnError ?? null,
           activeProfileId: parsed.activeProfileId ?? null,
+          ipcGeneration: parsed.ipcGeneration,
           safeTop: parsed.safeTop,
           safeBottom: parsed.safeBottom,
         }
@@ -570,10 +864,20 @@ export class ConcordRpcClient {
         // fallback below
       }
     }
+    if (this.isNative) {
+      return {
+        platform: 'android',
+        version: '0.2.10',
+        rpcReady: false,
+        vpnState: this.lastVpnStatus?.state ?? 'OFF',
+        vpnError: this.lastVpnStatus?.error ?? null,
+        activeProfileId: this.lastVpnStatus?.activeProfileId ?? null,
+      }
+    }
     const vpn = this.demo.getVpnState()
     return {
-      platform: this.isNative ? 'android' : 'demo',
-      version: '0.2.9-demo',
+      platform: 'demo',
+      version: '0.2.10-demo',
       rpcReady: true,
       vpnState: vpn.state,
       vpnError: vpn.error,
@@ -586,15 +890,27 @@ export class ConcordRpcClient {
     if (bridge?.getVpnState) {
       try {
         const parsed = JSON.parse(bridge.getVpnState()) as Partial<VpnStatus>
-        return {
+        const normalized: VpnStatus = {
           state: parsed.state ?? 'OFF',
           error: parsed.error ?? null,
           activeProfileId: parsed.activeProfileId ?? null,
           uptimeSec: typeof parsed.uptimeSec === 'number' ? parsed.uptimeSec : 0,
         }
+        this.lastVpnStatus = normalized
+        return normalized
       } catch {
         // fallback
       }
+    }
+    if (this.isNative) {
+      return (
+        this.lastVpnStatus ?? {
+          state: 'OFF',
+          error: null,
+          activeProfileId: null,
+          uptimeSec: 0,
+        }
+      )
     }
     return this.demo.getVpnState()
   }
@@ -602,6 +918,9 @@ export class ConcordRpcClient {
   onVpnState(listener: (status: VpnStatus) => void): () => void {
     if (this.isNative) {
       this.vpnListeners.add(listener)
+      if (this.hasPushedVpnState && this.lastVpnStatus) {
+        listener(this.lastVpnStatus)
+      }
       return () => this.vpnListeners.delete(listener)
     }
     return this.demo.onVpnState(listener)
@@ -609,18 +928,24 @@ export class ConcordRpcClient {
 
   async toggleVpn(): Promise<VpnStatus> {
     const bridge = window.PrismeConcordBridge
+    const fallbackStatus: VpnStatus = this.lastVpnStatus ?? {
+      state: 'OFF',
+      error: null,
+      activeProfileId: null,
+      uptimeSec: 0,
+    }
     if (bridge?.toggleVpn) {
       bridge.toggleVpn()
-      return this.getVpnState()
+      return fallbackStatus
     }
     if (bridge?.startVpn && bridge?.stopVpn) {
-      const cur = this.getVpnState()
+      const cur = this.lastVpnStatus ?? this.getVpnState()
       if (cur.state === 'CONNECTED' || cur.state === 'STARTING') {
         bridge.stopVpn()
       } else {
         bridge.startVpn()
       }
-      return this.getVpnState()
+      return cur
     }
     return this.demo.toggleVpn()
   }
@@ -652,7 +977,12 @@ export class ConcordRpcClient {
     if (bridge?.getVpnSettings) {
       try {
         const parsed = JSON.parse(bridge.getVpnSettings()) as Partial<VpnSettings>
-        return { ...DEFAULT_VPN_SETTINGS, ...parsed }
+        return {
+          ...DEFAULT_VPN_SETTINGS,
+          ...sanitizeVpnSettingsPatch(parsed),
+          tailscaleHasAuthKey: Boolean(parsed.tailscaleHasAuthKey),
+          aiHasApiKey: Boolean(parsed.aiHasApiKey),
+        }
       } catch {
         return { ...DEFAULT_VPN_SETTINGS }
       }
@@ -660,9 +990,12 @@ export class ConcordRpcClient {
     return this.demo.getVpnSettings()
   }
 
-  updateVpnSettings(
+  private validateAndSanitizeVpnPatch(
     partial: Partial<VpnSettings>
-  ): { ok: boolean; settings?: VpnSettings; restartRequired?: boolean; error?: string } {
+  ): { ok: true; safePartial: Partial<VpnSettings> } | { ok: false; error: string } {
+    if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
+      return { ok: false, error: 'Invalid settings patch.' }
+    }
     if (
       typeof partial.tailscaleDialerProxy === 'string' &&
       partial.tailscaleDialerProxy.trim().toUpperCase() === 'TAILSCALE'
@@ -691,11 +1024,17 @@ export class ConcordRpcClient {
     }
     if (typeof partial.aiBaseUrl === 'string' && partial.aiBaseUrl.trim().length > 0) {
       const check = validateAiBaseUrl(partial.aiBaseUrl)
-      if (!check.ok) return { ok: false, error: check.error }
+      if (!check.ok) return { ok: false, error: check.error || 'Invalid AI Base URL.' }
     }
-    const safePartial: Partial<VpnSettings> = { ...partial }
-    delete safePartial.tailscaleHasAuthKey
-    delete safePartial.aiHasApiKey
+    return { ok: true, safePartial: sanitizeVpnSettingsPatch(partial) }
+  }
+
+  updateVpnSettings(
+    partial: Partial<VpnSettings>
+  ): { ok: boolean; settings?: VpnSettings; restartRequired?: boolean; error?: string } {
+    const validated = this.validateAndSanitizeVpnPatch(partial)
+    if (!validated.ok) return { ok: false, error: validated.error }
+    const { safePartial } = validated
 
     const bridge = window.PrismeConcordBridge
     if (bridge?.updateVpnSettings) {
@@ -713,6 +1052,37 @@ export class ConcordRpcClient {
     return this.demo.updateVpnSettings(safePartial)
   }
 
+  async updateVpnSettingsAsync(
+    partial: Partial<VpnSettings>
+  ): Promise<{ ok: boolean; settings?: VpnSettings; restartRequired?: boolean; error?: string }> {
+    const validated = this.validateAndSanitizeVpnPatch(partial)
+    if (!validated.ok) return { ok: false, error: validated.error }
+    const { safePartial } = validated
+
+    const bridge = window.PrismeConcordBridge
+    if (bridge?.updateVpnSettingsAsync) {
+      try {
+        const res = await this.callBridgeAsync<{
+          ok?: boolean
+          settings?: VpnSettings
+          restartRequired?: boolean
+          error?: string
+        }>((reqId) => {
+          bridge.updateVpnSettingsAsync!(reqId, JSON.stringify(safePartial))
+        }, 190_000)
+        return {
+          ok: res?.ok !== false,
+          settings: res?.settings,
+          restartRequired: res?.restartRequired,
+          error: res?.error,
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Update failed' }
+      }
+    }
+    return this.updateVpnSettings(safePartial)
+  }
+
   async setTailscaleAuthKey(
     key: string
   ): Promise<{ ok: boolean; tailscaleHasAuthKey: boolean; error?: string }> {
@@ -727,16 +1097,17 @@ export class ConcordRpcClient {
           error?: string
         }>((reqId) => {
           bridge.setTailscaleAuthKey!(reqId, cleanKey)
-        }, 15_000)
+        }, 50_000)
         return {
           ok: res.ok !== false,
           tailscaleHasAuthKey: Boolean(res.tailscaleHasAuthKey ?? res.hasAuthKey ?? cleanKey.length > 0),
           error: res.error,
         }
       } catch (err) {
+        const currentHasKey = this.getVpnSettings().tailscaleHasAuthKey
         return {
           ok: false,
-          tailscaleHasAuthKey: false,
+          tailscaleHasAuthKey: currentHasKey,
           error: err instanceof Error ? err.message : 'Failed to store auth key',
         }
       }
@@ -766,9 +1137,10 @@ export class ConcordRpcClient {
           error: res.error,
         }
       } catch (err) {
+        const currentHasKey = this.getVpnSettings().aiHasApiKey
         return {
           ok: false,
-          aiHasApiKey: false,
+          aiHasApiKey: currentHasKey,
           error: err instanceof Error ? err.message : 'Failed to store AI API key',
         }
       }
@@ -785,7 +1157,7 @@ export class ConcordRpcClient {
     if (bridge?.aiCompanionChatAsync) {
       const res = await this.callBridgeAsync<AiChatResponse & { text?: string }>((reqId) => {
         bridge.aiCompanionChatAsync!(reqId, JSON.stringify(req))
-      }, 130_000)
+      }, 165_000)
       return {
         reply:
           typeof res?.text === 'string'
@@ -808,7 +1180,7 @@ export class ConcordRpcClient {
         provider?: AiModelsResult['provider']
       }>((reqId) => {
         bridge.listAiModelsAsync!(reqId)
-      }, 20_000)
+      }, 40_000)
       const models = Array.isArray(res?.models)
         ? res.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
         : []
@@ -829,6 +1201,13 @@ export class ConcordRpcClient {
         // fallback below
       }
     }
+    if (this.isNative) {
+      return {
+        multiProcess: true,
+        uiProcess: { pid: 0, totalPssKb: 0, nativePssKb: 0, dalvikPssKb: 0, graphicsPssKb: 0 },
+        vpnProcess: { pid: 0, running: false, totalPssKb: 0, nativePssKb: 0, dalvikPssKb: 0, otherPssKb: 0 },
+      }
+    }
     return this.demo.getProcessMemoryInfo()
   }
 
@@ -840,7 +1219,11 @@ export class ConcordRpcClient {
           bridge.getProcessMemoryInfoAsync!(reqId)
         }, 10_000)
       } catch {
-        // fallback below
+        return {
+          multiProcess: true,
+          uiProcess: { pid: 0, totalPssKb: 0, nativePssKb: 0, dalvikPssKb: 0, graphicsPssKb: 0 },
+          vpnProcess: { pid: 0, running: false, totalPssKb: 0, nativePssKb: 0, dalvikPssKb: 0, otherPssKb: 0 },
+        }
       }
     }
     return this.getProcessMemoryInfo()
@@ -854,8 +1237,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.2.9',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 10,
+          versionName: parsed.versionName || '0.2.10',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 11,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -866,8 +1249,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.2.9',
-      versionCode: 10,
+      versionName: '0.2.10',
+      versionCode: 11,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',
@@ -882,7 +1265,7 @@ export class ConcordRpcClient {
       try {
         return await this.callBridgeAsync<UpdateCheckResult>((reqId) => {
           bridge.checkForUpdatesAsync!(reqId)
-        }, 15_000)
+        }, 48_000)
       } catch (err) {
         return {
           status: 'error',
@@ -940,7 +1323,8 @@ export class ConcordRpcClient {
   }
 
   exportMitmCertificate(pemText: string): { ok: boolean; path?: string; displayName?: string; error?: string } {
-    if (!pemText.includes('BEGIN CERTIFICATE') || pemText.includes('PRIVATE KEY')) {
+    const upper = pemText.toUpperCase()
+    if (!upper.includes('BEGIN CERTIFICATE') || upper.includes('PRIVATE KEY')) {
       return { ok: false, error: 'Invalid public certificate PEM' }
     }
     const bridge = window.PrismeConcordBridge
@@ -957,14 +1341,48 @@ export class ConcordRpcClient {
       }
     }
     // Browser demo download
-    const blob = new Blob([pemText], { type: 'application/x-x509-ca-cert' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'prisme-concord-ca.crt'
-    a.click()
-    URL.revokeObjectURL(url)
-    return { ok: true, displayName: 'prisme-concord-ca.crt' }
+    try {
+      const blob = new Blob([pemText], { type: 'application/x-x509-ca-cert' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'prisme-concord-ca.crt'
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      return { ok: true, displayName: 'prisme-concord-ca.crt' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Export failed' }
+    }
+  }
+
+  exportPreferencesJson(
+    jsonText: string
+  ): { ok: boolean; path?: string; displayName?: string; error?: string } {
+    const bridge = window.PrismeConcordBridge
+    if (bridge?.exportPreferencesJson) {
+      try {
+        return JSON.parse(bridge.exportPreferencesJson(jsonText)) as {
+          ok: boolean
+          path?: string
+          displayName?: string
+          error?: string
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Export failed' }
+      }
+    }
+    try {
+      const blob = new Blob([jsonText], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'prisme-concord-preferences.json'
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      return { ok: true, displayName: 'prisme-concord-preferences.json' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Export failed' }
+    }
   }
 
   openCaCertificateSettings(): { ok: boolean; error?: string } {
@@ -1114,7 +1532,8 @@ export class ConcordRpcClient {
     url = '',
     timeoutMs = 8000,
     concurrency = 6,
-    expected?: string | null
+    expected?: string | null,
+    onError?: (err: Error) => void
   ): () => void {
     if (proxies.length === 0) {
       onDone()
@@ -1143,6 +1562,15 @@ export class ConcordRpcClient {
               onDone()
             }
           }
+        },
+        {
+          autoRestart: false,
+          openTimeoutMs: Math.max(timeoutMs + 8_000, 20_000),
+          onError: (err) => {
+            if (finished) return
+            finished = true
+            onError?.(err)
+          },
         }
       )
       return () => {
@@ -1157,9 +1585,13 @@ export class ConcordRpcClient {
         const res = await this.demo.testDelay(name, cleanUrl || undefined)
         if (!cancelled) onResult(res)
       })
-    ).finally(() => {
-      if (!cancelled) onDone()
-    })
+    )
+      .then(() => {
+        if (!cancelled) onDone()
+      })
+      .catch((err) => {
+        if (!cancelled) onError?.(err instanceof Error ? err : new Error(String(err)))
+      })
     return () => {
       cancelled = true
     }
@@ -1196,7 +1628,11 @@ export class ConcordRpcClient {
         {},
         (snap) => {
           if (snap) {
-            current = snap
+            current = {
+              order: Array.isArray(snap.order) ? snap.order : [],
+              groups: Array.isArray(snap.groups) ? snap.groups : [],
+              nodes: Array.isArray(snap.nodes) ? snap.nodes : [],
+            }
             onGroups(current)
           }
         },
@@ -1452,7 +1888,7 @@ export class ConcordRpcClient {
         compose?: (Partial<ComposeReport> & { 'host-effects'?: string[] }) | null
       }>((reqId) => {
         bridge.applyCompose!(reqId, JSON.stringify(composePayload))
-      }, 60_000)
+      }, 190_000)
       const c = raw?.compose
       return {
         warnings: raw?.warnings ?? [],
@@ -1480,23 +1916,33 @@ export class ConcordRpcClient {
 
   async probeOutboundIp(proxy: string, reuse?: string | null): Promise<OutboundIpResult> {
     if (this.isNative) {
-      return this.rpcRaw<OutboundIpResult>('probe.outboundIp', {
-        proxy,
-        urls: ['https://api.ip.sb/geoip', 'https://ipinfo.io/json'],
-        timeout: 8000,
-        reuse: reuse ?? null,
-      })
+      return this.rpcRaw<OutboundIpResult>(
+        'probe.outboundIp',
+        {
+          proxy,
+          urls: [...OUTBOUND_IP_PROBE_URLS],
+          timeout: 6000,
+          reuse: reuse ?? null,
+        },
+        false,
+        42_000
+      )
     }
     return this.demo.probeOutboundIp(proxy)
   }
 
   async probeServices(proxy: string, names: string[] = []): Promise<ServiceProbeItem[]> {
     if (this.isNative) {
-      const res = await this.rpcRaw<{ items?: ServiceProbeItem[] }>('probe.services', {
-        proxy,
-        names,
-        timeout: 8000,
-      })
+      const res = await this.rpcRaw<{ items?: ServiceProbeItem[] }>(
+        'probe.services',
+        {
+          proxy,
+          names,
+          timeout: 10000,
+        },
+        false,
+        30_000
+      )
       return res.items ?? []
     }
     return this.demo.probeServices(proxy, names)
@@ -1531,7 +1977,7 @@ export class ConcordRpcClient {
     if (bridge?.importProfileUrl) {
       const res = await this.callBridgeAsync<{ profile?: ProfileRecord } & ProfileRecord>((reqId) => {
         bridge.importProfileUrl!(reqId, name, url)
-      })
+      }, 50_000)
       return res.profile ?? res
     }
     return this.demo.importProfileUrl(name, url)
@@ -1583,10 +2029,17 @@ export class ConcordRpcClient {
   async refreshProfile(id: string): Promise<{ ok: boolean; profile?: ProfileRecord; error?: string }> {
     const bridge = window.PrismeConcordBridge
     if (bridge?.refreshProfile) {
-      const res = await this.callBridgeAsync<{ profile?: ProfileRecord }>((reqId) => {
-        bridge.refreshProfile!(reqId, id)
-      })
-      return { ok: true, profile: res.profile }
+      try {
+        const res = await this.callBridgeAsync<{ profile?: ProfileRecord }>((reqId) => {
+          bridge.refreshProfile!(reqId, id)
+        }, 50_000)
+        return { ok: true, profile: res.profile }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Refresh failed',
+        }
+      }
     }
     return this.demo.refreshProfile(id)
   }
@@ -1707,16 +2160,23 @@ export interface DelayHistoryCarrier {
   extra?: UrlHealth[]
 }
 
+export interface ExtractedDelayEntry {
+  value: number
+  time: number
+}
+
 /**
- * Extracts latest per-node delay values (ms > 0, or -1 for failed/0ms records) from
- * Concord `proxy.states` (or any `GroupInfo`/`NodeInfo` carrying `history`/`extra`).
- * Prefers `extra` matching `preferredUrl` when present; otherwise falls back to `history` tail.
+ * Extracts latest per-node delay records ({ value, time }) from Concord `proxy.states`
+ * (or any `GroupInfo`/`NodeInfo` carrying `history`/`extra`).
+ * When `strictUrl` is true and `preferredUrl` is non-empty, only entries matching `preferredUrl`
+ * in `extra` are returned (preventing stale cross-URL fallback when switching test endpoints).
  */
-export function extractDelaysFromHistory(
+export function extractDelaysWithTimestamps(
   entries: ReadonlyArray<DelayHistoryCarrier>,
-  preferredUrl?: string
-): Record<string, number> {
-  const out: Record<string, number> = {}
+  preferredUrl?: string,
+  strictUrl = false
+): Record<string, ExtractedDelayEntry> {
+  const out: Record<string, ExtractedDelayEntry> = {}
   const targetUrl = preferredUrl?.trim() || ''
 
   for (const entry of entries) {
@@ -1732,11 +2192,11 @@ export function extractDelaysFromHistory(
       }
     }
 
-    if (!picked && Array.isArray(entry.history) && entry.history.length > 0) {
+    if (!picked && !(strictUrl && targetUrl) && Array.isArray(entry.history) && entry.history.length > 0) {
       picked = entry.history[entry.history.length - 1] ?? null
     }
 
-    if (!picked && Array.isArray(entry.extra)) {
+    if (!picked && !(strictUrl && targetUrl) && Array.isArray(entry.extra)) {
       for (const item of entry.extra) {
         if (!Array.isArray(item?.history) || item.history.length === 0) continue
         const last = item.history[item.history.length - 1]
@@ -1747,10 +2207,32 @@ export function extractDelaysFromHistory(
     }
 
     if (picked && typeof picked.delay === 'number' && Number.isFinite(picked.delay)) {
-      out[entry.name] = picked.delay > 0 ? picked.delay : -1
+      out[entry.name] = {
+        value: picked.delay > 0 ? picked.delay : -1,
+        time: typeof picked.time === 'number' && Number.isFinite(picked.time) ? picked.time : 0,
+      }
     }
   }
 
+  return out
+}
+
+/**
+ * Extracts latest per-node delay values (ms > 0, or -1 for failed/0ms records) from
+ * Concord `proxy.states` (or any `GroupInfo`/`NodeInfo` carrying `history`/`extra`).
+ * Prefers `extra` matching `preferredUrl` when present; otherwise falls back to `history` tail
+ * unless `strictUrl` is true.
+ */
+export function extractDelaysFromHistory(
+  entries: ReadonlyArray<DelayHistoryCarrier>,
+  preferredUrl?: string,
+  strictUrl = false
+): Record<string, number> {
+  const withTime = extractDelaysWithTimestamps(entries, preferredUrl, strictUrl)
+  const out: Record<string, number> = {}
+  for (const [name, rec] of Object.entries(withTime)) {
+    out[name] = rec.value
+  }
   return out
 }
 

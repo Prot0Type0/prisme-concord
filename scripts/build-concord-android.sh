@@ -18,7 +18,7 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONCORD_DIR="$REPO_ROOT/third_party/concord"
 NDK_VERSION="${NDK_VERSION:-28.2.13676358}"
-API="${ANDROID_API:-24}"
+API="${ANDROID_API:-26}"
 TARGET="${RUST_TARGET:-aarch64-linux-android}"
 CLANG_PREFIX="${CLANG_PREFIX:-aarch64-linux-android}"
 ABI="${ANDROID_ABI:-arm64-v8a}"
@@ -49,11 +49,20 @@ verify_elf_16kb() {
     echo "No PT_LOAD segments found in $so_path" >&2
     exit 1
   fi
-  if echo "$loads" | grep -vE '0x4000[[:space:]]*$' >/dev/null; then
-    echo "ELF 16 KB alignment check failed for $so_path:" >&2
-    echo "$loads" >&2
-    exit 1
-  fi
+  while IFS= read -r line; do
+    local align_hex
+    align_hex="$(echo "$line" | awk '{print $NF}')"
+    if ! [[ "$align_hex" =~ ^0x[0-9a-fA-F]+$ ]]; then
+      echo "ELF 16 KB alignment parse error for $so_path: $line" >&2
+      exit 1
+    fi
+    local align_dec=$((align_hex))
+    if [ "$align_dec" -le 0 ] || [ $((align_dec % 16384)) -ne 0 ]; then
+      echo "ELF 16 KB alignment check failed for $so_path (align=$align_hex):" >&2
+      echo "$loads" >&2
+      exit 1
+    fi
+  done <<< "$loads"
 }
 
 verify_symbols() {
@@ -140,9 +149,32 @@ if [ "$SKIP_TSNET" -eq 0 ]; then
     echo "Go toolchain not found on PATH (or GO). Install Go matching crates/tsnet/go/go.mod or pass --skip-tsnet." >&2
     exit 1
   }
-  WANT_GO="$(sed -n 's/^toolchain[[:space:]]\+//p' "$TSNET_GO_DIR/go.mod" | tr -d '\r')"
+  WANT_GO="$(sed -n 's/^toolchain[[:space:]]\+//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
+  EXACT_GO_MATCH=1
+  if [ -z "$WANT_GO" ]; then
+    GO_VER_NUM="$(sed -n 's/^go[[:space:]]\+//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
+    if [ -n "$GO_VER_NUM" ]; then
+      WANT_GO="go${GO_VER_NUM#go}"
+      case "$WANT_GO" in
+        go*.*.*) EXACT_GO_MATCH=1 ;;
+        go*.*)   EXACT_GO_MATCH=0 ;;
+      esac
+    fi
+  fi
+  if [ -z "$WANT_GO" ]; then
+    echo "Unable to determine required Go version from $TSNET_GO_DIR/go.mod" >&2
+    exit 1
+  fi
   HAVE_GO="$(GOTOOLCHAIN=local "$GO_BIN" env GOVERSION | tr -d '\r')"
-  if [ "$HAVE_GO" != "$WANT_GO" ]; then
+  GO_MATCH=0
+  if [ "$HAVE_GO" = "$WANT_GO" ]; then
+    GO_MATCH=1
+  elif [ "$EXACT_GO_MATCH" -eq 0 ]; then
+    case "$HAVE_GO" in
+      "${WANT_GO}."*) GO_MATCH=1 ;;
+    esac
+  fi
+  if [ "$GO_MATCH" -ne 1 ]; then
     echo "libconcord_tsnet.so requires $WANT_GO, found $HAVE_GO" >&2
     exit 1
   fi

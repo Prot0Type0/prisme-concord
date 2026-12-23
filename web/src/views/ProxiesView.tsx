@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownUp,
   Check,
@@ -16,10 +16,12 @@ import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { latencyTone } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
-import type { ProxyGroups } from '@/lib/types'
+import type { ProxyGroups, TunnelMode } from '@/lib/types'
 
 interface ProxiesViewProps {
   proxyGroups: ProxyGroups
+  mode: TunnelMode
+  activeProfileId: string | null
   delays: Record<string, number>
   pinnedNodes: string[]
   accentHex: string
@@ -78,7 +80,15 @@ function detectRegion(name: string, type?: string): RegionCode {
 function shortBadgeForNode(name: string, region: RegionCode, type?: string): string {
   if (name === 'DIRECT' || type === 'Direct') return 'DIR'
   if (name === 'REJECT' || type === 'Reject') return 'REJ'
-  if (type === 'URLTest' || type === 'Selector' || type === 'Fallback') return 'GRP'
+  if (
+    type === 'URLTest' ||
+    type === 'Selector' ||
+    type === 'Fallback' ||
+    type === 'LoadBalance' ||
+    type === 'Relay'
+  ) {
+    return 'GRP'
+  }
   return region === 'OTHER' ? 'GLB' : region
 }
 
@@ -106,6 +116,8 @@ const SORT_CYCLE: ProxySortMode[] = ['default', 'latency', 'name']
 
 export const ProxiesView = memo(function ProxiesView({
   proxyGroups,
+  mode,
+  activeProfileId,
   delays,
   pinnedNodes,
   accentHex,
@@ -121,25 +133,57 @@ export const ProxiesView = memo(function ProxiesView({
 
   const visibleGroups = useMemo(() => {
     const map = new Map(proxyGroups.groups.map((g) => [g.name, g]))
-    const ordered = proxyGroups.order
-      .map((name) => map.get(name))
-      .filter((g): g is NonNullable<typeof g> => Boolean(g && !g.hidden))
-    return ordered.length > 0 ? ordered : proxyGroups.groups.filter((g) => !g.hidden)
-  }, [proxyGroups])
+    const ordered: typeof proxyGroups.groups = []
+    const seen = new Set<string>()
+    for (const name of proxyGroups.order) {
+      const g = map.get(name)
+      if (g && !seen.has(g.name)) {
+        seen.add(g.name)
+        ordered.push(g)
+      }
+    }
+    for (const g of proxyGroups.groups) {
+      if (!seen.has(g.name)) {
+        seen.add(g.name)
+        ordered.push(g)
+      }
+    }
+    const visible = ordered.filter((g) => !g.hidden || (mode === 'global' && g.name === 'GLOBAL'))
+    return visible.length > 0 ? visible : ordered
+  }, [proxyGroups, mode])
 
   const defaultGroup =
-    visibleGroups.find((g) => g.name !== 'GLOBAL')?.name ?? visibleGroups[0]?.name ?? 'GLOBAL'
+    (mode === 'global' ? visibleGroups.find((g) => g.name === 'GLOBAL')?.name : undefined) ??
+    visibleGroups.find((g) => g.name !== 'GLOBAL' && g.type === 'Selector')?.name ??
+    visibleGroups.find((g) => g.name !== 'GLOBAL')?.name ??
+    visibleGroups[0]?.name ??
+    'GLOBAL'
 
+  const userPickedGroupRef = useRef(false)
   const [selectedGroupName, setSelectedGroupName] = useState<string>(defaultGroup)
   const [query, setQuery] = useState('')
   const [regionFilter, setRegionFilter] = useState<'ALL' | 'PINNED' | RegionCode>('ALL')
   const [hideTimeout, setHideTimeout] = useState(false)
   const [density, setDensity] = useState<ProxyDensity>(loadDensity)
   const [sortMode, setSortMode] = useState<ProxySortMode>(loadSort)
-  const [testingNode, setTestingNode] = useState<string | null>(null)
+  const [testingNodes, setTestingNodes] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    userPickedGroupRef.current = false
+  }, [activeProfileId, mode])
+
+  useEffect(() => {
+    if (visibleGroups.length === 0) return
+    const exists = visibleGroups.some((g) => g.name === selectedGroupName)
+    if (!exists || (!userPickedGroupRef.current && selectedGroupName !== defaultGroup)) {
+      setSelectedGroupName(defaultGroup)
+      setRegionFilter('ALL')
+    }
+  }, [visibleGroups, selectedGroupName, defaultGroup])
 
   const activeGroup =
     visibleGroups.find((g) => g.name === selectedGroupName) ?? visibleGroups[0] ?? null
+  const canSelectInActiveGroup = activeGroup?.type === 'Selector'
 
   const nodeTypeMap = useMemo(() => {
     const map = new Map<string, { type: string; provider?: string | null }>()
@@ -170,6 +214,16 @@ export const ProxiesView = memo(function ProxiesView({
       count: counts.get(code) ?? 0,
     }))
   }, [allMembers, nodeTypeMap])
+
+  useEffect(() => {
+    if (
+      regionFilter !== 'ALL' &&
+      regionFilter !== 'PINNED' &&
+      !availableRegions.some((r) => r.code === regionFilter)
+    ) {
+      setRegionFilter('ALL')
+    }
+  }, [regionFilter, availableRegions])
 
   const pinnedInGroupCount = useMemo(
     () => allMembers.filter((n) => pinnedSet.has(n)).length,
@@ -233,6 +287,22 @@ export const ProxiesView = memo(function ProxiesView({
     [allMembers]
   )
 
+  const handleTestSingleNode = async (nodeName: string) => {
+    setTestingNodes((prev) => ({ ...prev, [nodeName]: true }))
+    try {
+      await onTestSingle(nodeName, activeGroup?.testUrl, activeGroup?.expectedStatus)
+    } catch {
+      // Error feedback is handled by caller
+    } finally {
+      setTestingNodes((prev) => {
+        if (!prev[nodeName]) return prev
+        const next = { ...prev }
+        delete next[nodeName]
+        return next
+      })
+    }
+  }
+
   const handleSetDensity = (next: ProxyDensity) => {
     setDensity(next)
     try {
@@ -279,6 +349,7 @@ export const ProxiesView = memo(function ProxiesView({
                   role="tab"
                   aria-selected={active}
                   onClick={() => {
+                    userPickedGroupRef.current = true
                     setSelectedGroupName(g.name)
                     setRegionFilter('ALL')
                   }}
@@ -533,7 +604,7 @@ export const ProxiesView = memo(function ProxiesView({
                 : typeof delayVal === 'number' && delayVal < 0
                   ? t('proxies.error')
                   : tone.label
-            const isTesting = testingNode === nodeName
+            const isTesting = Boolean(testingNodes[nodeName])
             const badge = shortBadgeForNode(nodeName, region, info?.type)
 
             return (
@@ -555,10 +626,15 @@ export const ProxiesView = memo(function ProxiesView({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={!canSelectInActiveGroup}
                     onClick={() => {
-                      if (activeGroup) void onSelectProxy(activeGroup.name, nodeName)
+                      if (activeGroup && canSelectInActiveGroup) {
+                        void onSelectProxy(activeGroup.name, nodeName)
+                      }
                     }}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                    className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${
+                      canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                    }`}
                   >
                     <span
                       className="inline-flex shrink-0 items-center justify-center rounded px-1 py-0.5 font-mono text-[9.5px] font-bold tracking-tight"
@@ -597,10 +673,15 @@ export const ProxiesView = memo(function ProxiesView({
                 <div className="mt-1 flex items-center justify-between gap-1">
                   <button
                     type="button"
+                    disabled={!canSelectInActiveGroup}
                     onClick={() => {
-                      if (activeGroup) void onSelectProxy(activeGroup.name, nodeName)
+                      if (activeGroup && canSelectInActiveGroup) {
+                        void onSelectProxy(activeGroup.name, nodeName)
+                      }
                     }}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+                    className={`flex min-w-0 flex-1 items-center gap-1 text-left ${
+                      canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                    }`}
                   >
                     {isSelected && (
                       <Check
@@ -618,18 +699,9 @@ export const ProxiesView = memo(function ProxiesView({
                     type="button"
                     disabled={isTesting}
                     aria-label={`${t('proxies.ping')} ${nodeName}`}
-                    onClick={async (e) => {
+                    onClick={(e) => {
                       e.stopPropagation()
-                      setTestingNode(nodeName)
-                      try {
-                        await onTestSingle(
-                          nodeName,
-                          activeGroup?.testUrl,
-                          activeGroup?.expectedStatus
-                        )
-                      } finally {
-                        setTestingNode(null)
-                      }
+                      void handleTestSingleNode(nodeName)
                     }}
                     className={`shrink-0 cursor-pointer rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums transition-opacity hover:opacity-80 ${tone.className}`}
                   >
@@ -653,7 +725,7 @@ export const ProxiesView = memo(function ProxiesView({
                 : typeof delayVal === 'number' && delayVal < 0
                   ? t('proxies.error')
                   : tone.label
-            const isTesting = testingNode === nodeName
+            const isTesting = Boolean(testingNodes[nodeName])
             const badge = shortBadgeForNode(nodeName, region, info?.type)
 
             return (
@@ -672,10 +744,15 @@ export const ProxiesView = memo(function ProxiesView({
               >
                 <button
                   type="button"
+                  disabled={!canSelectInActiveGroup}
                   onClick={() => {
-                    if (activeGroup) void onSelectProxy(activeGroup.name, nodeName)
+                    if (activeGroup && canSelectInActiveGroup) {
+                      void onSelectProxy(activeGroup.name, nodeName)
+                    }
                   }}
-                  className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                  className={`flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left ${
+                    canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                  }`}
                 >
                   <span
                     className="inline-flex size-8 shrink-0 items-center justify-center rounded-xl font-mono text-[11px] font-bold"
@@ -718,17 +795,8 @@ export const ProxiesView = memo(function ProxiesView({
                     type="button"
                     disabled={isTesting}
                     aria-label={`${t('proxies.ping')} ${nodeName}`}
-                    onClick={async () => {
-                      setTestingNode(nodeName)
-                      try {
-                        await onTestSingle(
-                          nodeName,
-                          activeGroup?.testUrl,
-                          activeGroup?.expectedStatus
-                        )
-                      } finally {
-                        setTestingNode(null)
-                      }
+                    onClick={() => {
+                      void handleTestSingleNode(nodeName)
                     }}
                     className={`inline-flex min-h-[44px] min-w-[64px] cursor-pointer items-center justify-center gap-1 rounded-full px-3 font-mono text-xs font-medium tabular-nums ${tone.className}`}
                   >

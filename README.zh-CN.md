@@ -158,7 +158,14 @@ New-Item -ItemType Directory -Path android\app\src\main\assets\www -Force | Out-
 Copy-Item web\dist\* android\app\src\main\assets\www\ -Recurse -Force
 ```
 
-#### 4. 构建 Debug APK 并校验 16 KB 页对齐
+#### 4. 拉取离线 GeoDB 资源至 `android/app/src/main/assets/geodb/`
+> **注意：** `android/app/src/main/assets/geodb/` 已被 `.gitignore` 忽略。执行 `fetch-geodb.py` 会将 `geoip.metadb`、`GeoSite.dat` 与 `ASN.mmdb` 打包进 APK（DEFLATE 压缩），避免首次连接 VPN 时阻塞等待在线下载。
+
+```bash
+python3 scripts/fetch-geodb.py
+```
+
+#### 5. 构建 Debug APK 并校验 16 KB 页对齐
 ```bash
 cd android
 ./gradlew testDebugUnitTest assembleDebug

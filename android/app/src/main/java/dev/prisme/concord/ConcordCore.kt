@@ -6,7 +6,14 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -38,7 +45,10 @@ object ConcordCore {
     private const val TAG = "ConcordCore"
     private const val DEFAULT_TIMEOUT_MS = 15_000L
 
-    private val initMutex = Mutex()
+    private val coreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initLock = Any()
+    private var inFlightInit: Deferred<Result<Unit>>? = null
+    internal val configMutex = Mutex()
 
     @Volatile
     var isReady: Boolean = false
@@ -53,11 +63,12 @@ object ConcordCore {
 
     private val nextRequestId = AtomicLong(1L)
     private val pendingCalls = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
+    private val streamOpenCallbacks = ConcurrentHashMap<Long, (Long) -> Unit>()
     private val streamListeners = CopyOnWriteArrayList<(JSONObject) -> Unit>()
 
     class WebRpcSession internal constructor(
         private val sessionId: Long,
-        private val onMessage: (String) -> Unit,
+        private val onMessage: (String) -> Boolean,
     ) {
         private val closed = AtomicBoolean(false)
         private val readyLock = Any()
@@ -66,6 +77,7 @@ object ConcordCore {
 
         internal fun handleIncoming(rawJson: String): Boolean {
             if (closed.get()) return false
+            var failedPending: List<String>? = null
             val needsForward = synchronized(readyLock) {
                 if (!helloDone) {
                     val obj = try {
@@ -77,7 +89,10 @@ object ConcordCore {
                         val hasError = obj.has("error") && !obj.isNull("error")
                         if (hasError) {
                             Log.e(TAG, "WebRpcSession bootstrap core.hello failed: ${obj.opt("error")}")
+                            failedPending = ArrayList(pendingBeforeHello)
                             pendingBeforeHello.clear()
+                            // Close session so VpnIpcServer replaces it instead of wedging permanently.
+                            closed.set(true)
                             false
                         } else {
                             helloDone = true
@@ -94,8 +109,29 @@ object ConcordCore {
                     true
                 }
             }
+            if (!failedPending.isNullOrEmpty()) {
+                for (queued in failedPending!!) {
+                    runCatching {
+                        val req = JSONObject(queued)
+                        if (req.has("id") && !req.isNull("id")) {
+                            val errResp = JSONObject()
+                                .put("jsonrpc", "2.0")
+                                .put("id", req.get("id"))
+                                .put(
+                                    "error",
+                                    JSONObject()
+                                        .put("code", -32016)
+                                        .put("message", "Concord web RPC session handshake failed")
+                                        .put("data", JSONObject().put("kind", "unavailable")),
+                                )
+                            onMessage(errResp.toString())
+                        }
+                    }
+                }
+                return false
+            }
             if (needsForward) {
-                onMessage(rawJson)
+                return onMessage(rawJson) && !closed.get()
             }
             return !closed.get()
         }
@@ -119,9 +155,14 @@ object ConcordCore {
             return ConcordNative.nativeSend(sessionId, req.toString().toByteArray(Charsets.UTF_8))
         }
 
+        fun isClosed(): Boolean = closed.get()
+
         fun send(rawJson: String): Boolean {
             if (closed.get()) return false
             val sendNow = synchronized(readyLock) {
+                if (closed.get()) {
+                    return false
+                }
                 if (!helloDone) {
                     if (pendingBeforeHello.size >= 64) {
                         return false
@@ -167,72 +208,109 @@ object ConcordCore {
         if (isReady && controlSessionId != 0L) {
             return Result.success(Unit)
         }
-        return initMutex.withLock {
+        val appContext = context.applicationContext
+        val deferred = synchronized(initLock) {
             if (isReady && controlSessionId != 0L) {
-                return@withLock Result.success(Unit)
-            }
-            val loadResult = ConcordNative.ensureLoaded()
-            if (loadResult.isFailure) {
-                val err = loadResult.exceptionOrNull()!!
-                lastInitError = err.message ?: "Failed to load libconcord.so"
-                return@withLock Result.failure(err)
-            }
-
-            val startRc = ConcordNative.nativeStart()
-            if (startRc != 0) {
-                val err = IllegalStateException("concord_start failed (rc=$startRc)")
-                lastInitError = err.message
-                return@withLock Result.failure(err)
-            }
-
-            if (controlSessionId == 0L) {
-                val session = ConcordNative.nativeOpenCallback(object : ConcordNative.RpcMessageCallback {
-                    override fun onMessage(utf8Bytes: ByteArray): Boolean {
-                        return try {
-                            handleControlMessage(String(utf8Bytes, Charsets.UTF_8))
-                            true
-                        } catch (t: Throwable) {
-                            Log.e(TAG, "Control session callback error", t)
-                            true
+                null
+            } else {
+                inFlightInit?.takeIf { it.isActive } ?: coreScope.async {
+                    try {
+                        bootstrapCoreLocked(appContext)
+                    } finally {
+                        synchronized(initLock) {
+                            inFlightInit = null
                         }
                     }
-                })
-                if (session == 0L) {
-                    val err = IllegalStateException("concord_open_callback returned 0")
-                    lastInitError = err.message
-                    return@withLock Result.failure(err)
+                }.also { inFlightInit = it }
+            }
+        }
+        return deferred?.await() ?: Result.success(Unit)
+    }
+
+    private suspend fun bootstrapCoreLocked(appContext: Context): Result<Unit> {
+        if (isReady && controlSessionId != 0L) {
+            return Result.success(Unit)
+        }
+        // Extract bundled GeoDB assets (geoip.metadb / GeoSite.dat / ASN.mmdb) before core.init
+        // so even early compose/config applies before first VPN connect never stall on network.
+        runCatching { GeoDbSeeder.seedFromBundledAssets(appContext) }
+
+        val loadResult = ConcordNative.ensureLoaded()
+        if (loadResult.isFailure) {
+            val err = loadResult.exceptionOrNull()!!
+            lastInitError = err.message ?: "Failed to load libconcord.so"
+            return Result.failure(err)
+        }
+
+        val startRc = ConcordNative.nativeStart()
+        if (startRc != 0) {
+            val err = IllegalStateException("concord_start failed (rc=$startRc)")
+            lastInitError = err.message
+            return Result.failure(err)
+        }
+
+        if (controlSessionId == 0L) {
+            val session = ConcordNative.nativeOpenCallback(object : ConcordNative.RpcMessageCallback {
+                override fun onMessage(utf8Bytes: ByteArray): Boolean {
+                    return try {
+                        handleControlMessage(String(utf8Bytes, Charsets.UTF_8))
+                        true
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Control session callback error", t)
+                        true
+                    }
                 }
-                controlSessionId = session
+            })
+            if (session == 0L) {
+                val err = IllegalStateException("concord_open_callback returned 0")
+                lastInitError = err.message
+                return Result.failure(err)
             }
+            controlSessionId = session
+        }
 
-            try {
-                call(
-                    method = "core.hello",
-                    params = JSONObject()
-                        .put("protocol", JSONObject().put("min", 1).put("max", 1))
-                        .put(
-                            "client",
-                            JSONObject()
-                                .put("name", "prisme-concord-android")
-                                .put("version", BuildConfig.VERSION_NAME),
-                        ),
-                )
+        return try {
+            call(
+                method = "core.hello",
+                params = JSONObject()
+                    .put("protocol", JSONObject().put("min", 1).put("max", 1))
+                    .put(
+                        "client",
+                        JSONObject()
+                            .put("name", "prisme-concord-android")
+                            .put("version", BuildConfig.VERSION_NAME),
+                    ),
+            )
 
-                val homeDir = File(context.applicationContext.filesDir, "concord").apply { mkdirs() }
-                call(
-                    method = "core.init",
-                    params = JSONObject()
-                        .put("home", homeDir.absolutePath)
-                        .put("sdkInt", Build.VERSION.SDK_INT),
-                )
-                isReady = true
-                lastInitError = null
-                Result.success(Unit)
-            } catch (t: Throwable) {
-                Log.e(TAG, "Concord core bootstrap failed", t)
-                lastInitError = t.message ?: "Concord core initialization failed"
-                Result.failure(t)
-            }
+            val homeDir = File(appContext.filesDir, "concord").apply { mkdirs() }
+            call(
+                method = "core.init",
+                params = JSONObject()
+                    .put("home", homeDir.absolutePath)
+                    .put("sdkInt", Build.VERSION.SDK_INT),
+            )
+            isReady = true
+            lastInitError = null
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Concord core bootstrap failed", t)
+            resetControlSession()
+            lastInitError = t.message ?: "Concord core initialization failed"
+            Result.failure(t)
+        }
+    }
+
+    private fun resetControlSession() {
+        val old = controlSessionId
+        controlSessionId = 0L
+        isReady = false
+        if (old != 0L) {
+            runCatching { ConcordNative.nativeClose(old) }
+        }
+        streamOpenCallbacks.clear()
+        val err = IllegalStateException("Concord control session reset")
+        for (key in pendingCalls.keys.toList()) {
+            pendingCalls.remove(key)?.completeExceptionally(err)
         }
     }
 
@@ -240,7 +318,7 @@ object ConcordCore {
      * Opens an isolated Concord RPC session for the WebView UI and performs `core.hello`.
      * Caller must invoke [WebRpcSession.close] on reload/teardown.
      */
-    fun openWebSession(onMessage: (String) -> Unit): WebRpcSession? {
+    fun openWebSession(onMessage: (String) -> Boolean): WebRpcSession? {
         if (!isReady) return null
         val holder = AtomicReference<WebRpcSession?>(null)
         val sessionId = ConcordNative.nativeOpenCallback(object : ConcordNative.RpcMessageCallback {
@@ -272,6 +350,7 @@ object ConcordCore {
         params: JSONObject? = null,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): JSONObject {
+        currentCoroutineContext().ensureActive()
         val session = controlSessionId
         if (session == 0L) {
             throw IllegalStateException("Concord control session is not open")
@@ -291,6 +370,9 @@ object ConcordCore {
         val sent = ConcordNative.nativeSend(session, req.toString().toByteArray(Charsets.UTF_8))
         if (!sent) {
             pendingCalls.remove(id)
+            if (controlSessionId == session) {
+                resetControlSession()
+            }
             throw IllegalStateException("concord_send failed for method=$method")
         }
 
@@ -317,13 +399,18 @@ object ConcordCore {
         method: String,
         params: JSONObject,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        onSubReady: ((Long) -> Unit)? = null,
     ): StreamHandle {
+        currentCoroutineContext().ensureActive()
         val session = controlSessionId
         if (session == 0L) {
             throw IllegalStateException("Concord control session is not open")
         }
         val id = nextRequestId.getAndIncrement()
         val deferred = CompletableDeferred<JSONObject>()
+        if (onSubReady != null) {
+            streamOpenCallbacks[id] = onSubReady
+        }
         pendingCalls[id] = deferred
 
         val req = JSONObject()
@@ -335,6 +422,10 @@ object ConcordCore {
         val sent = ConcordNative.nativeSend(session, req.toString().toByteArray(Charsets.UTF_8))
         if (!sent) {
             pendingCalls.remove(id)
+            streamOpenCallbacks.remove(id)
+            if (controlSessionId == session) {
+                resetControlSession()
+            }
             throw IllegalStateException("concord_send failed for stream method=$method")
         }
 
@@ -354,6 +445,7 @@ object ConcordCore {
             throw e
         } finally {
             pendingCalls.remove(id)
+            streamOpenCallbacks.remove(id)
         }
 
         val subId = result.optLong("sub", 0L)
@@ -393,6 +485,7 @@ object ConcordCore {
         if (obj.has("id") && !obj.isNull("id")) {
             val id = obj.optLong("id", -1L)
             val deferred = pendingCalls.remove(id)
+            val onSubReady = streamOpenCallbacks.remove(id)
             if (deferred != null) {
                 if (obj.has("error") && !obj.isNull("error")) {
                     val err = obj.getJSONObject("error")
@@ -402,6 +495,10 @@ object ConcordCore {
                     deferred.completeExceptionally(ConcordRpcException(code, kind, msg, err))
                 } else {
                     val result = obj.optJSONObject("result") ?: JSONObject()
+                    val subId = result.optLong("sub", 0L)
+                    if (subId != 0L && onSubReady != null) {
+                        runCatching { onSubReady(subId) }
+                    }
                     deferred.complete(result)
                 }
             }
@@ -419,6 +516,12 @@ object ConcordCore {
     }
 
     suspend fun applyConfig(profilePath: String): JSONObject {
+        return configMutex.withLock {
+            applyConfigLocked(profilePath)
+        }
+    }
+
+    internal suspend fun applyConfigLocked(profilePath: String): JSONObject {
         val params = JSONObject().put(
             "source",
             JSONObject().put(
@@ -440,14 +543,24 @@ object ConcordCore {
         settings: VpnSettings,
         tailscaleAuthKey: String?,
     ): JSONObject {
+        return configMutex.withLock {
+            applyProfileForSettingsLocked(profilePath, settings, tailscaleAuthKey)
+        }
+    }
+
+    internal suspend fun applyProfileForSettingsLocked(
+        profilePath: String,
+        settings: VpnSettings,
+        tailscaleAuthKey: String?,
+    ): JSONObject {
         if (!settings.tailscaleEnabled) {
-            return applyConfig(profilePath)
+            return applyConfigLocked(profilePath)
         }
         val emptyCompose = JSONObject()
             .put("source", JSONObject().put("inbounds", true).put("system", true))
             .put("host-effects", true)
             .put("patch", JSONArray())
-        return applyCompose(
+        return applyComposeLocked(
             profilePath = profilePath,
             composeInput = emptyCompose,
             settings = settings,
@@ -460,6 +573,17 @@ object ConcordCore {
      * `config.apply` (`ApplySource::Compose`) so profiles loaded as `whole` work without `NoRecipe`.
      */
     suspend fun applyCompose(
+        profilePath: String,
+        composeInput: JSONObject,
+        settings: VpnSettings,
+        tailscaleAuthKey: String? = null,
+    ): JSONObject {
+        return configMutex.withLock {
+            applyComposeLocked(profilePath, composeInput, settings, tailscaleAuthKey)
+        }
+    }
+
+    internal suspend fun applyComposeLocked(
         profilePath: String,
         composeInput: JSONObject,
         settings: VpnSettings,
@@ -529,10 +653,18 @@ object ConcordCore {
     }
 
     suspend fun patchMode(mode: String): JSONObject {
-        return call("config.patch", JSONObject().put("mode", mode))
+        return configMutex.withLock {
+            call("config.patch", JSONObject().put("mode", mode))
+        }
     }
 
     suspend fun patchConfig(patch: JSONObject): JSONObject {
+        return configMutex.withLock {
+            call("config.patch", patch)
+        }
+    }
+
+    internal suspend fun patchConfigLocked(patch: JSONObject): JSONObject {
         return call("config.patch", patch)
     }
 

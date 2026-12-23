@@ -15,8 +15,9 @@ import { OpticalBackdrop } from '@/components/OpticalBackdrop'
 import { buildSanitizedDiagnosticSnapshot } from '@/lib/ai-actions'
 import {
   concordRpc,
-  extractDelaysFromHistory,
+  extractDelaysWithTimestamps,
   sanitizeVpnSettingsForExport,
+  sanitizeVpnSettingsPatch,
   type DelayHistoryCarrier,
 } from '@/lib/concord-rpc'
 import {
@@ -26,14 +27,21 @@ import {
   saveHomeLayout,
   type HomeWidgetConfig,
 } from '@/lib/home-layout'
-import { useI18n, type LanguagePreference, type MessageKey } from '@/lib/i18n'
+import {
+  isValidLanguagePreference,
+  useI18n,
+  type LanguagePreference,
+  type MessageKey,
+} from '@/lib/i18n'
 import { notifyError, notifyInfo, notifySettingsSaved, notifySuccess } from '@/lib/notify'
 import { parseBrowserPackZip, revokePackAssets } from '@/lib/pack-loader'
+import { resolvePrimaryProxyView } from '@/lib/proxy-selection'
 import {
   applyLiteMode,
   applyOpticalSurfaceVars,
   applyThemeToDocument,
   loadOpticalPrefs,
+  sanitizeOpticalPrefs,
   saveOpticalPrefs,
 } from '@/lib/theme'
 import type {
@@ -105,13 +113,15 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview')
   const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0)
   const [visitedTabs, setVisitedTabs] = useState<
-    Record<'proxies' | 'profiles' | 'network' | 'settings', boolean>
+    Record<'proxies' | 'profiles' | 'network' | 'settings' | 'companion', boolean>
   >({
     proxies: false,
     profiles: false,
     network: false,
     settings: false,
+    companion: false,
   })
+  const [coreResetKey, setCoreResetKey] = useState(0)
   const [settingsNavSignal, setSettingsNavSignal] = useState<{
     category: SettingsCategory
     seq: number
@@ -123,13 +133,13 @@ export function App() {
   const [vpn, setVpn] = useState<VpnStatus>(() => concordRpc.getVpnState())
   const [vpnSettings, setVpnSettings] = useState<VpnSettings>(() => concordRpc.getVpnSettings())
   const [processMem, setProcessMem] = useState<ProcessMemoryInfo | null>(() =>
-    concordRpc.getProcessMemoryInfo()
+    concordRpc.isNative ? null : concordRpc.getProcessMemoryInfo()
   )
   const [general, setGeneral] = useState<GeneralState>({
     seq: 1,
     mode: 'rule',
     logLevel: 'info',
-    ipv6: true,
+    ipv6: false,
     allowLan: false,
     mixedPort: 7890,
     unifiedDelay: true,
@@ -200,8 +210,25 @@ export function App() {
   packsRef.current = packs
   const activePackIdRef = useRef<string | null>(activePackId)
   activePackIdRef.current = activePackId
+  const bypassPackagesRef = useRef<string[]>(bypassPackages)
+  bypassPackagesRef.current = bypassPackages
+  const appsCountRef = useRef<number>(apps.length)
+  appsCountRef.current = apps.length
   const tRef = useRef(t)
   tRef.current = t
+
+  const snapshotSeqRef = useRef(0)
+  const selectSeqRef = useRef(0)
+  const ipProbeSeqRef = useRef(0)
+  const svcProbeSeqRef = useRef(0)
+  const delayTimesRef = useRef<Record<string, number>>({})
+  const activeProfileIdRef = useRef<string | null>(activeProfileId)
+  activeProfileIdRef.current = activeProfileId
+  const activeProbeTargetRef = useRef<string>('')
+  const prevTestUrlEffectRef = useRef<string | null>(null)
+  const prevProfileIdRef = useRef<string | null | undefined>(undefined)
+  const prevActiveNodeRef = useRef<string | null>(null)
+
   const [settingsSavedAt, setSettingsSavedAt] = useState<number>(0)
   const [chatInputFocused, setChatInputFocused] = useState(false)
   const [aiRecentLogs, setAiRecentLogs] = useState<LogEntry[]>([])
@@ -255,7 +282,8 @@ export function App() {
       nextTab === 'proxies' ||
       nextTab === 'profiles' ||
       nextTab === 'network' ||
-      nextTab === 'settings'
+      nextTab === 'settings' ||
+      nextTab === 'companion'
     ) {
       setVisitedTabs((prev) => (prev[nextTab] ? prev : { ...prev, [nextTab]: true }))
     }
@@ -277,10 +305,13 @@ export function App() {
 
   // If user disables AI Companion while on the dedicated Companion tab, fall back cleanly to Overview
   useEffect(() => {
-    if (!vpnSettings.aiEnabled && activeTab === 'companion') {
-      setNavDirection(-1)
-      setActiveTab('overview')
-      setChatInputFocused(false)
+    if (!vpnSettings.aiEnabled) {
+      setVisitedTabs((prev) => (prev.companion ? { ...prev, companion: false } : prev))
+      if (activeTab === 'companion') {
+        setNavDirection(-1)
+        setActiveTab('overview')
+        setChatInputFocused(false)
+      }
     }
   }, [vpnSettings.aiEnabled, activeTab])
 
@@ -318,7 +349,7 @@ export function App() {
 
   const updatePrefs = useCallback((patch: Partial<OpticalPreferences>) => {
     setPrefs((prev) => {
-      const next = { ...prev, ...patch }
+      const next = sanitizeOpticalPrefs({ ...prev, ...patch }, prev)
       saveOpticalPrefs(next)
       return next
     })
@@ -360,16 +391,46 @@ export function App() {
     setActiveProfileId(res.activeId)
   }, [])
 
+  const resetProbeState = useCallback(() => {
+    ipProbeSeqRef.current += 1
+    svcProbeSeqRef.current += 1
+    setProbingIp(false)
+    setProbingServices(false)
+    setOutboundIp(null)
+    setServices([])
+  }, [])
+
   const hydrateDelays = useCallback(
-    (entries: ReadonlyArray<DelayHistoryCarrier>, preferredUrl = testUrlRef.current) => {
-      const extracted = extractDelaysFromHistory(entries, preferredUrl)
-      if (Object.keys(extracted).length === 0) return
+    (
+      entries: ReadonlyArray<DelayHistoryCarrier>,
+      preferredUrl = testUrlRef.current,
+      replace = false
+    ) => {
+      const strictUrl = replace && Boolean(preferredUrl?.trim())
+      const extracted = extractDelaysWithTimestamps(entries, preferredUrl, strictUrl)
+      if (!replace && Object.keys(extracted).length === 0) return
+
+      if (replace) {
+        const nextDelays: Record<string, number> = {}
+        const nextTimes: Record<string, number> = {}
+        for (const [name, rec] of Object.entries(extracted)) {
+          nextDelays[name] = rec.value
+          nextTimes[name] = rec.time
+        }
+        delayTimesRef.current = nextTimes
+        setDelays(nextDelays)
+        return
+      }
+
       setDelays((prev) => {
         let changed = false
         const next = { ...prev }
-        for (const [name, val] of Object.entries(extracted)) {
-          if (next[name] === undefined) {
-            next[name] = val
+        const times = delayTimesRef.current
+        for (const [name, rec] of Object.entries(extracted)) {
+          const prevTime = times[name] ?? -1
+          if (next[name] === undefined || (rec.time > 0 && rec.time > prevTime && next[name] !== rec.value)) {
+            next[name] = rec.value
+            if (rec.time > prevTime) times[name] = rec.time
             changed = true
           }
         }
@@ -380,6 +441,7 @@ export function App() {
   )
 
   const refreshCoreSnapshot = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current
     const [gen, st, grps, pStates, rls, warns, mods] = await Promise.allSettled([
       concordRpc.getGeneralState(),
       concordRpc.getCoreStats(),
@@ -389,6 +451,7 @@ export function App() {
       concordRpc.getLastWarnings(),
       concordRpc.getMitmModuleStatus(),
     ])
+    if (seq !== snapshotSeqRef.current) return
     if (gen.status === 'fulfilled') setGeneral(gen.value)
     if (st.status === 'fulfilled') setStats(st.value)
     if (grps.status === 'fulfilled') {
@@ -405,10 +468,11 @@ export function App() {
   }, [hydrateDelays, applyProcessMem])
 
   useEffect(() => {
+    let proxyStatesTimer: number | null = null
+
     concordRpc.getBridgeInfo()
     reloadProfiles()
     setBypassPackages(concordRpc.getBypassPackages())
-    setVpnSettings(concordRpc.getVpnSettings())
     void concordRpc.listInstalledApps().then(setApps).catch(() => {})
 
     const nativePacks = concordRpc.listNativePacks()
@@ -420,8 +484,26 @@ export function App() {
     void refreshCoreSnapshot()
 
     const unsubVpn = concordRpc.onVpnState((nextVpn) => {
+      const prevState = vpnRef.current.state
+      vpnRef.current = nextVpn
       setVpn(nextVpn)
-      if (nextVpn.activeProfileId) setActiveProfileId(nextVpn.activeProfileId)
+      if (nextVpn.activeProfileId !== undefined) {
+        setActiveProfileId(nextVpn.activeProfileId)
+      }
+      if (prevState !== 'CONNECTED' && nextVpn.state === 'CONNECTED') {
+        setBypassDirty(false)
+        setCoreResetKey((n) => n + 1)
+        if (concordRpc.isNative && prevState === 'STARTING') {
+          notifySuccess(tRef.current('toast.vpnConnected'))
+        }
+      } else if (
+        prevState !== nextVpn.state &&
+        (nextVpn.state === 'OFF' || nextVpn.state === 'STOPPING' || nextVpn.state === 'ERROR')
+      ) {
+        setBypassDirty(false)
+        setCoreResetKey((n) => n + 1)
+        resetProbeState()
+      }
       void refreshCoreSnapshot()
     })
 
@@ -431,38 +513,80 @@ export function App() {
     })
 
     const unsubProxies = concordRpc.subscribeProxyGroups((grps) => {
-      if (grps.groups.length > 0) {
-        setProxyGroups(grps)
-        hydrateDelays([...grps.groups, ...grps.nodes])
-        void concordRpc
-          .getProxyStates()
-          .then((ps) => hydrateDelays(ps.proxies))
-          .catch(() => {})
+      setProxyGroups(grps)
+      hydrateDelays([...grps.groups, ...grps.nodes])
+      if (grps.groups.length > 0 || grps.nodes.length > 0) {
+        if (proxyStatesTimer !== null) window.clearTimeout(proxyStatesTimer)
+        proxyStatesTimer = window.setTimeout(() => {
+          proxyStatesTimer = null
+          void concordRpc
+            .getProxyStates()
+            .then((ps) => hydrateDelays(ps.proxies))
+            .catch(() => {})
+        }, 250)
       }
     })
 
     const unsubConns = concordRpc.subscribeConnections(setConnections)
     const unsubReconnect = concordRpc.onIpcReconnected(() => {
+      setCoreResetKey((n) => n + 1)
+      const latestVpn = concordRpc.getVpnState()
+      vpnRef.current = latestVpn
+      setVpn(latestVpn)
+      reloadProfiles()
+      setBypassPackages(concordRpc.getBypassPackages())
+      setVpnSettings(concordRpc.getVpnSettings())
+      if (appsCountRef.current === 0) {
+        void concordRpc.listInstalledApps().then(setApps).catch(() => {})
+      }
       void refreshCoreSnapshot()
     })
 
     return () => {
+      if (proxyStatesTimer !== null) window.clearTimeout(proxyStatesTimer)
       delayBatchCancelRef.current?.()
       delayBatchCancelRef.current = null
+      for (const pack of packsRef.current) {
+        revokePackAssets(pack)
+      }
       unsubVpn()
       unsubTraffic()
       unsubProxies()
       unsubConns()
       unsubReconnect()
     }
-  }, [reloadProfiles, refreshCoreSnapshot, hydrateDelays])
+  }, [reloadProfiles, refreshCoreSnapshot, hydrateDelays, resetProbeState])
 
-  // Re-hydrate matching per-URL history when user changes test endpoint preset
+  // Keep uptime ticking smoothly while CONNECTED (native pushes state only on transitions)
   useEffect(() => {
+    if (vpn.state !== 'CONNECTED') return
+    const timer = window.setInterval(() => {
+      if (document.hidden) return
+      setVpn((prev) =>
+        prev.state === 'CONNECTED' ? { ...prev, uptimeSec: prev.uptimeSec + 1 } : prev
+      )
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [vpn.state])
+
+  // Re-hydrate matching per-URL history when user changes test endpoint preset (skip redundant mount fetch)
+  useEffect(() => {
+    if (prevTestUrlEffectRef.current === null) {
+      prevTestUrlEffectRef.current = vpnSettings.testUrl
+      return
+    }
+    if (prevTestUrlEffectRef.current === vpnSettings.testUrl) return
+    prevTestUrlEffectRef.current = vpnSettings.testUrl
+    let cancelled = false
     void concordRpc
       .getProxyStates()
-      .then((ps) => hydrateDelays(ps.proxies, vpnSettings.testUrl))
+      .then((ps) => {
+        if (!cancelled) hydrateDelays(ps.proxies, vpnSettings.testUrl, true)
+      })
       .catch(() => {})
+    return () => {
+      cancelled = true
+    }
   }, [vpnSettings.testUrl, hydrateDelays])
 
   // Poll core stats & async process memory while Overview, Settings, or Network (for Tailscale goBytes) is active
@@ -483,94 +607,153 @@ export function App() {
   // Capture last 15 log lines + Tailscale status ONLY while Companion chat tab is open (0 overhead when closed/OFF)
   useEffect(() => {
     if (activeTab !== 'companion' || !vpnSettings.aiEnabled) return
+    let cancelled = false
     const unsubLogs = concordRpc.subscribeLogs('info', (batch) => {
-      setAiRecentLogs((prev) => [...batch.reverse(), ...prev].slice(0, 15))
+      setAiRecentLogs((prev) => [...[...batch].reverse(), ...prev].slice(0, 15))
     })
-    void concordRpc
-      .getMeshStatus()
-      .then((st) => setAiTailscaleState(st.state))
-      .catch(() => {})
+    if (!vpnSettings.tailscaleEnabled) {
+      setAiTailscaleState('stopped')
+    } else {
+      void concordRpc
+        .getMeshStatus()
+        .then((st) => {
+          if (!cancelled) setAiTailscaleState(st.state)
+        })
+        .catch(() => {})
+    }
     return () => {
+      cancelled = true
       unsubLogs()
     }
-  }, [activeTab, vpnSettings.aiEnabled])
+  }, [activeTab, vpnSettings.aiEnabled, vpnSettings.tailscaleEnabled])
 
-  const primaryGroup = useMemo(() => {
-    return (
-      proxyGroups.groups.find((g) => g.name === 'Proxy') ??
-      proxyGroups.groups.find((g) => g.name !== 'GLOBAL') ??
-      proxyGroups.groups[0] ??
-      null
-    )
-  }, [proxyGroups.groups])
+  const primaryProxyView = useMemo(
+    () => resolvePrimaryProxyView(proxyGroups, general.mode, general.selections),
+    [proxyGroups, general.mode, general.selections]
+  )
 
-  const activeGroupName = primaryGroup?.name || 'Proxy'
+  const primaryGroup = primaryProxyView.primaryGroup
+  const selectableGroup = primaryProxyView.selectableGroup
+  const activeGroupName = primaryProxyView.selectableGroupName || primaryGroup?.name || 'Proxy'
+  const activeNodeName = primaryProxyView.displayNodeName
+  const activeProbeTarget = primaryProxyView.probeTarget
+  activeProbeTargetRef.current = activeProbeTarget
 
-  const activeNodeName = useMemo(() => {
-    return primaryGroup?.now || general.selections.Proxy || 'DIRECT'
-  }, [primaryGroup, general.selections])
+  const activeDelayMs = useMemo(() => {
+    const leafDelay = delays[activeNodeName]
+    if (typeof leafDelay === 'number') return leafDelay
+    const outerNow = primaryGroup?.now
+    if (outerNow && typeof delays[outerNow] === 'number') return delays[outerNow]
+    return null
+  }, [delays, activeNodeName, primaryGroup?.now])
 
   const favoriteNodes = useMemo(() => {
-    const groupNodes = primaryGroup?.all ?? []
+    const groupNodes = selectableGroup?.all ?? primaryGroup?.all ?? []
     const pinnedInGroup = pinnedNodes.filter((n) => groupNodes.includes(n))
     if (pinnedInGroup.length > 0) return pinnedInGroup
     return groupNodes.filter((n) => n !== 'DIRECT' && n !== 'REJECT').slice(0, 6)
-  }, [primaryGroup, pinnedNodes])
+  }, [selectableGroup, primaryGroup, pinnedNodes])
 
   const fastestAltNode = useMemo(() => {
-    const groupNodes = primaryGroup?.all ?? []
+    const groupNodes = selectableGroup?.all ?? primaryGroup?.all ?? []
+    const currentChoice = selectableGroup?.now ?? activeNodeName
     let best: { name: string; delayMs: number } | null = null
     for (const name of groupNodes) {
-      if (name === activeNodeName || name === 'DIRECT' || name === 'REJECT') continue
+      if (name === activeNodeName || name === currentChoice || name === 'DIRECT' || name === 'REJECT') {
+        continue
+      }
       const ms = delays[name]
       if (typeof ms === 'number' && ms > 0 && ms < 240) {
         if (!best || ms < best.delayMs) best = { name, delayMs: ms }
       }
     }
     return best
-  }, [primaryGroup, activeNodeName, delays])
+  }, [selectableGroup, primaryGroup, activeNodeName, delays])
 
   const autoProbedRef = useRef(false)
 
   // Empty `names: []` runs all 13 built-in Concord unlock checkers.
   const runServiceProbe = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<boolean> => {
+      if (concordRpc.isNative && vpnRef.current.state !== 'CONNECTED') {
+        if (!silent) notifyInfo(tRef.current('vpn.state.OFF'))
+        return false
+      }
+      const seq = ++svcProbeSeqRef.current
+      const target = activeProbeTargetRef.current
       setProbingServices(true)
       try {
-        const target = activeNodeName || 'Proxy'
         const items = await concordRpc.probeServices(target, [])
+        if (seq !== svcProbeSeqRef.current) return false
         setServices(items)
+        return true
       } catch (err) {
-        if (!silent) {
+        if (seq === svcProbeSeqRef.current && !silent) {
           notifyError('Service probe failed', {
             description: err instanceof Error ? err.message : undefined,
           })
         }
+        return false
       } finally {
-        setProbingServices(false)
+        if (seq === svcProbeSeqRef.current) {
+          setProbingServices(false)
+        }
       }
     },
-    [activeNodeName]
+    []
   )
 
   const runOutboundIpProbe = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<boolean> => {
+      if (concordRpc.isNative && vpnRef.current.state !== 'CONNECTED') {
+        if (!silent) notifyInfo(tRef.current('vpn.state.OFF'))
+        return false
+      }
+      const seq = ++ipProbeSeqRef.current
+      const target = activeProbeTargetRef.current
       setProbingIp(true)
       try {
-        const target = activeNodeName || 'Proxy'
         const res = await concordRpc.probeOutboundIp(target)
+        if (seq !== ipProbeSeqRef.current) return false
         setOutboundIp(res)
+        if (res.error && !silent) {
+          notifyError('Outbound IP check failed', { description: res.error })
+          return false
+        }
+        return !res.error
       } catch (err) {
-        if (!silent) {
+        if (seq === ipProbeSeqRef.current && !silent) {
           notifyError('Outbound IP check failed', {
             description: err instanceof Error ? err.message : undefined,
           })
         }
+        return false
       } finally {
-        setProbingIp(false)
+        if (seq === ipProbeSeqRef.current) {
+          setProbingIp(false)
+        }
       }
     },
-    [activeNodeName]
+    []
+  )
+
+  // Serialize outbound IP check BEFORE the 13-service unlock batch so IP never starves behind PROBE_CONCURRENCY=10.
+  const runQuickProbe = useCallback(
+    async (silent = false) => {
+      const targetAtStart = activeProbeTargetRef.current
+      const expectedIpSeq = ipProbeSeqRef.current + 1
+      const ipOk = await runOutboundIpProbe(silent)
+      if (
+        ipProbeSeqRef.current !== expectedIpSeq ||
+        activeProbeTargetRef.current !== targetAtStart ||
+        (concordRpc.isNative && vpnRef.current.state !== 'CONNECTED')
+      ) {
+        return ipOk
+      }
+      const svcOk = await runServiceProbe(silent)
+      return ipOk || svcOk
+    },
+    [runOutboundIpProbe, runServiceProbe]
   )
 
   useEffect(() => {
@@ -580,8 +763,28 @@ export function App() {
   }, [vpn.state])
 
   useEffect(() => {
+    if (prevProfileIdRef.current !== undefined && prevProfileIdRef.current !== activeProfileId) {
+      delayTimesRef.current = {}
+      setDelays({})
+      resetProbeState()
+      if (concordRpc.isNative && vpnRef.current.state === 'CONNECTED') {
+        setProxyGroups({ order: [], groups: [], nodes: [] })
+      }
+    }
+    prevProfileIdRef.current = activeProfileId
     autoProbedRef.current = false
-  }, [activeProfileId])
+  }, [activeProfileId, resetProbeState])
+
+  useEffect(() => {
+    if (
+      prevActiveNodeRef.current !== null &&
+      prevActiveNodeRef.current !== activeNodeName &&
+      vpnRef.current.state === 'CONNECTED'
+    ) {
+      resetProbeState()
+    }
+    prevActiveNodeRef.current = activeNodeName
+  }, [activeNodeName, resetProbeState])
 
   useEffect(() => {
     if (autoProbedRef.current) return
@@ -589,16 +792,23 @@ export function App() {
     // Wait until proxyGroups snapshot arrives (unless running in DIRECT mode) so we never probe raw ISP IP by mistake
     if (proxyGroups.groups.length === 0 && general.mode !== 'direct') return
     autoProbedRef.current = true
-    void runServiceProbe(true)
-    void runOutboundIpProbe(true)
-  }, [runServiceProbe, runOutboundIpProbe, vpn.state, proxyGroups.groups.length, general.mode])
+    void runQuickProbe(true)
+  }, [runQuickProbe, vpn.state, proxyGroups.groups.length, general.mode, activeProfileId])
 
   const activeProfileName = useMemo(() => {
-    return profiles.find((p) => p.id === activeProfileId)?.name ?? 'Concord Reference'
+    return (
+      profiles.find((p) => p.id === activeProfileId)?.name ??
+      (concordRpc.isNative ? '' : 'Concord Reference')
+    )
   }, [profiles, activeProfileId])
 
   const handleToggleVpn = async () => {
+    if (concordRpc.isNative) {
+      await concordRpc.toggleVpn()
+      return
+    }
     const next = await concordRpc.toggleVpn()
+    vpnRef.current = next
     setVpn(next)
     notifySuccess(next.state === 'CONNECTED' ? t('toast.vpnConnected') : t('toast.vpnUpdated'))
   }
@@ -612,14 +822,17 @@ export function App() {
       notifyError(t('toast.modeFailed'), {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     }
   }
 
-  const handleUpdateVpnSettings = useCallback((patch: Partial<VpnSettings>) => {
-    const res = concordRpc.updateVpnSettings(patch)
+  const handleUpdateVpnSettings = useCallback(async (patch: Partial<VpnSettings>): Promise<boolean> => {
+    const res = concordRpc.isNative
+      ? await concordRpc.updateVpnSettingsAsync(patch)
+      : concordRpc.updateVpnSettings(patch)
     if (!res.ok) {
       notifyError(res.error || 'Settings update failed')
-      return
+      return false
     }
     if (res.settings) setVpnSettings(res.settings)
     else setVpnSettings((prev) => ({ ...prev, ...patch }))
@@ -627,6 +840,17 @@ export function App() {
     if (patch.tailscaleEnabled !== undefined) {
       void concordRpc.getCoreStats().then(setStats).catch(() => {})
     }
+
+    const corePatchKeys: Array<keyof VpnSettings> = [
+      'ipv6',
+      'allowLan',
+      'logLevel',
+      'findProcessMode',
+      'unifiedDelay',
+      'tcpConcurrent',
+      'mixedPort',
+    ]
+    const touchedCore = corePatchKeys.some((k) => patch[k] !== undefined)
 
     // In offline Demo mode only, mirror hot-patchable fields locally (Android :vpn already hot-patches Concord core)
     if (!concordRpc.isNative && vpnRef.current.state === 'CONNECTED') {
@@ -645,33 +869,56 @@ export function App() {
       if (patch.unifiedDelay !== undefined) corePatch.unifiedDelay = patch.unifiedDelay
       if (patch.tcpConcurrent !== undefined) corePatch.tcpConcurrent = patch.tcpConcurrent
       if (Object.keys(corePatch).length > 0) {
-        void concordRpc.patchConfig(corePatch).catch(() => {})
+        void concordRpc
+          .patchConfig(corePatch)
+          .then(() => concordRpc.getGeneralState())
+          .then(setGeneral)
+          .catch(() => {})
       }
+    } else if (concordRpc.isNative && touchedCore && vpnRef.current.state === 'CONNECTED') {
+      void concordRpc.getGeneralState().then(setGeneral).catch(() => {})
     }
+
     setSettingsSavedAt(Date.now())
     notifySettingsSaved(tRef.current('toast.settingsSaved'))
+    return true
   }, [])
 
   const handleReleaseMemory = useCallback(async () => {
-    await concordRpc.releaseMemory()
-    const fresh = await concordRpc.getCoreStats()
-    setStats(fresh)
-    void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
-    notifyInfo(tRef.current('toast.poolTrimmed'))
-  }, [applyProcessMem])
-
-  const handleSelectProxy = useCallback(async (group: string, proxy: string) => {
     try {
-      await concordRpc.selectProxy(group, proxy)
-      const freshGroups = await concordRpc.getProxyGroups()
-      setProxyGroups(freshGroups)
-      notifySuccess(`${group} → ${proxy}`)
+      await concordRpc.releaseMemory()
+      const fresh = await concordRpc.getCoreStats()
+      setStats(fresh)
+      void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
+      notifyInfo(tRef.current('toast.poolTrimmed'))
     } catch (err) {
-      notifyError('Selection failed', {
+      notifyError('Memory trim failed', {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     }
-  }, [])
+  }, [applyProcessMem])
+
+  const handleSelectProxy = useCallback(
+    async (group: string, proxy: string) => {
+      const seq = ++selectSeqRef.current
+      try {
+        await concordRpc.selectProxy(group, proxy)
+        const freshGroups = await concordRpc.getProxyGroups()
+        if (seq === selectSeqRef.current) {
+          setProxyGroups(freshGroups)
+        }
+        resetProbeState()
+        notifySuccess(`${group} → ${proxy}`)
+      } catch (err) {
+        notifyError('Selection failed', {
+          description: err instanceof Error ? err.message : undefined,
+        })
+        throw err
+      }
+    },
+    [resetProbeState]
+  )
 
   const handleTestSingle = useCallback(
     async (
@@ -679,15 +926,22 @@ export function App() {
       groupTestUrl?: string,
       expectedStatus?: string | null
     ) => {
-      const settings = vpnSettingsRef.current
-      const effectiveUrl = settings.testUrl.trim() || groupTestUrl?.trim() || ''
-      const res = await concordRpc.testDelay(
-        proxy,
-        effectiveUrl,
-        settings.testTimeoutMs,
-        expectedStatus
-      )
-      setDelays((prev) => ({ ...prev, [res.name]: res.value }))
+      try {
+        const settings = vpnSettingsRef.current
+        const effectiveUrl = settings.testUrl.trim() || groupTestUrl?.trim() || ''
+        const res = await concordRpc.testDelay(
+          proxy,
+          effectiveUrl,
+          settings.testTimeoutMs,
+          expectedStatus
+        )
+        delayTimesRef.current[res.name] = Date.now()
+        setDelays((prev) => ({ ...prev, [res.name]: res.value }))
+      } catch (err) {
+        notifyError('Latency test failed', {
+          description: err instanceof Error ? err.message : undefined,
+        })
+      }
     },
     []
   )
@@ -707,7 +961,7 @@ export function App() {
       groupTestUrl?: string,
       expectedStatus?: string | null
     ) =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         if (delayBatchCancelRef.current) {
           delayBatchCancelRef.current()
           delayBatchCancelRef.current = null
@@ -721,30 +975,44 @@ export function App() {
         const effectiveUrl = settings.testUrl.trim() || groupTestUrl?.trim() || ''
         setBatchTesting(true)
         let settled = false
-        const settle = () => {
+        const settleResolve = () => {
           if (settled) return
           settled = true
           resolve()
         }
+        const settleReject = (err: Error) => {
+          if (settled) return
+          settled = true
+          reject(err)
+        }
         const unsub = concordRpc.runDelayBatch(
           proxies,
           (res) => {
+            delayTimesRef.current[res.name] = Date.now()
             setDelays((prev) => ({ ...prev, [res.name]: res.value }))
           },
           () => {
             delayBatchCancelRef.current = null
             setBatchTesting(false)
             notifySuccess(`${tRef.current('proxies.tested')} (${proxies.length})`)
-            settle()
+            settleResolve()
           },
           effectiveUrl,
           settings.testTimeoutMs,
           settings.testConcurrency,
-          expectedStatus
+          expectedStatus,
+          (err) => {
+            delayBatchCancelRef.current = null
+            setBatchTesting(false)
+            notifyError('Batch latency test failed', { description: err.message })
+            settleReject(err)
+          }
         )
-        delayBatchCancelRef.current = () => {
-          unsub()
-          settle()
+        if (!settled) {
+          delayBatchCancelRef.current = () => {
+            unsub()
+            settleReject(new Error('Latency test cancelled'))
+          }
         }
       }),
     []
@@ -809,7 +1077,9 @@ export function App() {
         return
       }
       reloadProfiles()
-      void refreshCoreSnapshot()
+      if (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED') {
+        void refreshCoreSnapshot()
+      }
       notifySuccess(tRef.current('profiles.active'))
     },
     [reloadProfiles, refreshCoreSnapshot]
@@ -823,55 +1093,95 @@ export function App() {
         return
       }
       reloadProfiles()
+      if (id === activeProfileIdRef.current) {
+        delayTimesRef.current = {}
+        setDelays({})
+        resetProbeState()
+        autoProbedRef.current = false
+        if (concordRpc.isNative && vpnRef.current.state === 'CONNECTED') {
+          setProxyGroups({ order: [], groups: [], nodes: [] })
+        }
+        void refreshCoreSnapshot()
+      }
       notifySuccess(tRef.current('profiles.updated'))
     },
-    [reloadProfiles]
+    [reloadProfiles, resetProbeState, refreshCoreSnapshot]
   )
 
   const handleDeleteProfile = useCallback(
     (id: string) => {
+      const wasActive = id === activeProfileIdRef.current
       const res = concordRpc.deleteProfile(id)
       if (!res.ok) {
         notifyError('Unable to delete profile', { description: res.error })
         return
       }
       reloadProfiles()
+      if (wasActive && (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED')) {
+        void refreshCoreSnapshot()
+      }
       notifyInfo(tRef.current('profiles.delete'))
     },
-    [reloadProfiles]
+    [reloadProfiles, refreshCoreSnapshot]
   )
 
-  const handleToggleBypass = useCallback((pkg: string) => {
-    setBypassPackages((prev) => {
-      const next = prev.includes(pkg) ? prev.filter((p) => p !== pkg) : [...prev, pkg]
-      const res = concordRpc.setBypassPackages(next)
-      if (res.restartRequired) setBypassDirty(true)
-      return next
-    })
+  const handleToggleBypass = useCallback((pkg: string): boolean => {
+    const prev = bypassPackagesRef.current
+    const next = prev.includes(pkg) ? prev.filter((p) => p !== pkg) : [...prev, pkg]
+    const res = concordRpc.setBypassPackages(next)
+    if (!res.ok) {
+      notifyError('Failed to update bypass apps', { description: res.error })
+      return false
+    }
+    bypassPackagesRef.current = next
+    setBypassPackages(next)
+    if (res.restartRequired) setBypassDirty(true)
+    return true
   }, [])
 
   const handleChangeBypassMode = useCallback(
     (mode: BypassMode) => {
-      handleUpdateVpnSettings({ bypassMode: mode })
+      void handleUpdateVpnSettings({ bypassMode: mode })
     },
     [handleUpdateVpnSettings]
   )
 
   const handleRestartVpn = useCallback(async () => {
-    await concordRpc.restartVpn()
-    setBypassDirty(false)
-    notifySuccess(tRef.current('toast.vpnConnected'))
+    try {
+      await concordRpc.restartVpn()
+      if (!concordRpc.isNative) {
+        setBypassDirty(false)
+        notifySuccess(tRef.current('toast.vpnConnected'))
+      }
+    } catch (err) {
+      notifyError('Failed to restart VPN', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleCloseConnection = useCallback(async (id: number) => {
-    await concordRpc.closeConnections([id], false)
-    setConnections((prev) => prev.filter((c) => c.id !== id))
+    try {
+      await concordRpc.closeConnections([id], false)
+      setConnections((prev) => prev.filter((c) => c.id !== id))
+    } catch (err) {
+      notifyError('Failed to close connection', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleCloseAllConnections = useCallback(async () => {
-    await concordRpc.closeConnections(null, true)
-    setConnections([])
-    notifyInfo(tRef.current('flows.flushed'))
+    try {
+      await concordRpc.closeConnections(null, true)
+      setConnections([])
+      notifyInfo(tRef.current('flows.flushed'))
+    } catch (err) {
+      notifyError('Failed to close connections', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+      throw err
+    }
   }, [])
 
   const handleExecuteAiAction = async (proposal: AiActionProposal) => {
@@ -892,24 +1202,32 @@ export function App() {
         const grpName = String(proposal.params.group || activeGroupName)
         const grp = proxyGroups.groups.find((g) => g.name === grpName) ?? primaryGroup
         const targets = (grp?.all ?? []).filter((n) => n !== 'DIRECT' && n !== 'REJECT')
-        if (targets.length > 0) {
-          await handleTestGroup(targets, grp?.testUrl, grp?.expectedStatus)
+        if (targets.length === 0) {
+          throw new Error('No testable nodes in target proxy group')
         }
+        await handleTestGroup(targets, grp?.testUrl, grp?.expectedStatus)
         return
       }
       case 'probe_services': {
-        await runServiceProbe(false)
-        await runOutboundIpProbe(false)
+        const ok = await runQuickProbe(false)
+        if (!ok) throw new Error('Probe failed')
         return
       }
       case 'toggle_bypass_app': {
         const pkg = String(proposal.params.packageName || '')
         if (!pkg) throw new Error('Missing packageName')
-        handleToggleBypass(pkg)
+        if (!handleToggleBypass(pkg)) {
+          throw new Error('Failed to update bypass packages')
+        }
         return
       }
       case 'toggle_tailscale': {
-        handleUpdateVpnSettings({ tailscaleEnabled: Boolean(proposal.params.enabled) })
+        const ok = await handleUpdateVpnSettings({
+          tailscaleEnabled: Boolean(proposal.params.enabled),
+        })
+        if (!ok) {
+          throw new Error('Failed to update Tailscale setting')
+        }
         return
       }
       case 'release_memory': {
@@ -931,33 +1249,49 @@ export function App() {
     }
   }
 
-  const handleApplyCompose = useCallback(async (recipeId: string, payload: Record<string, unknown>) => {
-    try {
-      const res = await concordRpc.applyComposeRecipe(recipeId, payload)
-      if (res.compose) setComposeReport(res.compose)
-      if (res.warnings) setWarnings(res.warnings)
-      notifySuccess(tRef.current('toast.composeApplied'))
-    } catch (err) {
-      notifyError('Compose override failed', {
-        description: err instanceof Error ? err.message : undefined,
-      })
-      throw err
-    }
-  }, [])
+  const handleApplyCompose = useCallback(
+    async (recipeId: string, payload: Record<string, unknown>) => {
+      try {
+        const res = await concordRpc.applyComposeRecipe(recipeId, payload)
+        if (res.compose) setComposeReport(res.compose)
+        if (res.warnings) setWarnings(res.warnings)
+        void refreshCoreSnapshot()
+        notifySuccess(tRef.current('toast.composeApplied'))
+      } catch (err) {
+        notifyError('Compose override failed', {
+          description: err instanceof Error ? err.message : undefined,
+        })
+        throw err
+      }
+    },
+    [refreshCoreSnapshot]
+  )
 
   const handleRefreshStats = useCallback(() => {
     void concordRpc.getCoreStats().then(setStats).catch(() => {})
   }, [])
 
   const handleRefreshModules = useCallback(async () => {
-    const fresh = await concordRpc.getMitmModuleStatus()
-    setModules(fresh)
-    notifyInfo(tRef.current('mitm.refresh'))
+    try {
+      const fresh = await concordRpc.getMitmModuleStatus()
+      setModules(fresh)
+      notifyInfo(tRef.current('mitm.refresh'))
+    } catch (err) {
+      notifyError('Module refresh failed', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleSyncRemoteModules = useCallback(async () => {
-    await concordRpc.fetchMitmModule(null)
-    notifySuccess(tRef.current('toast.modulesSynced'))
+    try {
+      await concordRpc.fetchMitmModule(null)
+      notifySuccess(tRef.current('toast.modulesSynced'))
+    } catch (err) {
+      notifyError('Module sync failed', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleExportMitmCert = useCallback((pem: string) => {
@@ -983,30 +1317,59 @@ export function App() {
       vpnSettings: safeVpnSettings,
       homeLayout: homeLayoutRef.current,
     }
-    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'prisme-concord-preferences.json'
-    a.click()
-    URL.revokeObjectURL(url)
-    notifySuccess(tRef.current('toast.settingsExported'))
+    const res = concordRpc.exportPreferencesJson(JSON.stringify(bundle, null, 2))
+    if (res.ok) {
+      notifySuccess(
+        tRef.current('toast.settingsExported'),
+        res.path ? { description: res.path } : undefined
+      )
+    } else {
+      notifyError(res.error || 'Export failed')
+    }
   }, [])
 
   const handleImportPreferences = useCallback(
-    (jsonText: string) => {
+    async (jsonText: string) => {
       try {
-        const parsed = JSON.parse(jsonText) as {
-          language?: LanguagePreference
+        const raw = JSON.parse(jsonText) as unknown
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          notifyError(tRef.current('toast.settingsInvalid'))
+          return
+        }
+        const parsed = raw as {
+          language?: unknown
           optical?: Partial<OpticalPreferences>
-          vpnSettings?: Partial<VpnSettings>
+          vpnSettings?: unknown
           homeLayout?: unknown
         }
-        if (parsed.language) setLangPref(parsed.language)
-        if (parsed.optical) updatePrefs(parsed.optical)
-        if (parsed.vpnSettings) handleUpdateVpnSettings(parsed.vpnSettings)
-        if (parsed.homeLayout !== undefined) {
+        let appliedAny = false
+        if (parsed.language !== undefined && isValidLanguagePreference(parsed.language)) {
+          setLangPref(parsed.language)
+          appliedAny = true
+        }
+        if (parsed.optical && typeof parsed.optical === 'object' && !Array.isArray(parsed.optical)) {
+          updatePrefs(sanitizeOpticalPrefs(parsed.optical, prefsRef.current))
+          appliedAny = true
+        }
+        if (
+          parsed.vpnSettings &&
+          typeof parsed.vpnSettings === 'object' &&
+          !Array.isArray(parsed.vpnSettings)
+        ) {
+          const cleanVpn = sanitizeVpnSettingsPatch(parsed.vpnSettings)
+          if (Object.keys(cleanVpn).length > 0) {
+            const ok = await handleUpdateVpnSettings(cleanVpn)
+            if (!ok) return
+            appliedAny = true
+          }
+        }
+        if (Array.isArray(parsed.homeLayout)) {
           handleChangeHomeLayout(normalizeHomeLayout(parsed.homeLayout))
+          appliedAny = true
+        }
+        if (!appliedAny) {
+          notifyError(tRef.current('toast.settingsInvalid'))
+          return
         }
         notifySuccess(tRef.current('toast.settingsImported'))
       } catch {
@@ -1019,11 +1382,11 @@ export function App() {
   const handleImportPackZipFile = useCallback(async (file: File) => {
     try {
       const parsed = await parseBrowserPackZip(file)
-      setPacks((prev) => {
-        const existing = prev.find((p) => p.id === parsed.id)
-        if (existing) revokePackAssets(existing)
-        return [parsed, ...prev.filter((p) => p.id !== parsed.id)]
-      })
+      const existing = packsRef.current.find((p) => p.id === parsed.id)
+      if (existing) revokePackAssets(existing)
+      const nextPacks = [parsed, ...packsRef.current.filter((p) => p.id !== parsed.id)]
+      packsRef.current = nextPacks
+      setPacks(nextPacks)
       setActivePackId(parsed.id)
       notifySuccess(`${tRef.current('toast.packActivated')}: ${parsed.name}`)
     } catch (err) {
@@ -1037,34 +1400,47 @@ export function App() {
     try {
       const imported = await concordRpc.pickNativePackZip()
       if (!imported) return
+      const res = concordRpc.setNativeActivePack(imported.id)
       const refreshed = concordRpc.listNativePacks()
       if (refreshed) {
+        packsRef.current = refreshed.packs
         setPacks(refreshed.packs)
-        setActivePackId(imported.id)
+        setActivePackId(res.ok ? imported.id : refreshed.activePackId)
       }
-      concordRpc.setNativeActivePack(imported.id)
+      if (!res.ok) {
+        throw new Error(res.error || tRef.current('toast.packRejected'))
+      }
       notifySuccess(`${tRef.current('toast.packActivated')}: ${imported.name}`)
     } catch (err) {
       notifyError(tRef.current('toast.packRejected'), {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     }
   }, [])
 
   const handleActivatePack = useCallback((packId: string | null) => {
     if (concordRpc.isNative) {
-      concordRpc.setNativeActivePack(packId ?? '')
+      const res = concordRpc.setNativeActivePack(packId ?? '')
+      if (!res.ok) {
+        notifyError(res.error || 'Failed to switch pack')
+        return
+      }
     }
     setActivePackId(packId)
     notifyInfo(packId ? tRef.current('toast.packActivated') : tRef.current('toast.packRestored'))
   }, [])
 
   const handleDeletePack = useCallback((packId: string) => {
+    if (concordRpc.isNative) {
+      const res = concordRpc.deleteNativePack(packId)
+      if (!res.ok) {
+        notifyError(res.error || 'Failed to delete pack')
+        return
+      }
+    }
     const target = packsRef.current.find((p) => p.id === packId)
     if (target) revokePackAssets(target)
-    if (concordRpc.isNative) {
-      concordRpc.deleteNativePack(packId)
-    }
     setPacks((prev) => prev.filter((p) => p.id !== packId))
     if (activePackIdRef.current === packId) setActivePackId(null)
     notifyInfo(tRef.current('toast.packRemoved'))
@@ -1079,26 +1455,51 @@ export function App() {
   }, [navigateToTab])
 
   const handleClearDnsCache = useCallback(async () => {
-    await concordRpc.dnsClearCache()
-    notifySuccess(tRef.current('toast.dnsCleared'))
+    try {
+      await concordRpc.dnsClearCache()
+      notifySuccess(tRef.current('toast.dnsCleared'))
+    } catch (err) {
+      notifyError('Failed to clear DNS cache', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleFlushFakeIp = useCallback(async () => {
-    await concordRpc.dnsFlushFakeIp()
-    notifySuccess(tRef.current('toast.fakeIpFlushed'))
+    try {
+      await concordRpc.dnsFlushFakeIp()
+      notifySuccess(tRef.current('toast.fakeIpFlushed'))
+    } catch (err) {
+      notifyError('Failed to flush Fake-IP pool', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
   }, [])
 
   const handleUpdateGeoDb = useCallback(async () => {
-    await concordRpc.geoUpdate('MMDB')
-    await concordRpc.geoUpdate('GEOSITE')
-    notifySuccess(tRef.current('toast.geoUpdated'))
+    try {
+      await concordRpc.geoUpdate('MMDB')
+      await concordRpc.geoUpdate('GEOSITE')
+      notifySuccess(tRef.current('toast.geoUpdated'))
+    } catch (err) {
+      notifyError('GeoDB update failed', {
+        description: err instanceof Error ? err.message : undefined,
+      })
+      throw err
+    }
   }, [])
 
   const handleSetPressure = useCallback(
     async (level: 0 | 1 | 2 | 3) => {
-      await concordRpc.setPressure(level)
-      void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
-      notifyInfo(`core.setPressure(${level})`)
+      try {
+        await concordRpc.setPressure(level)
+        void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
+        notifyInfo(`core.setPressure(${level})`)
+      } catch (err) {
+        notifyError('Memory pressure update failed', {
+          description: err instanceof Error ? err.message : undefined,
+        })
+      }
     },
     [applyProcessMem]
   )
@@ -1135,14 +1536,21 @@ export function App() {
         accentHex={accentHex}
       />
 
-      {isCompanionChatActive && (
+      {vpnSettings.aiEnabled && visitedTabs.companion && (
         <div
           key="companion"
-          data-tab-panel="companion"
-          data-tab-direction={navDirection}
-          className={`overflow-x-clip ${pageEnterClass ?? ''}`}
+          data-keep-alive-tab="companion"
+          data-tab-panel={isCompanionChatActive ? 'companion' : undefined}
+          data-tab-direction={isCompanionChatActive ? navDirection : undefined}
+          hidden={!isCompanionChatActive}
+          className={
+            isCompanionChatActive
+              ? `overflow-x-clip ${pageEnterClass ?? ''}`
+              : 'hidden'
+          }
         >
           <CompanionChatView
+            isActive={isCompanionChatActive}
             activePack={activePack}
             vpnState={vpn.state}
             vpnSettings={vpnSettings}
@@ -1151,7 +1559,7 @@ export function App() {
             isNative={concordRpc.isNative}
             traffic={traffic}
             activeNodeName={activeNodeName}
-            activeDelayMs={delays[activeNodeName] ?? null}
+            activeDelayMs={activeDelayMs}
             favoriteNodes={favoriteNodes}
             fastestAltNode={fastestAltNode}
             bottomNavVisible={showMobileBottomNav}
@@ -1163,7 +1571,7 @@ export function App() {
                 activeProfileName,
                 activeGroupName,
                 activeNodeName,
-                activeDelayMs: delays[activeNodeName] ?? null,
+                activeDelayMs,
                 proxyGroups,
                 delays,
                 services,
@@ -1180,12 +1588,12 @@ export function App() {
             onOpenStudio={() => openSettingsCategory('appearance')}
             onToggleVpn={handleToggleVpn}
             onQuickProbe={() => {
-              void runOutboundIpProbe(false)
-              void runServiceProbe(false)
+              void runQuickProbe(false)
             }}
-            onReleaseMemory={handleReleaseMemory}
+            onReleaseMemory={() => handleReleaseMemory().catch(() => {})}
             onSwitchNode={(nodeName) => {
-              void handleSelectProxy(activeGroupName, nodeName)
+              if (!primaryProxyView.selectableGroupName) return
+              void handleSelectProxy(primaryProxyView.selectableGroupName, nodeName).catch(() => {})
             }}
             onExecuteAction={handleExecuteAiAction}
           />
@@ -1355,7 +1763,7 @@ export function App() {
                 trafficHistory={trafficHistory}
                 activeProfileName={activeProfileName}
                 activeNodeName={activeNodeName}
-                activeDelayMs={delays[activeNodeName] ?? null}
+                activeDelayMs={activeDelayMs}
                 favoriteNodes={favoriteNodes}
                 fastestAltNode={fastestAltNode}
                 aiEnabled={vpnSettings.aiEnabled}
@@ -1371,13 +1779,15 @@ export function App() {
                 onCommitHomeLayout={handleCommitHomeLayout}
                 onResetHomeLayout={handleResetHomeLayout}
                 onToggleVpn={handleToggleVpn}
-                onChangeMode={handleChangeMode}
+                onChangeMode={(mode) => handleChangeMode(mode).catch(() => {})}
                 onProbeServices={() => void runServiceProbe(false)}
                 onProbeOutboundIp={() => void runOutboundIpProbe(false)}
-                onReleaseMemory={handleReleaseMemory}
+                onQuickProbe={() => void runQuickProbe(false)}
+                onReleaseMemory={() => handleReleaseMemory().catch(() => {})}
                 onOpenStudio={() => openSettingsCategory('appearance')}
                 onSwitchNode={(nodeName) => {
-                  void handleSelectProxy(activeGroupName, nodeName)
+                  if (!primaryProxyView.selectableGroupName) return
+                  void handleSelectProxy(primaryProxyView.selectableGroupName, nodeName).catch(() => {})
                 }}
                 onOpenAiChat={() => navigateToTab('companion')}
               />
@@ -1394,15 +1804,17 @@ export function App() {
               className={activeTab === 'proxies' ? pageEnterClass : 'hidden'}
             >
               <ProxiesView
+                mode={general.mode}
+                activeProfileId={activeProfileId}
                 proxyGroups={proxyGroups}
                 delays={delays}
                 pinnedNodes={pinnedNodes}
                 accentHex={accentHex}
                 batchTesting={batchTesting}
                 unifiedDelay={general.unifiedDelay ?? vpnSettings.unifiedDelay}
-                onSelectProxy={handleSelectProxy}
+                onSelectProxy={(g, p) => handleSelectProxy(g, p).catch(() => {})}
                 onTestSingle={handleTestSingle}
-                onTestGroup={handleTestGroup}
+                onTestGroup={(ps, url, exp) => handleTestGroup(ps, url, exp).catch(() => {})}
                 onCancelTestGroup={handleCancelTestGroup}
                 onTogglePin={handleTogglePin}
               />
@@ -1418,6 +1830,7 @@ export function App() {
               className={activeTab === 'profiles' ? pageEnterClass : 'hidden'}
             >
               <ProfilesBypassView
+                isActive={activeTab === 'profiles' && !isCompanionChatActive}
                 profiles={profiles}
                 activeProfileId={activeProfileId}
                 warnings={warnings}
@@ -1450,6 +1863,7 @@ export function App() {
               className={activeTab === 'network' ? pageEnterClass : 'hidden'}
             >
               <NetworkView
+                isActive={activeTab === 'network' && !isCompanionChatActive}
                 connections={connections}
                 rules={rules}
                 modules={modules}
@@ -1487,6 +1901,7 @@ export function App() {
               <SettingsView
                 initialCategory={settingsNavSignal.category}
                 categorySignal={settingsNavSignal}
+                coreResetKey={coreResetKey}
                 prefs={prefs}
                 vpnSettings={vpnSettings}
                 processMem={processMem}

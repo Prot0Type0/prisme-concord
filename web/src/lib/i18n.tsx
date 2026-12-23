@@ -368,6 +368,7 @@ const EN_MESSAGES = {
   'rules.typeLabel': 'Rule Type',
   'rules.typeAll': 'All Rule Types',
   'rules.fallback': '(fallback match)',
+  'rules.empty': 'No routing rules match the current filter.',
 
   'mitm.modulesTitle': 'Concord MITM Modules',
   'mitm.modulesSub': 'Surge .sgmodule · Loon · Quantumult X · Stash',
@@ -464,7 +465,7 @@ const EN_MESSAGES = {
   'settings.vpn.mixedPortInherit': '0 — Inherit YAML profile',
   'settings.vpn.mixedPortCustom': 'Custom port (0–65535)',
   'settings.about.title': 'About & Open-Source License',
-  'settings.about.license': 'Prisme Concord v0.2.9 · Licensed under GNU GPL-3.0-or-later',
+  'settings.about.license': 'Prisme Concord v0.2.10 · Licensed under GNU GPL-3.0-or-later',
   'settings.about.warranty': 'Distributed without any warranty (GPL-3.0 §15–16). Source code & license included in repository.',
   'settings.about.credits': 'Built on concord-net/concord (GPL-3.0), bilalgursen/liquid-glass (MIT), React, Vite, Tailwind CSS, Lucide & fflate.',
   'settings.about.checkUpdates': 'Check Updates',
@@ -913,6 +914,7 @@ const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   'rules.typeLabel': '规则类型',
   'rules.typeAll': '全部类型',
   'rules.fallback': '（兜底匹配）',
+  'rules.empty': '当前筛选条件下无匹配路由规则',
 
   'mitm.modulesTitle': 'Concord MITM 模块',
   'mitm.modulesSub': '兼容 Surge .sgmodule · Loon · Quantumult X · Stash',
@@ -1008,7 +1010,7 @@ const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   'settings.vpn.mixedPortInherit': '0 — 继承 YAML 配置原值',
   'settings.vpn.mixedPortCustom': '自定义端口 (0–65535)',
   'settings.about.title': '关于与开源许可证',
-  'settings.about.license': 'Prisme Concord v0.2.9 · 采用 GNU GPL-3.0-or-later 开源协议',
+  'settings.about.license': 'Prisme Concord v0.2.10 · 采用 GNU GPL-3.0-or-later 开源协议',
   'settings.about.warranty': '本软件按原样提供，不附带任何担保（GPL-3.0 §15–16）；完整源码与协议见仓库。',
   'settings.about.credits': '核心依赖：concord-net/concord (GPL-3.0)、bilalgursen/liquid-glass (MIT)、React、Vite、Tailwind CSS、Lucide 与 fflate。',
   'settings.about.checkUpdates': '检查更新',
@@ -1454,6 +1456,7 @@ const JA_MESSAGES: Record<MessageKey, string> = {
   'rules.typeLabel': 'ルール種別',
   'rules.typeAll': 'すべての種別',
   'rules.fallback': '（最終フォールバック）',
+  'rules.empty': '条件に一致するルールはありません',
 
   'mitm.modulesTitle': 'Concord MITM モジュール',
   'mitm.modulesSub': 'Surge .sgmodule · Loon · Quantumult X · Stash 対応',
@@ -1549,7 +1552,7 @@ const JA_MESSAGES: Record<MessageKey, string> = {
   'settings.vpn.mixedPortInherit': '0 — YAML プロファイル継承',
   'settings.vpn.mixedPortCustom': 'カスタムポート (0–65535)',
   'settings.about.title': 'このアプリとオープンソースライセンス',
-  'settings.about.license': 'Prisme Concord v0.2.9 · GNU GPL-3.0-or-later ライセンス',
+  'settings.about.license': 'Prisme Concord v0.2.10 · GNU GPL-3.0-or-later ライセンス',
   'settings.about.warranty': '本ソフトウェアは無保証で提供されます（GPL-3.0 §15–16）。ソースコードと全文はリポジトリを参照してください。',
   'settings.about.credits': '主要 OSS：concord-net/concord (GPL-3.0), bilalgursen/liquid-glass (MIT), React, Vite, Tailwind CSS, Lucide, fflate。',
   'settings.about.checkUpdates': 'アップデート確認',
@@ -1659,14 +1662,21 @@ export function resolveSystemLocale(): ResolvedLocale {
   return 'en'
 }
 
+const VALID_LANG_PREFS: ReadonlySet<string> = new Set<LanguagePreference>(['auto', 'zh-CN', 'en', 'ja'])
+
+export function isValidLanguagePreference(value: unknown): value is LanguagePreference {
+  return typeof value === 'string' && VALID_LANG_PREFS.has(value)
+}
+
 export function resolveLocale(pref: LanguagePreference): ResolvedLocale {
-  return pref === 'auto' ? resolveSystemLocale() : pref
+  if (pref === 'zh-CN' || pref === 'en' || pref === 'ja') return pref
+  return resolveSystemLocale()
 }
 
 export function loadLanguagePreference(): LanguagePreference {
   try {
     const raw = localStorage.getItem(LANG_STORAGE_KEY)
-    if (raw === 'auto' || raw === 'zh-CN' || raw === 'en' || raw === 'ja') return raw
+    if (isValidLanguagePreference(raw)) return raw
   } catch {
     // ignore storage errors
   }
@@ -1687,9 +1697,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const locale = useMemo(() => resolveLocale(langPref), [langPref])
 
   const setLangPref = useCallback((pref: LanguagePreference) => {
-    setLangPrefState(pref)
+    const safePref: LanguagePreference = isValidLanguagePreference(pref) ? pref : 'auto'
+    setLangPrefState(safePref)
     try {
-      localStorage.setItem(LANG_STORAGE_KEY, pref)
+      localStorage.setItem(LANG_STORAGE_KEY, safePref)
     } catch {
       // ignore
     }
@@ -1700,7 +1711,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [locale])
 
   const t = useCallback(
-    (key: MessageKey) => DICTS[locale][key] ?? EN_MESSAGES[key] ?? key,
+    (key: MessageKey) => DICTS[locale]?.[key] ?? EN_MESSAGES[key] ?? key,
     [locale]
   )
 

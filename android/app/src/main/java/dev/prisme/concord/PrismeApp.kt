@@ -59,6 +59,7 @@ class PrismeApp : Application() {
         }
     }
 
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         val pressure = ConcordCore.mapTrimMemoryToPressure(level)
@@ -73,7 +74,15 @@ class PrismeApp : Application() {
                 }
             }
         } else if (pressure >= 1) {
-            activeUiIpcClient?.sendMemoryPressureAsync(pressure, release = true)
+            val isRunningPressure = level == TRIM_MEMORY_RUNNING_MODERATE ||
+                level == TRIM_MEMORY_RUNNING_LOW ||
+                level == TRIM_MEMORY_RUNNING_CRITICAL
+            val forwardedPressure = if (isRunningPressure) pressure else 1
+            activeUiIpcClient?.sendMemoryPressureAsync(
+                level = forwardedPressure,
+                release = isRunningPressure && pressure >= 2,
+                fromUiTrim = !isRunningPressure,
+            )
         }
     }
 
@@ -86,7 +95,7 @@ class PrismeApp : Application() {
                 runCatching { ConcordCore.releaseMemory() }
             }
         } else {
-            activeUiIpcClient?.sendMemoryPressureAsync(3, release = true)
+            activeUiIpcClient?.sendMemoryPressureAsync(level = 2, release = true, fromUiTrim = true)
         }
     }
 

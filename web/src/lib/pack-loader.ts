@@ -53,14 +53,14 @@ function joinRelative(baseDir: string, rel: string): string {
 function sanitizeDialogueText(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   // Strip control characters, bidi overrides, and angle brackets to enforce safe plain text
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>]/g, '').trim()
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069<>]/g, '').trim()
   if (!cleaned) return null
   return cleaned.slice(0, 120)
 }
 
 export function sanitizePersonaHint(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>]/g, '').trim()
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069<>]/g, '').trim()
   if (!cleaned) return undefined
   return cleaned.slice(0, 400)
 }
@@ -215,10 +215,20 @@ function resolveRigWithResolver(
           const url = resolveLayerPath(ov)
           if (url) resolvedOverrides[layerId] = url
         } else if (ov && typeof ov === 'object') {
-          const url = ov.file ? resolveLayerPath(ov.file) : undefined
-          resolvedOverrides[layerId] = {
-            ...ov,
-            file: url ?? ov.file,
+          const rawOverridePath = ov.file?.trim() || ov.src?.trim()
+          if (rawOverridePath) {
+            const url = resolveLayerPath(rawOverridePath)
+            if (!url) continue
+            resolvedOverrides[layerId] = {
+              ...ov,
+              file: url,
+              src: url,
+            }
+          } else {
+            const cleanOv = { ...ov }
+            delete cleanOv.file
+            delete cleanOv.src
+            resolvedOverrides[layerId] = cleanOv
           }
         }
       }
@@ -393,33 +403,42 @@ export function parsePackZipBytes(
     return url
   }
 
-  if (manifest.wallpapers) {
-    Object.values(manifest.wallpapers).forEach((p) => registerAsset(p))
-  }
-  if (manifest.companion?.fallbackSprite) {
-    registerAsset(manifest.companion.fallbackSprite)
-  }
-  if (manifest.companion?.moodSprites) {
-    Object.values(manifest.companion.moodSprites).forEach((p) => registerAsset(p))
-  }
-  if (manifest.companion?.dialogues || manifest.companion?.personaHint) {
-    manifest.companion = {
-      ...manifest.companion,
-      personaHint: sanitizePersonaHint(manifest.companion.personaHint),
-      dialogues: sanitizeDialogues(manifest.companion.dialogues),
-    }
-  }
-
   let live2dRig: Live2dRigManifest | null = null
-  const rigManifestRel = manifest.companion?.live2dManifest
-  if (rigManifestRel) {
-    const rigPath = sanitizeZipRelativePath(rigManifestRel)
-    if (rigPath && safeMap.has(rigPath)) {
-      const rigBytes = safeMap.get(rigPath)!
-      const rigRaw = JSON.parse(strFromU8(rigBytes)) as Live2dRigManifest
-      const rigDir = rigPath.includes('/') ? rigPath.slice(0, rigPath.lastIndexOf('/')) : ''
-      live2dRig = resolveRigWithResolver(rigRaw, rigDir, (rel) => registerAsset(rel))
+  try {
+    if (manifest.wallpapers) {
+      Object.values(manifest.wallpapers).forEach((p) => registerAsset(p))
     }
+    if (manifest.companion?.fallbackSprite) {
+      registerAsset(manifest.companion.fallbackSprite)
+    }
+    if (manifest.companion?.moodSprites) {
+      Object.values(manifest.companion.moodSprites).forEach((p) => registerAsset(p))
+    }
+    if (manifest.companion?.dialogues || manifest.companion?.personaHint) {
+      manifest.companion = {
+        ...manifest.companion,
+        personaHint: sanitizePersonaHint(manifest.companion.personaHint),
+        dialogues: sanitizeDialogues(manifest.companion.dialogues),
+      }
+    }
+
+    const rigManifestRel = manifest.companion?.live2dManifest
+    if (rigManifestRel) {
+      const rigPath = sanitizeZipRelativePath(rigManifestRel)
+      if (rigPath && safeMap.has(rigPath)) {
+        const rigBytes = safeMap.get(rigPath)!
+        const rigRaw = JSON.parse(strFromU8(rigBytes)) as Live2dRigManifest
+        const rigDir = rigPath.includes('/') ? rigPath.slice(0, rigPath.lastIndexOf('/')) : ''
+        live2dRig = resolveRigWithResolver(rigRaw, rigDir, (rel) => registerAsset(rel))
+      }
+    }
+  } catch (err) {
+    for (const url of Object.values(resolvedAssets)) {
+      if (url.startsWith('blob:')) {
+        URL.revokeObjectURL(url)
+      }
+    }
+    throw err
   }
 
   return {
@@ -453,15 +472,30 @@ export function revokePackAssets(pack: InstalledPack): void {
 
 export function resolvePackAssetUrl(pack: InstalledPack | null, relPath?: string | null): string | null {
   if (!pack || !relPath) return null
-  if (relPath.startsWith('blob:') || relPath.startsWith('http://') || relPath.startsWith('https://') || relPath.startsWith('/packs/')) {
-    return relPath
+  const trimmed = relPath.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('blob:')) {
+    if (pack.source === 'browser' && pack.resolvedAssets) {
+      return Object.values(pack.resolvedAssets).includes(trimmed) ? trimmed : null
+    }
+    return null
   }
-  const safe = sanitizeZipRelativePath(relPath)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return null
+  }
+  const base = (pack.baseUrl || `/packs/${encodeURIComponent(pack.id)}/`).replace(/\/+$/, '')
+  if (trimmed.startsWith('/packs/')) {
+    if (pack.source !== 'native' || !trimmed.startsWith(`${base}/`)) {
+      return null
+    }
+    const suffix = sanitizeZipRelativePath(trimmed.slice(base.length + 1))
+    return suffix ? `${base}/${suffix}` : null
+  }
+  const safe = sanitizeZipRelativePath(trimmed)
   if (!safe) return null
   if (pack.source === 'browser') {
     return pack.resolvedAssets?.[safe] ?? null
   }
-  const base = (pack.baseUrl || `/packs/${encodeURIComponent(pack.id)}/`).replace(/\/+$/, '')
   return `${base}/${safe}`
 }
 
@@ -528,10 +562,11 @@ export function resolveEffectiveLayers(
       if (typeof ov === 'string') {
         result.push({ ...layer, file: ov, src: ov })
       } else if (ov) {
+        const nextAsset = ov.file?.trim() || ov.src?.trim() || undefined
         result.push({
           ...layer,
-          file: ov.file ?? layer.file,
-          src: ov.file ?? layer.src,
+          file: nextAsset ?? layer.file,
+          src: nextAsset ?? layer.src,
           uv: ov.uv ?? layer.uv,
           texW: ov.texW ?? layer.texW,
           texH: ov.texH ?? layer.texH,

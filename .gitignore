@@ -7,6 +7,7 @@ web/dist/
 
 # Android / Gradle
 android/.gradle/
+android/.kotlin/
 android/.idea/
 android/local.properties
 android/build/
@@ -14,6 +15,7 @@ android/app/build/
 android/app/.cxx/
 android/app/src/main/jniLibs/**/*.so
 android/app/src/main/assets/www/
+android/app/src/main/assets/geodb/
 *.apk
 *.aab
 *.jks

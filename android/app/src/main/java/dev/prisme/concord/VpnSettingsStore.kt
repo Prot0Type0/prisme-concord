@@ -6,7 +6,6 @@ import org.json.JSONObject
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.URL
 import java.util.Locale
 
 data class VpnSettings(
@@ -241,7 +240,11 @@ class VpnSettingsStore internal constructor(
         cached?.let { return it }
         val loaded = if (settingsFile.isFile) {
             try {
-                mergeWithDefaults(VpnSettings(), JSONObject(settingsFile.readText(Charsets.UTF_8)))
+                mergeWithDefaults(
+                    base = VpnSettings(),
+                    patch = JSONObject(settingsFile.readText(Charsets.UTF_8)),
+                    lenient = true,
+                )
             } catch (_: Throwable) {
                 VpnSettings()
             }
@@ -346,7 +349,7 @@ class VpnSettingsStore internal constructor(
 
     fun updateSettings(patch: JSONObject): Pair<VpnSettings, VpnSettings> = synchronized(lock) {
         val previous = getSettings()
-        val updated = mergeWithDefaults(previous, patch)
+        val updated = mergeWithDefaults(previous, patch, lenient = false)
         val tmp = File(rootDir, "vpn_settings.json.tmp")
         val serialized = updated.toPersistedJson().toString(2)
         tmp.writeText(serialized, Charsets.UTF_8)
@@ -358,7 +361,11 @@ class VpnSettingsStore internal constructor(
         previous to updated
     }
 
-    private fun mergeWithDefaults(base: VpnSettings, patch: JSONObject): VpnSettings {
+    private fun mergeWithDefaults(
+        base: VpnSettings,
+        patch: JSONObject,
+        lenient: Boolean = false,
+    ): VpnSettings {
         val bypassMode = patch.optNullableString("bypassMode")?.lowercase()?.takeIf {
             it in VALID_BYPASS_MODES
         } ?: base.bypassMode
@@ -480,10 +487,14 @@ class VpnSettingsStore internal constructor(
             if (raw.isEmpty()) {
                 ""
             } else {
-                ExternalUrlValidator.normalizeControlUrl(raw)
-                    ?: throw IllegalArgumentException(
+                val normalized = ExternalUrlValidator.normalizeControlUrl(raw)
+                when {
+                    normalized != null -> normalized
+                    lenient -> base.tailscaleControlUrl
+                    else -> throw IllegalArgumentException(
                         "Invalid Tailscale control URL (must be https:// with a valid host and no credentials)",
                     )
+                }
             }
         } else {
             base.tailscaleControlUrl
@@ -517,9 +528,11 @@ class VpnSettingsStore internal constructor(
         val tailscaleDialerProxy = if (patch.has("tailscaleDialerProxy")) {
             val raw = patch.optNullableString("tailscaleDialerProxy")?.trim().orEmpty()
             if (raw.uppercase(Locale.US) == "TAILSCALE") {
-                throw IllegalArgumentException("tailscaleDialerProxy cannot reference TAILSCALE (self-loop)")
+                if (lenient) base.tailscaleDialerProxy
+                else throw IllegalArgumentException("tailscaleDialerProxy cannot reference TAILSCALE (self-loop)")
+            } else {
+                raw.filter { !it.isISOControl() }.take(128)
             }
-            raw.filter { !it.isISOControl() }.take(128)
         } else {
             base.tailscaleDialerProxy
         }
@@ -537,14 +550,21 @@ class VpnSettingsStore internal constructor(
         } else {
             base.aiProvider
         }
+        val providerChanged = aiProvider != base.aiProvider
 
         val aiBaseUrl = if (patch.has("aiBaseUrl")) {
             val raw = patch.optNullableString("aiBaseUrl")?.trim().orEmpty()
             if (raw.isEmpty()) {
                 ""
+            } else if (lenient) {
+                runCatching { AiCompanionClient.validateAndNormalizeBaseUrl(raw, aiProvider).baseUrl }
+                    .getOrDefault("")
             } else {
                 AiCompanionClient.validateAndNormalizeBaseUrl(raw, aiProvider).baseUrl
             }
+        } else if (providerChanged) {
+            // Reset previous provider's custom endpoint so the new provider's API key is never sent there.
+            ""
         } else {
             base.aiBaseUrl
         }
@@ -553,9 +573,14 @@ class VpnSettingsStore internal constructor(
             val raw = patch.optNullableString("aiModel")?.trim().orEmpty()
             if (raw.isEmpty()) {
                 ""
+            } else if (lenient) {
+                runCatching { AiCompanionClient.normalizeModel(raw, aiProvider) }.getOrDefault("")
             } else {
                 AiCompanionClient.normalizeModel(raw, aiProvider)
             }
+        } else if (providerChanged) {
+            // Reset previous provider's model ID so non-slash IDs (e.g., gpt-4o-mini) are never sent to Gemini/DeepSeek.
+            ""
         } else {
             base.aiModel
         }
@@ -603,17 +628,33 @@ class VpnSettingsStore internal constructor(
 
     private fun isValidIpv4Literal(text: String): Boolean {
         if (!IPV4_REGEX.matches(text)) return false
+        if (text == "172.19.0.1" || text == "255.255.255.255") return false
         return try {
-            InetAddress.getByName(text) is Inet4Address
+            val addr = InetAddress.getByName(text) as? Inet4Address ?: return false
+            !addr.isAnyLocalAddress && !addr.isLoopbackAddress && !addr.isMulticastAddress
         } catch (_: Throwable) {
             false
         }
     }
 
     private fun isValidHttpUrl(text: String): Boolean {
+        if (text.length > MAX_TEST_URL_CHARS) return false
+        if (text.any { it.isISOControl() || it.isWhitespace() || it == '\\' }) return false
         return try {
-            val u = URL(text)
-            (u.protocol == "https" || u.protocol == "http") && !u.host.isNullOrEmpty()
+            val uri = java.net.URI(text)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+            if (scheme != "https" && scheme != "http") return false
+            if (uri.rawUserInfo != null || uri.userInfo != null) return false
+            if (uri.rawFragment != null) return false
+            val port = uri.port
+            if (port != -1 && port !in 1..65535) return false
+            val host = uri.host?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.')
+                ?: return false
+            if (host.isEmpty()) return false
+            if (host == "localhost" || host.endsWith(".localhost") || AiCompanionClient.isBlockedHostLiteral(host)) {
+                return false
+            }
+            true
         } catch (_: Throwable) {
             false
         }
@@ -622,6 +663,7 @@ class VpnSettingsStore internal constructor(
     companion object {
         private const val MAX_AUTH_KEY_CHARS = 512
         private const val MAX_AI_SYSTEM_PROMPT_CHARS = 800
+        private const val MAX_TEST_URL_CHARS = 512
         private val VALID_BYPASS_MODES = setOf("blacklist", "whitelist")
         private val VALID_LOG_LEVELS = setOf("silent", "error", "warning", "info", "debug")
         private val VALID_FIND_PROCESS_MODES = setOf("always", "strict", "off")

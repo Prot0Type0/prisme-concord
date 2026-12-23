@@ -46,14 +46,17 @@ class VpnIpcClient(
     private val appContext = context.applicationContext
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
+    private val paused = AtomicBoolean(false)
     private val bound = AtomicBoolean(false)
     private val hasReadyOnce = AtomicBoolean(false)
+    private val pendingRpcReset = AtomicBoolean(false)
     private val connectionGeneration = AtomicInteger(0)
     private val nextCtlId = AtomicLong(1L)
     private val pendingCtl = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
 
     private val writeLock = Any()
     private val socketLock = Any()
+    private val pauseLock = Any()
 
     @Volatile
     private var activeSocket: LocalSocket? = null
@@ -63,6 +66,9 @@ class VpnIpcClient(
 
     @Volatile
     private var connectedSignal = CompletableDeferred<Unit>()
+
+    @Volatile
+    private var resumeSignal = CompletableDeferred<Unit>()
 
     val cachedVpnState = AtomicReference<JSONObject>(VpnSnapshot().toJson())
 
@@ -74,9 +80,13 @@ class VpnIpcClient(
     var cachedCoreError: String? = null
         private set
 
+    @Volatile
+    var lastReadyGeneration: Int = 0
+        private set
+
     private val serviceConnectedSignal = CompletableDeferred<Unit>()
 
-    private val serviceConnection = object : ServiceConnection {
+    private val serviceConnection: ServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             serviceConnectedSignal.complete(Unit)
         }
@@ -84,9 +94,19 @@ class VpnIpcClient(
         override fun onServiceDisconnected(name: ComponentName?) {
             disconnectSocket()
         }
+
+        override fun onBindingDied(name: ComponentName?) {
+            disconnectSocket()
+            if (bound.compareAndSet(true, false)) {
+                runCatching { appContext.unbindService(this) }
+            }
+            if (!closed.get() && !paused.get()) {
+                bindVpnService()
+            }
+        }
     }
 
-    fun start() {
+    private fun bindVpnService() {
         val intent = Intent(appContext, PrismeVpnService::class.java).apply {
             action = PrismeVpnService.ACTION_BIND_IPC
         }
@@ -96,6 +116,10 @@ class VpnIpcClient(
         } catch (t: Throwable) {
             Log.e(TAG, "bindService(ACTION_BIND_IPC) failed", t)
         }
+    }
+
+    fun start() {
+        bindVpnService()
 
         clientScope.launch {
             runCatching { withTimeout(3_000L) { serviceConnectedSignal.await() } }
@@ -103,9 +127,55 @@ class VpnIpcClient(
         }
     }
 
+    /**
+     * Releases the LocalSocket while the UI Activity is backgrounded so Android Cached App
+     * Freezer cannot freeze an active socket reader and `:vpn` can trim background memory.
+     */
+    fun pauseForBackground() {
+        if (closed.get()) return
+        synchronized(pauseLock) {
+            if (paused.getAndSet(true)) return
+            if (resumeSignal.isCompleted) {
+                resumeSignal = CompletableDeferred()
+            }
+        }
+        disconnectSocket()
+        failAllPendingCtl("UI process paused in background")
+    }
+
+    /**
+     * Re-enables the LocalSocket reconnect loop when the UI Activity returns to foreground.
+     */
+    fun resumeFromBackground() {
+        if (closed.get()) return
+        val wasPaused: Boolean
+        val sig: CompletableDeferred<Unit>
+        synchronized(pauseLock) {
+            wasPaused = paused.getAndSet(false)
+            sig = resumeSignal
+        }
+        if (wasPaused) {
+            if (!bound.get()) {
+                bindVpnService()
+            }
+            sig.complete(Unit)
+        }
+    }
+
     private suspend fun connectionLoop() {
         var backoffMs = 80L
         while (!closed.get()) {
+            if (paused.get()) {
+                val sig = synchronized(pauseLock) {
+                    if (!paused.get() || closed.get()) null else resumeSignal
+                }
+                if (sig != null) {
+                    runCatching { sig.await() }
+                }
+                backoffMs = 80L
+                continue
+            }
+
             var socket: LocalSocket? = null
             try {
                 val socketFile = VpnIpcProtocol.resolveSocketFile(appContext)
@@ -120,40 +190,56 @@ class VpnIpcClient(
                 if (peerCreds == null || peerCreds.uid != Process.myUid()) {
                     throw SecurityException("Rejected unauthorized IPC server UID: ${peerCreds?.uid}")
                 }
+                if (closed.get() || paused.get()) {
+                    runCatching { socket.close() }
+                    continue
+                }
                 val input = DataInputStream(BufferedInputStream(socket.inputStream, 32 * 1024))
                 val out = DataOutputStream(BufferedOutputStream(socket.outputStream, 32 * 1024))
 
                 connectionGeneration.incrementAndGet()
-                synchronized(socketLock) {
-                    activeSocket = socket
-                    activeOut = out
-                    connectedSignal.complete(Unit)
+                val accepted = synchronized(socketLock) {
+                    if (closed.get() || paused.get()) {
+                        false
+                    } else {
+                        activeSocket = socket
+                        activeOut = out
+                        connectedSignal.complete(Unit)
+                        true
+                    }
+                }
+                if (!accepted) {
+                    runCatching { socket.close() }
+                    continue
                 }
                 backoffMs = 80L
 
-                while (!closed.get()) {
+                while (!closed.get() && !paused.get()) {
                     val frameStr = VpnIpcProtocol.readFrame(input) ?: break
                     handleIncomingFrame(frameStr)
                 }
             } catch (t: Throwable) {
-                if (!closed.get()) {
+                if (!closed.get() && !paused.get()) {
                     Log.d(TAG, "IPC socket loop reconnecting: ${t.message}")
                 }
             } finally {
+                val sockToClose = socket
                 synchronized(socketLock) {
-                    if (activeSocket === socket) {
+                    if (activeSocket === sockToClose) {
                         activeSocket = null
                         activeOut = null
+                        cachedRpcReady = false
+                        pendingRpcReset.set(false)
                         if (connectedSignal.isCompleted) {
                             connectedSignal = CompletableDeferred()
                         }
                     }
                 }
-                runCatching { socket?.close() }
+                closeSocketGracefully(sockToClose)
                 failAllPendingCtl("IPC connection to :vpn reset")
             }
 
-            if (!closed.get()) {
+            if (!closed.get() && !paused.get()) {
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2).coerceAtMost(2_000L)
             }
@@ -182,12 +268,16 @@ class VpnIpcClient(
                     "coreReady" -> {
                         cachedRpcReady = data.optBoolean("ready", false)
                         cachedCoreError = data.optNullableString("error")
+                        val gen = connectionGeneration.get()
+                        if (cachedRpcReady) {
+                            lastReadyGeneration = gen
+                        }
                         val reconnected = if (cachedRpcReady) {
                             hasReadyOnce.getAndSet(true)
                         } else {
                             false
                         }
-                        onCoreReady(cachedRpcReady, cachedCoreError, reconnected, connectionGeneration.get())
+                        onCoreReady(cachedRpcReady, cachedCoreError, reconnected, gen)
                     }
                 }
             }
@@ -206,6 +296,10 @@ class VpnIpcClient(
 
     fun isConnected(): Boolean = activeOut != null
 
+    fun isPaused(): Boolean = paused.get()
+
+    fun isClosed(): Boolean = closed.get()
+
     suspend fun awaitConnected(timeoutMs: Long = 3_500L): Boolean {
         if (activeOut != null) return true
         return try {
@@ -222,6 +316,9 @@ class VpnIpcClient(
         if (closed.get()) {
             return JSONObject().put("error", "IPC client closed").toString()
         }
+        if (paused.get()) {
+            return JSONObject().put("error", "IPC client paused in background").toString()
+        }
         val ready = if (activeOut != null) {
             true
         } else {
@@ -232,10 +329,18 @@ class VpnIpcClient(
             return JSONObject().put("error", "VPN core IPC is not connected").toString()
         }
         return try {
-            val frame = JSONObject()
-                .put("type", "rpc")
-                .put("payload", rawJson)
-            VpnIpcProtocol.writeFrame(out, writeLock, frame.toString())
+            // Flush any queued page-reload rpcReset atomically under writeLock strictly BEFORE the
+            // first new RPC frame so async reset coroutines can never kill newly opened streams.
+            synchronized(writeLock) {
+                if (pendingRpcReset.compareAndSet(true, false)) {
+                    val resetFrame = JSONObject().put("type", "rpcReset")
+                    VpnIpcProtocol.writeFrame(out, writeLock, resetFrame.toString())
+                }
+                val frame = JSONObject()
+                    .put("type", "rpc")
+                    .put("payload", rawJson)
+                VpnIpcProtocol.writeFrame(out, writeLock, frame.toString())
+            }
             ""
         } catch (t: Throwable) {
             JSONObject().put("error", t.message ?: "IPC send failed").toString()
@@ -243,11 +348,18 @@ class VpnIpcClient(
     }
 
     fun sendRpcReset() {
-        val out = activeOut ?: return
+        if (activeOut == null) return
+        pendingRpcReset.set(true)
         clientScope.launch {
+            val out = activeOut ?: return@launch
             runCatching {
-                val frame = JSONObject().put("type", "rpcReset")
-                VpnIpcProtocol.writeFrame(out, writeLock, frame.toString())
+                synchronized(writeLock) {
+                    if (activeOut !== out) return@synchronized
+                    if (pendingRpcReset.compareAndSet(true, false)) {
+                        val frame = JSONObject().put("type", "rpcReset")
+                        VpnIpcProtocol.writeFrame(out, writeLock, frame.toString())
+                    }
+                }
             }
         }
     }
@@ -259,6 +371,9 @@ class VpnIpcClient(
     ): JSONObject {
         if (closed.get()) {
             throw IllegalStateException("IPC client closed")
+        }
+        if (paused.get()) {
+            throw IllegalStateException("IPC client paused in background")
         }
         if (!awaitConnected(3_500L)) {
             throw IllegalStateException("Unable to connect to :vpn IPC service")
@@ -296,25 +411,44 @@ class VpnIpcClient(
         }
     }
 
-    fun sendMemoryPressureAsync(level: Int, release: Boolean) {
-        if (closed.get() || activeOut == null) return
+    fun sendMemoryPressureAsync(level: Int, release: Boolean, fromUiTrim: Boolean = false) {
+        if (closed.get() || paused.get() || activeOut == null) return
         clientScope.launch {
             runCatching {
                 callCtl(
                     "memoryPressure",
-                    JSONObject().put("level", level).put("release", release),
+                    JSONObject()
+                        .put("level", level)
+                        .put("release", release)
+                        .put("fromUiTrim", fromUiTrim),
                     timeoutMs = 3_000L,
                 )
             }
         }
     }
 
+    private fun closeSocketGracefully(sock: LocalSocket?) {
+        if (sock == null) return
+        // On Linux AF_UNIX LocalSocket, close() alone does not unblock a thread blocked in
+        // readFrame()/recvmsg; shutdownInput + shutdownOutput must run before close().
+        runCatching { sock.shutdownInput() }
+        runCatching { sock.shutdownOutput() }
+        runCatching { sock.close() }
+    }
+
     private fun disconnectSocket() {
+        val sock: LocalSocket?
         synchronized(socketLock) {
-            runCatching { activeSocket?.close() }
+            sock = activeSocket
             activeSocket = null
             activeOut = null
+            cachedRpcReady = false
+            pendingRpcReset.set(false)
+            if (connectedSignal.isCompleted) {
+                connectedSignal = CompletableDeferred()
+            }
         }
+        closeSocketGracefully(sock)
     }
 
     private fun failAllPendingCtl(reason: String) {
@@ -327,6 +461,10 @@ class VpnIpcClient(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        synchronized(pauseLock) {
+            paused.set(false)
+            resumeSignal.complete(Unit)
+        }
         disconnectSocket()
         failAllPendingCtl("IPC client closed")
         if (bound.compareAndSet(true, false)) {

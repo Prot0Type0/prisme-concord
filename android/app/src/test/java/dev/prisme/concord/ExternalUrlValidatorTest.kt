@@ -113,4 +113,74 @@ class ExternalUrlValidatorTest {
         assertNull(ExternalUrlValidator.normalizeGithubRepo("a/../b"))
         assertNull(ExternalUrlValidator.normalizeGithubRepo("only-owner"))
     }
+
+    @Test
+    fun hardensControlUrlAndSelectsArm64CompatibleReleaseApk() {
+        assertEquals("https://hs.example.com:8443", ExternalUrlValidator.normalizeControlUrl("https://hs.example.com:8443/"))
+        for (badControl in listOf(
+            "https://hs.example.com?token=1",
+            "https://hs.example.com#frag",
+            "https://localhost:8443",
+            "https://localhost.",
+            "https://127.0.0.1:8443",
+            "https://169.254.169.254",
+            "https://metadata.google.internal.",
+            "https://10.0.0.1:8443",
+            "https://0177.0.0.1",
+        )) {
+            assertNull("Must reject unsafe controlUrl: $badControl", ExternalUrlValidator.normalizeControlUrl(badControl))
+        }
+
+        val x86Only = org.json.JSONArray()
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.2.10-x86_64-debug.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/x86_64.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.2.10-armeabi-v7a.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/armeabi.apk"),
+            )
+        assertNull(GitHubReleaseChecker.selectPreferredApkUrl(x86Only))
+
+        val mixed = org.json.JSONArray()
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.2.10-x86_64.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/x86_64.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.2.10-universal.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/universal.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.2.10-arm64-debug.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/arm64.apk"),
+            )
+        assertEquals(
+            "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/arm64.apk",
+            GitHubReleaseChecker.selectPreferredApkUrl(mixed),
+        )
+
+        // GitHub-only validator must reject login.tailscale.com even though it is allowed for OAuth.
+        assertNull(ExternalUrlValidator.normalizeGithubUrl("https://login.tailscale.com/a/fake"))
+        assertNotNull(ExternalUrlValidator.normalizeGithubUrl("https://github.com/Prot0Type0/prisme-concord/releases"))
+
+        // Private/metadata custom control URLs passed directly must never unlock normalizeAllowedUrl.
+        assertNull(
+            ExternalUrlValidator.normalizeAllowedUrl(
+                "https://169.254.169.254/latest/meta-data",
+                allowedCustomOriginUrl = "https://169.254.169.254",
+            ),
+        )
+        assertNull(
+            ExternalUrlValidator.normalizeAllowedUrl(
+                "https://198.18.0.1/register",
+                allowedCustomOriginUrl = "https://198.18.0.1",
+            ),
+        )
+    }
 }

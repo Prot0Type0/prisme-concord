@@ -60,23 +60,36 @@ export function scrubSensitiveText(raw: string): string {
   return raw
     .replace(/\b(tskey-[a-z0-9-]+|sk-[a-zA-Z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/gi, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]+)@/gi, '$1[REDACTED_CRED]@')
     .replace(
-      /\b(password|passwd|secret|token|apikey|api_key|api-key|auth|uuid)\s*[:=]\s*[^\s,;'"&]+/gi,
+      /["']?\b(password|passwd|secret|token|apikey|api_key|api-key|auth|uuid)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&}]+)/gi,
       '$1=[REDACTED]'
     )
     .replace(
       /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
       '[REDACTED_UUID]'
     )
-    .replace(/(https?:\/\/[^/\s?]+[^\s?]*)(\?[^\s]+)/gi, '$1?[REDACTED_QUERY]')
-    .replace(/(?:^|(?<=[\s\[("'=]))::ffff:(?:\d{1,3}\.){3}\d{1,3}/gi, '[REDACTED_IPV6]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s?#]+[^\s?#]*)(\?[^\s]+)/gi, '$1?[REDACTED_QUERY]')
+    .replace(
+      /(?:^|(?<=[\s\[("'=])|(?<=[^0-9a-fA-F]:))::ffff:(?:\d{1,3}\.){3}\d{1,3}(?:%[A-Za-z0-9._-]+)?/gi,
+      '[REDACTED_IPV6]'
+    )
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, (ip) => {
-      if (ip.startsWith('172.19.0.') || ip.startsWith('100.64.')) return ip
+      if (
+        ip.startsWith('172.19.0.') ||
+        /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)
+      ) {
+        return ip
+      }
       return '[REDACTED_IP]'
     })
     .replace(
-      /(?:^|(?<=[\s\[("'=]))(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?=$|[\s\])"',;])/gi,
-      '[REDACTED_IPV6]'
+      /(?:^|(?<=[\s\[("'=])|(?<=[^0-9a-fA-F]:))(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[A-Za-z0-9._-]+)?(?=$|[\s\])"',;/])/gi,
+      (match) => {
+        if (/^\d{1,2}:\d{2}:\d{2}$/.test(match)) return match
+        if (match !== '::' && !/[0-9a-f]/i.test(match)) return match
+        return '[REDACTED_IPV6]'
+      }
     )
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .trim()
@@ -293,9 +306,21 @@ function validateProposalItem(raw: unknown, idx: number): AiActionProposal | nul
       '/allow-lan',
       '/bind-address',
       '/authentication',
+      '/mixed-port',
+      '/port',
+      '/socks-port',
+      '/redir-port',
+      '/tproxy-port',
+      '/lan-allowed-ips',
+      '/lan-disallowed-ips',
       '/mitm',
       '/mesh',
       '/tun',
+    ]
+    const forbiddenKeyStartsWith = [
+      '/external-controller',
+      '/external-ui',
+      '/external-doh-server',
     ]
     const patch: ComposePatchEntry[] = []
     for (const entry of rawPatch.slice(0, 6)) {
@@ -309,11 +334,24 @@ function validateProposalItem(raw: unknown, idx: number): AiActionProposal | nul
         lowerPath.includes('auth-key') ||
         lowerPath.includes('api-key') ||
         lowerPath.includes('password') ||
+        forbiddenKeyStartsWith.some((prefix) => lowerPath.startsWith(prefix)) ||
         forbiddenPrefixes.some(
           (prefix) => lowerPath === prefix || lowerPath.startsWith(`${prefix}/`)
         )
       if (!validOps.has(op) || blocked) continue
-      patch.push({ op: op as ComposePatchEntry['op'], path, value: e.value })
+      if (op === 'delete' || op === 'fill') {
+        patch.push({ op: op as ComposePatchEntry['op'], path })
+      } else {
+        if (e.value === undefined) continue
+        if ((op === 'prepend' || op === 'append') && !Array.isArray(e.value)) continue
+        if (
+          op === 'merge' &&
+          (typeof e.value !== 'object' || e.value === null || Array.isArray(e.value))
+        ) {
+          continue
+        }
+        patch.push({ op: op as ComposePatchEntry['op'], path, value: e.value })
+      }
     }
     if (patch.length === 0) return null
     return {

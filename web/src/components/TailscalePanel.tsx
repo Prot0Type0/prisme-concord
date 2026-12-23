@@ -45,13 +45,14 @@ import type {
 } from '@/lib/types'
 
 interface TailscalePanelProps {
+  isActive?: boolean
   vpnState: VpnState
   vpnSettings: VpnSettings
   stats: CoreStats | null
   proxyGroups: ProxyGroups
   accentHex: string
   bypassDirty: boolean
-  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => void
+  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => boolean | Promise<boolean> | void
   onRefreshVpnSettings: () => void
   onRefreshStats: () => void
   onRestartVpn: () => Promise<void>
@@ -103,6 +104,7 @@ function isPeerActiveExitNode(peer: MeshPeer, mesh: MeshStatus, configuredExit: 
 }
 
 export function TailscalePanel({
+  isActive = true,
   vpnState,
   vpnSettings,
   stats,
@@ -133,9 +135,11 @@ export function TailscalePanel({
   const [busyAuthAction, setBusyAuthAction] = useState(false)
 
   // Custom Headscale OAuth confirmation dialog
-  const [pendingCustomOAuth, setPendingCustomOAuth] = useState<{ url: string; host: string } | null>(
-    null
-  )
+  const [pendingCustomOAuth, setPendingCustomOAuth] = useState<{
+    url: string
+    host: string
+    controlUrl: string
+  } | null>(null)
 
   useEffect(() => {
     setDraftHostname(vpnSettings.tailscaleHostname)
@@ -145,8 +149,14 @@ export function TailscalePanel({
     setDraftControlUrl(vpnSettings.tailscaleControlUrl)
   }, [vpnSettings.tailscaleControlUrl])
 
-  // Subscribe to `mesh.watch` only while this panel is mounted
+  // Subscribe to `mesh.watch` only while visible AND Tailscale is enabled (prevents Keep-Alive stream leaks)
   useEffect(() => {
+    if (!vpnSettings.tailscaleEnabled) {
+      setMesh(EMPTY_MESH_STATUS)
+      setPingResults({})
+      return
+    }
+    if (!isActive) return
     let active = true
     const unsub = concordRpc.subscribeMesh((next) => {
       if (active) setMesh(next)
@@ -161,7 +171,7 @@ export function TailscalePanel({
       active = false
       unsub()
     }
-  }, [vpnSettings.tailscaleEnabled])
+  }, [isActive, vpnSettings.tailscaleEnabled])
 
   // Refresh core.stats immediately once libconcord_tsnet.so finishes async dlopen()
   useEffect(() => {
@@ -194,6 +204,57 @@ export function TailscalePanel({
     return list
   }, [proxyGroups.groups, vpnSettings.tailscaleDialerProxy, t])
 
+  const validateMeshTextDrafts = (): {
+    ok: boolean
+    cleanHost: string
+    cleanCtrl: string
+    dirty: boolean
+  } => {
+    const cleanHost = draftHostname.trim()
+    const cleanCtrl = draftControlUrl.trim()
+    const dirty =
+      cleanHost !== vpnSettings.tailscaleHostname || cleanCtrl !== vpnSettings.tailscaleControlUrl
+    if (cleanHost.length > 63) {
+      notifyError('Hostname must be 63 characters or fewer.')
+      return { ok: false, cleanHost, cleanCtrl, dirty }
+    }
+    if (cleanCtrl) {
+      if (cleanCtrl.includes('@')) {
+        notifyError('Control URL must not include credentials.')
+        return { ok: false, cleanHost, cleanCtrl, dirty }
+      }
+      try {
+        const u = new URL(cleanCtrl)
+        if (u.protocol !== 'https:' || u.username || u.password) {
+          notifyError('Custom control URL must use https:// without userinfo.')
+          return { ok: false, cleanHost, cleanCtrl, dirty }
+        }
+      } catch {
+        notifyError('Invalid custom control URL.')
+        return { ok: false, cleanHost, cleanCtrl, dirty }
+      }
+    }
+    return { ok: true, cleanHost, cleanCtrl, dirty }
+  }
+
+  const commitDirtyMeshTextConfig = async (): Promise<{ ok: boolean; controlUrl: string }> => {
+    const check = validateMeshTextDrafts()
+    if (!check.ok) {
+      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl }
+    }
+    if (!check.dirty) {
+      return { ok: true, controlUrl: vpnSettings.tailscaleControlUrl }
+    }
+    const saved = await onUpdateVpnSettings({
+      tailscaleHostname: check.cleanHost,
+      tailscaleControlUrl: check.cleanCtrl,
+    })
+    if (saved === false) {
+      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl }
+    }
+    return { ok: true, controlUrl: check.cleanCtrl }
+  }
+
   const handleRefreshStatus = async () => {
     setRefreshing(true)
     try {
@@ -207,33 +268,64 @@ export function TailscalePanel({
     }
   }
 
-  const handleOpenOAuthUrl = (rawUrl: string) => {
-    const check = validateExternalUrl(rawUrl, vpnSettings.tailscaleControlUrl)
+  const handleOpenOAuthUrl = async (rawUrl: string) => {
+    const committed = await commitDirtyMeshTextConfig()
+    if (!committed.ok) return
+    const check = validateExternalUrl(rawUrl, committed.controlUrl)
     if (!check.ok || !check.normalizedUrl || !check.host) {
       notifyError(check.error || 'Blocked unverified OAuth URL')
       return
     }
     if (check.kind === 'tailscale-custom') {
-      setPendingCustomOAuth({ url: check.normalizedUrl, host: check.host })
+      setPendingCustomOAuth({
+        url: check.normalizedUrl,
+        host: check.host,
+        controlUrl: committed.controlUrl,
+      })
       return
     }
     const res = concordRpc.openExternalUrl(check.normalizedUrl, {
-      customControlUrl: vpnSettings.tailscaleControlUrl,
+      customControlUrl: committed.controlUrl,
     })
     if (!res.ok) notifyError(res.error || 'Unable to open browser')
   }
 
   const handleConfirmCustomOAuth = () => {
     if (!pendingCustomOAuth) return
-    const target = pendingCustomOAuth.url
+    const { url: target, controlUrl } = pendingCustomOAuth
     setPendingCustomOAuth(null)
     const res = concordRpc.openExternalUrl(target, {
-      customControlUrl: vpnSettings.tailscaleControlUrl,
+      customControlUrl: controlUrl,
     })
     if (!res.ok) notifyError(res.error || 'Unable to open browser')
   }
 
+  const handleSaveAuthKey = async (keyToSave: string): Promise<boolean> => {
+    setSavingAuthKey(true)
+    try {
+      const res = await concordRpc.setTailscaleAuthKey(keyToSave)
+      if (!res.ok) {
+        notifyError(res.error || 'Failed to update auth key')
+        return false
+      }
+      setDraftAuthKey('')
+      onRefreshVpnSettings()
+      notifySuccess(
+        res.tailscaleHasAuthKey ? t('tailscale.authKeySaved') : t('tailscale.authKeyUnset')
+      )
+      return true
+    } finally {
+      setSavingAuthKey(false)
+    }
+  }
+
   const handleNewLoginLink = async () => {
+    if (draftAuthKey.trim()) {
+      const keyOk = await handleSaveAuthKey(draftAuthKey)
+      if (!keyOk) return
+    }
+    const committed = await commitDirtyMeshTextConfig()
+    if (!committed.ok) return
     setBusyAuthAction(true)
     try {
       await concordRpc.meshLogin()
@@ -258,51 +350,33 @@ export function TailscalePanel({
     }
   }
 
-  const handleSaveAuthKey = async (keyToSave: string) => {
-    setSavingAuthKey(true)
-    try {
-      const res = await concordRpc.setTailscaleAuthKey(keyToSave)
-      if (!res.ok) {
-        notifyError(res.error || 'Failed to update auth key')
-        return
-      }
-      setDraftAuthKey('')
-      onRefreshVpnSettings()
-      notifySuccess(
-        res.tailscaleHasAuthKey ? t('tailscale.authKeySaved') : t('tailscale.authKeyUnset')
-      )
-    } finally {
-      setSavingAuthKey(false)
-    }
+  const handleSaveMeshTextConfig = () => {
+    const check = validateMeshTextDrafts()
+    if (!check.ok) return
+    void onUpdateVpnSettings({
+      tailscaleHostname: check.cleanHost,
+      tailscaleControlUrl: check.cleanCtrl,
+    })
   }
 
-  const handleSaveMeshTextConfig = () => {
-    const cleanHost = draftHostname.trim()
-    const cleanCtrl = draftControlUrl.trim()
-    if (cleanHost.length > 63) {
-      notifyError('Hostname must be 63 characters or fewer.')
-      return
-    }
-    if (cleanCtrl) {
-      if (cleanCtrl.includes('@')) {
-        notifyError('Control URL must not include credentials.')
-        return
+  const handleToggleTailscaleEnabled = async (checked: boolean) => {
+    if (checked) {
+      const check = validateMeshTextDrafts()
+      if (!check.ok) return
+      if (draftAuthKey.trim()) {
+        const keyOk = await handleSaveAuthKey(draftAuthKey)
+        if (!keyOk) return
       }
-      try {
-        const u = new URL(cleanCtrl)
-        if (u.protocol !== 'https:' || u.username || u.password) {
-          notifyError('Custom control URL must use https:// without userinfo.')
-          return
-        }
-      } catch {
-        notifyError('Invalid custom control URL.')
+      if (check.dirty) {
+        await onUpdateVpnSettings({
+          tailscaleHostname: check.cleanHost,
+          tailscaleControlUrl: check.cleanCtrl,
+          tailscaleEnabled: true,
+        })
         return
       }
     }
-    onUpdateVpnSettings({
-      tailscaleHostname: cleanHost,
-      tailscaleControlUrl: cleanCtrl,
-    })
+    await onUpdateVpnSettings({ tailscaleEnabled: checked })
   }
 
   const handlePingPeer = async (peer: MeshPeer) => {
@@ -394,7 +468,7 @@ export function TailscalePanel({
             description={t('tailscale.enableDesc')}
             color={accentHex}
             checked={vpnSettings.tailscaleEnabled}
-            onChange={(checked) => onUpdateVpnSettings({ tailscaleEnabled: checked })}
+            onChange={handleToggleTailscaleEnabled}
           />
         </div>
 

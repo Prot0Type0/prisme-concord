@@ -1,10 +1,12 @@
 import { strToU8, zipSync } from 'fflate'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   extractPackZipBytes,
   parsePackZipBytes,
   pickCompanionDialogue,
   pickVariantForTheme,
+  resolveEffectiveLayers,
+  resolvePackAssetUrl,
   sanitizeZipRelativePath,
 } from '../pack-loader'
 
@@ -211,5 +213,106 @@ describe('pack-loader streaming unzip & security', () => {
     expect(hint).not.toMatch(/[<>]/)
     expect(hint).not.toContain('\u202e')
     expect(hint).toContain('Calm')
+  })
+
+  it('rejects external/cross-pack URLs in resolvePackAssetUrl, drops unresolved object overrides, and revokes blobs on parse failure', () => {
+    const nativePack = {
+      id: 'alpha-pack',
+      name: 'Alpha',
+      baseUrl: '/packs/alpha-pack/',
+      manifest: { schemaVersion: 1, id: 'alpha-pack', name: 'Alpha' },
+      source: 'native' as const,
+    }
+    expect(resolvePackAssetUrl(nativePack, 'https://evil.example.com/track.png')).toBeNull()
+    expect(resolvePackAssetUrl(nativePack, 'http://127.0.0.1/leak.png')).toBeNull()
+    expect(resolvePackAssetUrl(nativePack, 'blob:https://evil.example.com/123')).toBeNull()
+    expect(resolvePackAssetUrl(nativePack, '/packs/other-pack/secret.png')).toBeNull()
+    expect(resolvePackAssetUrl(nativePack, '/packs/alpha-pack/../other/secret.png')).toBeNull()
+    expect(resolvePackAssetUrl(nativePack, '/packs/alpha-pack/companion/idle.png')).toBe(
+      '/packs/alpha-pack/companion/idle.png'
+    )
+
+    const rig = {
+      schemaVersion: 1,
+      layers: [{ id: 'body', file: 'layers/body.png', z: 10 }],
+      variants: {
+        alt: {
+          label: 'Alt',
+          overrides: {
+            body: { file: 'https://evil.example.com/injected.png', opacity: 0.8 },
+          },
+        },
+      },
+    }
+    const zippedOverride = zipSync({
+      'pack.json': strToU8(
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'ov-pack',
+          name: 'Override Test',
+          companion: { live2dManifest: 'companion/manifest.json' },
+        })
+      ),
+      'companion/manifest.json': strToU8(JSON.stringify(rig)),
+      'companion/layers/body.png': new Uint8Array([137, 80, 78, 71]),
+    })
+    const parsedOv = parsePackZipBytes(zippedOverride)
+    expect(parsedOv.live2dRig?.variants?.alt.overrides?.body).toBeUndefined()
+
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL')
+    const brokenZip = zipSync({
+      'pack.json': strToU8(
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'broken-pack',
+          name: 'Broken',
+          wallpapers: { mobileDay: 'wallpapers/day.png' },
+          companion: { live2dManifest: 'companion/manifest.json' },
+        })
+      ),
+      'wallpapers/day.png': new Uint8Array([137, 80, 78, 71]),
+      'companion/manifest.json': strToU8('{not valid json'),
+    })
+    expect(() => parsePackZipBytes(brokenZip)).toThrow()
+    expect(revokeSpy).toHaveBeenCalled()
+    revokeSpy.mockRestore()
+  })
+
+  it('preserves base layer texture when variant object override has empty file/src and strips LRM/RLM/ALM bidi controls', () => {
+    const rig = {
+      schemaVersion: 1,
+      layers: [{ id: 'body', file: 'layers/body.png', z: 10, opacity: 1 }],
+      variants: {
+        soft: {
+          label: 'Soft',
+          overrides: {
+            body: { file: '', opacity: 0.75 },
+          },
+        },
+      },
+      dialogues: {
+        connected: { en: ['Hi\u061c\u200e\u200f there'] },
+      },
+    }
+    const zipped = zipSync({
+      'pack.json': strToU8(
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'empty-ov-pack',
+          name: 'Empty Override Pack',
+          companion: { live2dManifest: 'companion/manifest.json' },
+        })
+      ),
+      'companion/manifest.json': strToU8(JSON.stringify(rig)),
+      'companion/layers/body.png': new Uint8Array([137, 80, 78, 71]),
+    })
+    const pack = parsePackZipBytes(zipped)
+    const layers = resolveEffectiveLayers(pack.live2dRig!, 'soft')
+    expect(layers).toHaveLength(1)
+    expect(layers[0].file).toMatch(/^blob:/)
+    expect(layers[0].opacity).toBe(0.75)
+
+    const line = pickCompanionDialogue(pack.live2dRig?.dialogues, 'connected', 'en', 'fallback')
+    expect(line).toBe('Hi there')
   })
 })
