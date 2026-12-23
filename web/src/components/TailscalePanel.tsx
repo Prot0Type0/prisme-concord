@@ -1,0 +1,975 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  KeyRound,
+  LogOut,
+  Network,
+  Radar,
+  RefreshCw,
+  Server,
+  Shield,
+  SlidersHorizontal,
+  Trash2,
+  Wifi,
+} from 'lucide-react'
+import { Switch } from '@/components/liquid-glass/controls/Switch'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from '@/components/liquid-glass/glass-dialog'
+import { GlassInput } from '@/components/liquid-glass/glass-input'
+import { GlassSelect } from '@/components/liquid-glass/glass-select'
+import { concordRpc, validateExternalUrl } from '@/lib/concord-rpc'
+import { formatBytes } from '@/lib/format'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import { notifyError, notifyInfo, notifySuccess } from '@/lib/notify'
+import type {
+  CoreStats,
+  MeshPeer,
+  MeshPingResult,
+  MeshState,
+  MeshStatus,
+  ProxyGroups,
+  VpnSettings,
+  VpnState,
+} from '@/lib/types'
+
+interface TailscalePanelProps {
+  vpnState: VpnState
+  vpnSettings: VpnSettings
+  stats: CoreStats | null
+  proxyGroups: ProxyGroups
+  accentHex: string
+  bypassDirty: boolean
+  onUpdateVpnSettings: (patch: Partial<VpnSettings>) => void
+  onRefreshVpnSettings: () => void
+  onRefreshStats: () => void
+  onRestartVpn: () => Promise<void>
+}
+
+const STATE_BADGE_STYLE: Record<MeshState, { dot: string; tone: string }> = {
+  running: {
+    dot: 'bg-emerald-500',
+    tone: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  },
+  starting: {
+    dot: 'bg-amber-500 animate-pulse',
+    tone: 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
+  },
+  needsLogin: {
+    dot: 'bg-amber-500',
+    tone: 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
+  },
+  needsApproval: {
+    dot: 'bg-amber-500',
+    tone: 'bg-amber-500/12 text-amber-800 dark:text-amber-300',
+  },
+  failed: {
+    dot: 'bg-rose-500',
+    tone: 'bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  },
+  stopped: {
+    dot: 'bg-neutral-400',
+    tone: 'bg-black/[0.05] text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]',
+  },
+}
+
+const EMPTY_MESH_STATUS: MeshStatus = {
+  network: 'tailscale',
+  state: 'stopped',
+  login: { state: 'idle' },
+  error: null,
+  name: '',
+  own: null,
+  exitNode: '',
+  peers: [],
+}
+
+function isPeerActiveExitNode(peer: MeshPeer, mesh: MeshStatus, configuredExit: string): boolean {
+  if (mesh.exitNode && mesh.exitNode === peer.id) return true
+  const trimmed = configuredExit.trim()
+  if (!trimmed) return false
+  return trimmed === peer.id || trimmed === peer.name || peer.addrs.includes(trimmed)
+}
+
+export function TailscalePanel({
+  vpnState,
+  vpnSettings,
+  stats,
+  proxyGroups,
+  accentHex,
+  bypassDirty,
+  onUpdateVpnSettings,
+  onRefreshVpnSettings,
+  onRefreshStats,
+  onRestartVpn,
+}: TailscalePanelProps) {
+  const { t } = useI18n()
+  const [mesh, setMesh] = useState<MeshStatus>(EMPTY_MESH_STATUS)
+  const [refreshing, setRefreshing] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const onRefreshStatsRef = useRef(onRefreshStats)
+  onRefreshStatsRef.current = onRefreshStats
+
+  // Advanced form drafts
+  const [draftHostname, setDraftHostname] = useState(vpnSettings.tailscaleHostname)
+  const [draftControlUrl, setDraftControlUrl] = useState(vpnSettings.tailscaleControlUrl)
+  const [draftAuthKey, setDraftAuthKey] = useState('')
+  const [savingAuthKey, setSavingAuthKey] = useState(false)
+
+  // Peer pings & actions
+  const [pingingPeer, setPingingPeer] = useState<Record<string, boolean>>({})
+  const [pingResults, setPingResults] = useState<Record<string, MeshPingResult & { error?: string }>>({})
+  const [busyAuthAction, setBusyAuthAction] = useState(false)
+
+  // Custom Headscale OAuth confirmation dialog
+  const [pendingCustomOAuth, setPendingCustomOAuth] = useState<{ url: string; host: string } | null>(
+    null
+  )
+
+  useEffect(() => {
+    setDraftHostname(vpnSettings.tailscaleHostname)
+  }, [vpnSettings.tailscaleHostname])
+
+  useEffect(() => {
+    setDraftControlUrl(vpnSettings.tailscaleControlUrl)
+  }, [vpnSettings.tailscaleControlUrl])
+
+  // Subscribe to `mesh.watch` only while this panel is mounted
+  useEffect(() => {
+    let active = true
+    const unsub = concordRpc.subscribeMesh((next) => {
+      if (active) setMesh(next)
+    })
+    void concordRpc
+      .getMeshStatus()
+      .then((snap) => {
+        if (active && snap) setMesh(snap)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      unsub()
+    }
+  }, [vpnSettings.tailscaleEnabled])
+
+  // Refresh core.stats immediately once libconcord_tsnet.so finishes async dlopen()
+  useEffect(() => {
+    if (mesh.state !== 'stopped' && mesh.state !== 'starting') {
+      onRefreshStatsRef.current()
+    }
+  }, [mesh.state])
+
+  const dialerOptions = useMemo(() => {
+    const seen = new Set<string>(['', 'TAILSCALE'])
+    const list: Array<{ value: string; label: string }> = [
+      { value: '', label: t('tailscale.dialerDirect') },
+    ]
+    for (const g of proxyGroups.groups) {
+      if (g.hidden) continue
+      const upper = g.name.toUpperCase()
+      if (seen.has(upper)) continue
+      seen.add(upper)
+      list.push({ value: g.name, label: `${g.name} (${g.type})` })
+    }
+    if (
+      vpnSettings.tailscaleDialerProxy &&
+      !seen.has(vpnSettings.tailscaleDialerProxy.toUpperCase())
+    ) {
+      list.push({
+        value: vpnSettings.tailscaleDialerProxy,
+        label: vpnSettings.tailscaleDialerProxy,
+      })
+    }
+    return list
+  }, [proxyGroups.groups, vpnSettings.tailscaleDialerProxy, t])
+
+  const handleRefreshStatus = async () => {
+    setRefreshing(true)
+    try {
+      const snap = await concordRpc.getMeshStatus()
+      setMesh(snap)
+      onRefreshStatsRef.current()
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : 'mesh.status failed')
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const handleOpenOAuthUrl = (rawUrl: string) => {
+    const check = validateExternalUrl(rawUrl, vpnSettings.tailscaleControlUrl)
+    if (!check.ok || !check.normalizedUrl || !check.host) {
+      notifyError(check.error || 'Blocked unverified OAuth URL')
+      return
+    }
+    if (check.kind === 'tailscale-custom') {
+      setPendingCustomOAuth({ url: check.normalizedUrl, host: check.host })
+      return
+    }
+    const res = concordRpc.openExternalUrl(check.normalizedUrl, {
+      customControlUrl: vpnSettings.tailscaleControlUrl,
+    })
+    if (!res.ok) notifyError(res.error || 'Unable to open browser')
+  }
+
+  const handleConfirmCustomOAuth = () => {
+    if (!pendingCustomOAuth) return
+    const target = pendingCustomOAuth.url
+    setPendingCustomOAuth(null)
+    const res = concordRpc.openExternalUrl(target, {
+      customControlUrl: vpnSettings.tailscaleControlUrl,
+    })
+    if (!res.ok) notifyError(res.error || 'Unable to open browser')
+  }
+
+  const handleNewLoginLink = async () => {
+    setBusyAuthAction(true)
+    try {
+      await concordRpc.meshLogin()
+      notifyInfo(t('tailscale.authWaiting'))
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : 'mesh.login failed')
+    } finally {
+      setBusyAuthAction(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    setBusyAuthAction(true)
+    try {
+      await concordRpc.meshLogout()
+      onRefreshVpnSettings()
+      notifyInfo(t('tailscale.loggedOut'))
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : 'mesh.logout failed')
+    } finally {
+      setBusyAuthAction(false)
+    }
+  }
+
+  const handleSaveAuthKey = async (keyToSave: string) => {
+    setSavingAuthKey(true)
+    try {
+      const res = await concordRpc.setTailscaleAuthKey(keyToSave)
+      if (!res.ok) {
+        notifyError(res.error || 'Failed to update auth key')
+        return
+      }
+      setDraftAuthKey('')
+      onRefreshVpnSettings()
+      notifySuccess(
+        res.tailscaleHasAuthKey ? t('tailscale.authKeySaved') : t('tailscale.authKeyUnset')
+      )
+    } finally {
+      setSavingAuthKey(false)
+    }
+  }
+
+  const handleSaveMeshTextConfig = () => {
+    const cleanHost = draftHostname.trim()
+    const cleanCtrl = draftControlUrl.trim()
+    if (cleanHost.length > 63) {
+      notifyError('Hostname must be 63 characters or fewer.')
+      return
+    }
+    if (cleanCtrl) {
+      if (cleanCtrl.includes('@')) {
+        notifyError('Control URL must not include credentials.')
+        return
+      }
+      try {
+        const u = new URL(cleanCtrl)
+        if (u.protocol !== 'https:' || u.username || u.password) {
+          notifyError('Custom control URL must use https:// without userinfo.')
+          return
+        }
+      } catch {
+        notifyError('Invalid custom control URL.')
+        return
+      }
+    }
+    onUpdateVpnSettings({
+      tailscaleHostname: cleanHost,
+      tailscaleControlUrl: cleanCtrl,
+    })
+  }
+
+  const handlePingPeer = async (peer: MeshPeer) => {
+    const addr = peer.addrs[0]
+    if (!addr) return
+    setPingingPeer((prev) => ({ ...prev, [peer.id]: true }))
+    try {
+      const res = await concordRpc.meshPing(addr, 3000)
+      setPingResults((prev) => ({ ...prev, [peer.id]: res }))
+    } catch (err) {
+      setPingResults((prev) => ({
+        ...prev,
+        [peer.id]: {
+          latencyUs: 0,
+          path: 'relay',
+          via: '',
+          error: err instanceof Error ? err.message : 'Ping timeout',
+        },
+      }))
+    } finally {
+      setPingingPeer((prev) => ({ ...prev, [peer.id]: false }))
+    }
+  }
+
+  const handleToggleExitNode = (peer: MeshPeer) => {
+    const active = isPeerActiveExitNode(peer, mesh, vpnSettings.tailscaleExitNode)
+    const nextValue = active ? '' : peer.addrs[0] || peer.name
+    onUpdateVpnSettings({ tailscaleExitNode: nextValue })
+  }
+
+  const badge = STATE_BADGE_STYLE[mesh.state] ?? STATE_BADGE_STYLE.stopped
+  const goBytes = stats?.tailscale?.goBytes
+  const showLoadedMem =
+    vpnSettings.tailscaleEnabled && typeof goBytes === 'number' && goBytes > 0
+  const showSyncingMem =
+    !showLoadedMem && vpnSettings.tailscaleEnabled && mesh.state !== 'stopped'
+  const activeExitPeer = mesh.peers.find((p) =>
+    isPeerActiveExitNode(p, mesh, vpnSettings.tailscaleExitNode)
+  )
+
+  return (
+    <div data-tailscale-panel="" className="flex flex-col gap-4">
+      {/* 1. Master Switch, Live State & On-demand Go Memory Card */}
+      <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+        <div className="flex flex-col gap-3 min-[560px]:flex-row min-[560px]:items-start min-[560px]:justify-between">
+          <div className="min-w-0">
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+              <Network className="size-4 shrink-0" style={{ color: accentHex }} />
+              <span>{t('tailscale.title')}</span>
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+              {t('tailscale.sub')}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-tailscale-state={mesh.state}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${badge.tone}`}
+            >
+              <span className={`size-2 rounded-full ${badge.dot}`} />
+              <span>{t(`tailscale.state.${mesh.state}` as MessageKey)}</span>
+            </span>
+
+            <span
+              data-tailscale-memory=""
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-3 py-1 font-mono text-[11px] text-[var(--prisme-ink-muted)] tabular-nums"
+            >
+              {showLoadedMem
+                ? `${t('tailscale.memGo')} · ${formatBytes(goBytes)}`
+                : showSyncingMem
+                  ? t('tailscale.memLoadedSyncing')
+                  : t('tailscale.memUnloaded')}
+            </span>
+
+            <GlassButton
+              size="sm"
+              icon={<RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+              iconPosition="start"
+              onClick={() => void handleRefreshStatus()}
+            >
+              {t('tailscale.refresh')}
+            </GlassButton>
+          </div>
+        </div>
+
+        <div className="bento-subpanel rounded-2xl p-4">
+          <Switch
+            label={t('tailscale.enable')}
+            description={t('tailscale.enableDesc')}
+            color={accentHex}
+            checked={vpnSettings.tailscaleEnabled}
+            onChange={(checked) => onUpdateVpnSettings({ tailscaleEnabled: checked })}
+          />
+        </div>
+
+        {bypassDirty && vpnState === 'CONNECTED' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+            <span className="flex min-w-[200px] flex-1 items-center gap-2">
+              <AlertCircle className="size-4 shrink-0" />
+              <span>{t('tailscale.reconnectHint')}</span>
+            </span>
+            <GlassButton size="sm" onClick={() => void onRestartVpn()}>
+              {t('bypass.reconnect')}
+            </GlassButton>
+          </div>
+        )}
+
+        {mesh.state === 'failed' && mesh.error && (
+          <div className="flex items-start gap-2 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-800 dark:text-rose-200">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" />
+            <span className="break-words">{mesh.error}</span>
+          </div>
+        )}
+
+        {!vpnSettings.tailscaleEnabled && (
+          <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+            {t('tailscale.disabledHint')}
+          </p>
+        )}
+      </section>
+
+      {/* 2. Authentication / OAuth & Collapsible Advanced Settings */}
+      <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
+        {/* Login & Auth Card */}
+        <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <Shield className="size-4 shrink-0" style={{ color: accentHex }} />
+              <span>{t('tailscale.authTitle')}</span>
+            </h3>
+            {vpnSettings.tailscaleHasAuthKey && (
+              <span
+                data-tailscale-authkey-badge="saved"
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                <KeyRound className="size-3" />
+                <span>{t('tailscale.authKeySaved')}</span>
+              </span>
+            )}
+          </div>
+
+          {vpnSettings.tailscaleEnabled ? (
+            <>
+              {(mesh.state === 'needsLogin' || mesh.login.state !== 'idle') && (
+                <div
+                  data-tailscale-oauth-box=""
+                  className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5"
+                >
+                  {mesh.login.state === 'fetching' && (
+                    <p className="text-xs text-[var(--prisme-ink-muted)]">
+                      {t('tailscale.authWaiting')}
+                    </p>
+                  )}
+
+                  {mesh.login.state === 'failed' && (
+                    <p className="text-xs text-rose-700 dark:text-rose-300">
+                      {t('tailscale.authFailed')}: {mesh.login.error}
+                    </p>
+                  )}
+
+                  {mesh.login.state === 'ready' && (
+                    <>
+                      <p className="text-xs text-[var(--prisme-ink)]">{t('tailscale.authReady')}</p>
+                      <p className="truncate rounded-xl bg-black/[0.04] px-2.5 py-2 font-mono text-[11px] text-[var(--prisme-ink-muted)] dark:bg-white/[0.06]">
+                        {mesh.login.url}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <GlassButton
+                          size="md"
+                          icon={<ExternalLink className="size-4" />}
+                          iconPosition="start"
+                          onClick={() => {
+                            if (mesh.login.state === 'ready') handleOpenOAuthUrl(mesh.login.url)
+                          }}
+                        >
+                          {t('tailscale.openBrowser')}
+                        </GlassButton>
+                        <GlassButton
+                          size="md"
+                          disabled={busyAuthAction}
+                          onClick={() => void handleNewLoginLink()}
+                        >
+                          {t('tailscale.newLink')}
+                        </GlassButton>
+                      </div>
+                    </>
+                  )}
+
+                  {mesh.login.state !== 'ready' && (
+                    <div>
+                      <GlassButton
+                        size="md"
+                        disabled={busyAuthAction}
+                        onClick={() => void handleNewLoginLink()}
+                      >
+                        {t('tailscale.newLink')}
+                      </GlassButton>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(mesh.state === 'running' || mesh.state === 'needsApproval') && (
+                <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] text-[var(--prisme-ink-muted)]">
+                        {t('tailscale.tailnet')}
+                      </p>
+                      <p className="truncate text-sm font-semibold">
+                        {mesh.name || 'tailscale'}
+                      </p>
+                    </div>
+                    <GlassButton
+                      size="sm"
+                      disabled={busyAuthAction}
+                      icon={<LogOut className="size-3.5" />}
+                      iconPosition="start"
+                      onClick={() => void handleLogout()}
+                    >
+                      {t('tailscale.logout')}
+                    </GlassButton>
+                  </div>
+
+                  {mesh.own && (
+                    <div className="flex flex-col gap-1 border-t border-[var(--prisme-border)] pt-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium">
+                          {t('tailscale.thisDevice')}: {mesh.own.name}
+                        </span>
+                        <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
+                          {mesh.own.os || 'android'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {mesh.own.addrs.map((ip) => (
+                          <span
+                            key={ip}
+                            className="rounded-lg bg-black/[0.04] px-2 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/[0.07]"
+                          >
+                            {ip}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Active Exit Node Summary + LAN Allow toggle */}
+              <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11px] text-[var(--prisme-ink-muted)]">
+                      {t('tailscale.activeExitNode')}
+                    </p>
+                    <p className="truncate text-xs font-semibold">
+                      {activeExitPeer
+                        ? `${activeExitPeer.name} (${activeExitPeer.addrs[0] || activeExitPeer.id})`
+                        : vpnSettings.tailscaleExitNode
+                          ? vpnSettings.tailscaleExitNode
+                          : t('tailscale.noExitNode')}
+                    </p>
+                  </div>
+                  {(activeExitPeer || vpnSettings.tailscaleExitNode) && (
+                    <GlassButton
+                      size="sm"
+                      onClick={() => onUpdateVpnSettings({ tailscaleExitNode: '' })}
+                    >
+                      {t('tailscale.clearExitNode')}
+                    </GlassButton>
+                  )}
+                </div>
+
+                <Switch
+                  label={t('tailscale.exitAllowLan')}
+                  description={t('tailscale.exitAllowLanDesc')}
+                  color={accentHex}
+                  checked={vpnSettings.tailscaleExitNodeAllowLan}
+                  onChange={(checked) =>
+                    onUpdateVpnSettings({ tailscaleExitNodeAllowLan: checked })
+                  }
+                />
+              </div>
+            </>
+          ) : (
+            <div className="bento-subpanel rounded-2xl p-4 text-xs text-[var(--prisme-ink-muted)]">
+              {t('tailscale.memUnloaded')}
+            </div>
+          )}
+        </section>
+
+        {/* Collapsible Advanced Settings Card */}
+        <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
+          <div className="flex flex-col gap-3 min-[480px]:flex-row min-[480px]:items-center min-[480px]:justify-between">
+            <div className="min-w-0">
+              <h3 className="flex items-center gap-2 text-sm font-semibold">
+                <SlidersHorizontal className="size-4 shrink-0" style={{ color: accentHex }} />
+                <span>{t('tailscale.advancedTitle')}</span>
+              </h3>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
+                {t('tailscale.advancedSub')}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              data-tailscale-advanced-toggle=""
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3.5 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+            >
+              <span>
+                {advancedOpen ? t('tailscale.advancedHide') : t('tailscale.advancedShow')}
+              </span>
+              {advancedOpen ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </button>
+          </div>
+
+          {advancedOpen && (
+            <div data-tailscale-advanced-body="" className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-3.5">
+              {/* Write-only Auth Key */}
+              <div className="bento-subpanel flex flex-col gap-2.5 rounded-2xl p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="ts-auth-key-input" className="text-xs font-semibold">
+                    {t('tailscale.authKeyLabel')}
+                  </label>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      vpnSettings.tailscaleHasAuthKey
+                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-black/[0.05] text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]'
+                    }`}
+                  >
+                    {vpnSettings.tailscaleHasAuthKey
+                      ? t('tailscale.authKeySaved')
+                      : t('tailscale.authKeyUnset')}
+                  </span>
+                </div>
+
+                <GlassInput
+                  id="ts-auth-key-input"
+                  type="password"
+                  autoComplete="off"
+                  size="md"
+                  className="w-full"
+                  placeholder={t('tailscale.authKeyPlaceholder')}
+                  value={draftAuthKey}
+                  onValueChange={setDraftAuthKey}
+                />
+
+                <div className="flex flex-wrap gap-2">
+                  <GlassButton
+                    size="sm"
+                    disabled={savingAuthKey || !draftAuthKey.trim()}
+                    onClick={() => void handleSaveAuthKey(draftAuthKey)}
+                  >
+                    {t('tailscale.authKeySave')}
+                  </GlassButton>
+                  {vpnSettings.tailscaleHasAuthKey && (
+                    <GlassButton
+                      size="sm"
+                      disabled={savingAuthKey}
+                      icon={<Trash2 className="size-3.5" />}
+                      iconPosition="start"
+                      onClick={() => void handleSaveAuthKey('')}
+                    >
+                      {t('tailscale.authKeyClear')}
+                    </GlassButton>
+                  )}
+                </div>
+
+                <p className="text-[11px] leading-snug text-[var(--prisme-ink-muted)]">
+                  {t('tailscale.authKeyHint')}
+                </p>
+              </div>
+
+              {/* Hostname & Custom Headscale Control URL */}
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="ts-hostname-input" className="text-xs font-medium">
+                    {t('tailscale.hostnameLabel')}
+                  </label>
+                  <GlassInput
+                    id="ts-hostname-input"
+                    size="md"
+                    className="w-full"
+                    placeholder={t('tailscale.hostnamePlaceholder')}
+                    value={draftHostname}
+                    onValueChange={setDraftHostname}
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="ts-control-url-input" className="text-xs font-medium">
+                    {t('tailscale.controlUrlLabel')}
+                  </label>
+                  <GlassInput
+                    id="ts-control-url-input"
+                    size="md"
+                    className="w-full"
+                    placeholder={t('tailscale.controlUrlPlaceholder')}
+                    value={draftControlUrl}
+                    onValueChange={setDraftControlUrl}
+                  />
+                </div>
+
+                <div>
+                  <GlassButton size="sm" onClick={handleSaveMeshTextConfig}>
+                    {t('tailscale.saveConfig')}
+                  </GlassButton>
+                </div>
+              </div>
+
+              {/* Dialer Proxy (excluding TAILSCALE) */}
+              <GlassSelect
+                label={t('tailscale.dialerProxyLabel')}
+                className="w-full"
+                value={vpnSettings.tailscaleDialerProxy}
+                onValueChange={(v) => {
+                  const nextVal = v ?? ''
+                  if (nextVal.toUpperCase() === 'TAILSCALE') return
+                  onUpdateVpnSettings({ tailscaleDialerProxy: nextVal })
+                }}
+                options={dialerOptions}
+              />
+
+              {/* Accept Routes & Ephemeral */}
+              <div className="flex flex-col gap-3.5 border-t border-[var(--prisme-border)] pt-3">
+                <Switch
+                  label={t('tailscale.acceptRoutes')}
+                  description={t('tailscale.acceptRoutesDesc')}
+                  color={accentHex}
+                  checked={vpnSettings.tailscaleAcceptRoutes}
+                  onChange={(checked) => onUpdateVpnSettings({ tailscaleAcceptRoutes: checked })}
+                />
+                <Switch
+                  label={t('tailscale.ephemeral')}
+                  description={t('tailscale.ephemeralDesc')}
+                  color={accentHex}
+                  checked={vpnSettings.tailscaleEphemeral}
+                  onChange={(checked) => onUpdateVpnSettings({ tailscaleEphemeral: checked })}
+                />
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 3. Tailnet Peers Grid (1-tap Ping + Exit Node Toggle) */}
+      {vpnSettings.tailscaleEnabled && (
+        <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+              <Server className="size-4 shrink-0" style={{ color: accentHex }} />
+              <span>
+                {t('tailscale.peersTitle')} ({mesh.peers.length})
+              </span>
+            </h3>
+            {mesh.peers.length > 0 && (
+              <span className="text-xs text-[var(--prisme-ink-muted)] tabular-nums">
+                {mesh.peers.filter((p) => p.online).length} / {mesh.peers.length}{' '}
+                {t('tailscale.peerOnline')}
+              </span>
+            )}
+          </div>
+
+          {mesh.peers.length === 0 ? (
+            <div className="bento-subpanel rounded-2xl p-6 text-center text-xs text-[var(--prisme-ink-muted)]">
+              {t('tailscale.peersEmpty')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 min-[720px]:grid-cols-2">
+              {mesh.peers.map((peer) => {
+                const ping = pingResults[peer.id]
+                const isPinging = Boolean(pingingPeer[peer.id])
+                const isExit = isPeerActiveExitNode(peer, mesh, vpnSettings.tailscaleExitNode)
+                const latencyMs =
+                  ping && !ping.error ? (ping.latencyUs / 1000).toFixed(1) : null
+                const pathLabel =
+                  ping?.path === 'direct'
+                    ? t('tailscale.pathDirect')
+                    : ping?.path === 'peer'
+                      ? t('tailscale.pathPeer')
+                      : t('tailscale.pathRelay')
+
+                return (
+                  <div
+                    key={peer.id}
+                    data-tailscale-peer={peer.id}
+                    className="bento-subpanel flex flex-col justify-between gap-3 rounded-2xl p-4"
+                    style={
+                      isExit
+                        ? {
+                            borderColor: accentHex,
+                            boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 45%, transparent)`,
+                          }
+                        : undefined
+                    }
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-block size-2 shrink-0 rounded-full ${
+                              peer.online ? 'bg-emerald-500' : 'bg-neutral-400'
+                            }`}
+                          />
+                          <p className="truncate text-sm font-semibold">{peer.name}</p>
+                          {peer.os && (
+                            <span className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
+                              {peer.os}
+                            </span>
+                          )}
+                        </div>
+                        {peer.dnsName && (
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                            {peer.dnsName.replace(/\.$/, '')}
+                          </p>
+                        )}
+                      </div>
+
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          peer.online
+                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-black/[0.05] text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]'
+                        }`}
+                      >
+                        {peer.online ? t('tailscale.peerOnline') : t('tailscale.peerOffline')}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {peer.addrs.map((ip) => (
+                        <span
+                          key={ip}
+                          className="rounded-lg bg-black/[0.04] px-2 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/[0.07]"
+                        >
+                          {ip}
+                        </span>
+                      ))}
+                      {peer.routes.map((cidr) => (
+                        <span
+                          key={cidr}
+                          className="rounded-lg px-2 py-0.5 font-mono text-[10px]"
+                          style={{
+                            backgroundColor: 'var(--prisme-accent-soft)',
+                            color: accentHex,
+                          }}
+                        >
+                          {cidr}
+                        </span>
+                      ))}
+                    </div>
+
+                    {ping && (
+                      <div
+                        data-tailscale-ping-result={peer.id}
+                        className="flex flex-wrap items-center gap-1.5 rounded-xl bg-black/[0.04] px-2.5 py-1.5 font-mono text-[11px] dark:bg-white/[0.06]"
+                      >
+                        {ping.error ? (
+                          <span className="text-rose-600 dark:text-rose-300">{ping.error}</span>
+                        ) : (
+                          <>
+                            <Wifi className="size-3 shrink-0" style={{ color: accentHex }} />
+                            <span className="font-semibold tabular-nums">{latencyMs} ms</span>
+                            <span className="text-[var(--prisme-ink-muted)]">· {pathLabel}</span>
+                            {ping.via && (
+                              <span className="truncate text-[var(--prisme-ink-subtle)]">
+                                ({ping.via})
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2.5">
+                      <span className="font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
+                        ↓ {formatBytes(peer.rx)} · ↑ {formatBytes(peer.tx)}
+                      </span>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-tailscale-ping={peer.id}
+                          disabled={isPinging || peer.addrs.length === 0}
+                          onClick={() => void handlePingPeer(peer)}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] disabled:opacity-45 dark:hover:bg-white/[0.08]"
+                        >
+                          {isPinging ? (
+                            <Activity className="size-3.5 animate-pulse" />
+                          ) : (
+                            <Radar className="size-3.5" style={{ color: accentHex }} />
+                          )}
+                          <span>{isPinging ? t('tailscale.pinging') : t('tailscale.ping')}</span>
+                        </button>
+
+                        {(peer.exitOption || isExit) && (
+                          <button
+                            type="button"
+                            data-tailscale-exit={peer.id}
+                            aria-pressed={isExit}
+                            onClick={() => handleToggleExitNode(peer)}
+                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
+                            style={
+                              isExit
+                                ? {
+                                    borderColor: accentHex,
+                                    backgroundColor: 'var(--prisme-accent-soft)',
+                                    color: accentHex,
+                                  }
+                                : {
+                                    borderColor: 'var(--prisme-border-strong)',
+                                    color: 'var(--prisme-ink)',
+                                  }
+                            }
+                          >
+                            {isExit && <CheckCircle2 className="size-3.5" />}
+                            <span>
+                              {isExit
+                                ? t('tailscale.exitNodeActive')
+                                : t('tailscale.useExitNode')}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Custom Headscale OAuth Host Confirmation Dialog */}
+      <GlassDialog
+        open={pendingCustomOAuth !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingCustomOAuth(null)
+        }}
+      >
+        <GlassDialogContent>
+          <GlassDialogTitle>{t('tailscale.oauthConfirmTitle')}</GlassDialogTitle>
+          <GlassDialogDescription>
+            {t('tailscale.oauthConfirmDesc')}
+          </GlassDialogDescription>
+          {pendingCustomOAuth && (
+            <div className="my-3 rounded-xl border border-[var(--prisme-border)] bg-black/[0.04] px-3 py-2 font-mono text-xs break-all dark:bg-white/[0.06]">
+              https://{pendingCustomOAuth.host}
+            </div>
+          )}
+          <GlassDialogFooter>
+            <GlassDialogClose>{t('profiles.cancel')}</GlassDialogClose>
+            <GlassDialogClose variant="solid" onClick={handleConfirmCustomOAuth}>
+              {t('tailscale.oauthConfirmProceed')}
+            </GlassDialogClose>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
+    </div>
+  )
+}

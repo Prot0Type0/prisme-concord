@@ -1,0 +1,625 @@
+package dev.prisme.concord
+
+import android.content.Context
+import android.system.Os
+import org.json.JSONObject
+import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.URL
+import java.util.Locale
+
+data class VpnSettings(
+    val bypassMode: String = "blacklist", // "blacklist" | "whitelist"
+    val mtu: Int = 1500,                  // 1280..9000
+    val ipv6: Boolean = false,
+    val bypassLan: Boolean = true,
+    val tunDns: String = "172.19.0.2",
+    val autoConnect: Boolean = false,
+    val testUrl: String = "https://www.gstatic.com/generate_204",
+    val testTimeoutMs: Int = 5000,
+    val testConcurrency: Int = 6,
+    val logLevel: String = "info",        // "silent"|"error"|"warning"|"info"|"debug"
+    val findProcessMode: String = "strict", // "always"|"strict"|"off"
+    val unifiedDelay: Boolean = true,
+    val tcpConcurrent: Boolean = true,
+    val allowLan: Boolean = false,
+    val mixedPort: Int = 0,               // 0 = inherit profile YAML, or 1..65535 override
+    val backgroundMemoryTrim: Boolean = true,
+    val showNotificationSpeed: Boolean = true,
+    // Non-secret Tailscale / Concord Mesh fields (auth-key lives strictly in 0600 secret file).
+    val tailscaleEnabled: Boolean = false,
+    val tailscaleHostname: String = "",
+    val tailscaleControlUrl: String = "",
+    val tailscaleAcceptRoutes: Boolean = false,
+    val tailscaleExitNode: String = "",
+    val tailscaleExitNodeAllowLan: Boolean = false,
+    val tailscaleEphemeral: Boolean = false,
+    val tailscaleDialerProxy: String = "",
+    // Optional BYOK AI Companion fields (disabled by default; API key lives strictly in 0600 file).
+    val aiEnabled: Boolean = false,
+    val aiProvider: String = AiCompanionClient.PROVIDER_OPENAI, // "openai" | "gemini" | "deepseek"
+    val aiBaseUrl: String = "",
+    val aiModel: String = "",
+    val aiSystemPrompt: String = "",
+) {
+    fun toJson(
+        hasTailscaleAuthKey: Boolean = false,
+        hasAiApiKey: Boolean = false,
+    ): JSONObject = JSONObject()
+        .put("bypassMode", bypassMode)
+        .put("mtu", mtu)
+        .put("ipv6", ipv6)
+        .put("bypassLan", bypassLan)
+        .put("tunDns", tunDns)
+        .put("autoConnect", autoConnect)
+        .put("testUrl", testUrl)
+        .put("testTimeoutMs", testTimeoutMs)
+        .put("testConcurrency", testConcurrency)
+        .put("logLevel", logLevel)
+        .put("findProcessMode", findProcessMode)
+        .put("unifiedDelay", unifiedDelay)
+        .put("tcpConcurrent", tcpConcurrent)
+        .put("allowLan", allowLan)
+        .put("mixedPort", mixedPort)
+        .put("backgroundMemoryTrim", backgroundMemoryTrim)
+        .put("showNotificationSpeed", showNotificationSpeed)
+        .put("tailscaleEnabled", tailscaleEnabled)
+        .put("tailscaleHostname", tailscaleHostname)
+        .put("tailscaleControlUrl", tailscaleControlUrl)
+        .put("tailscaleAcceptRoutes", tailscaleAcceptRoutes)
+        .put("tailscaleExitNode", tailscaleExitNode)
+        .put("tailscaleExitNodeAllowLan", tailscaleExitNodeAllowLan)
+        .put("tailscaleEphemeral", tailscaleEphemeral)
+        .put("tailscaleDialerProxy", tailscaleDialerProxy)
+        .put("tailscaleHasAuthKey", hasTailscaleAuthKey)
+        .put("aiEnabled", aiEnabled)
+        .put("aiProvider", aiProvider)
+        .put("aiBaseUrl", aiBaseUrl)
+        .put("aiModel", aiModel)
+        .put("aiSystemPrompt", aiSystemPrompt)
+        .put("aiHasApiKey", hasAiApiKey)
+
+    fun toPersistedJson(): JSONObject = JSONObject()
+        .put("bypassMode", bypassMode)
+        .put("mtu", mtu)
+        .put("ipv6", ipv6)
+        .put("bypassLan", bypassLan)
+        .put("tunDns", tunDns)
+        .put("autoConnect", autoConnect)
+        .put("testUrl", testUrl)
+        .put("testTimeoutMs", testTimeoutMs)
+        .put("testConcurrency", testConcurrency)
+        .put("logLevel", logLevel)
+        .put("findProcessMode", findProcessMode)
+        .put("unifiedDelay", unifiedDelay)
+        .put("tcpConcurrent", tcpConcurrent)
+        .put("allowLan", allowLan)
+        .put("mixedPort", mixedPort)
+        .put("backgroundMemoryTrim", backgroundMemoryTrim)
+        .put("showNotificationSpeed", showNotificationSpeed)
+        .put("tailscaleEnabled", tailscaleEnabled)
+        .put("tailscaleHostname", tailscaleHostname)
+        .put("tailscaleControlUrl", tailscaleControlUrl)
+        .put("tailscaleAcceptRoutes", tailscaleAcceptRoutes)
+        .put("tailscaleExitNode", tailscaleExitNode)
+        .put("tailscaleExitNodeAllowLan", tailscaleExitNodeAllowLan)
+        .put("tailscaleEphemeral", tailscaleEphemeral)
+        .put("tailscaleDialerProxy", tailscaleDialerProxy)
+        .put("aiEnabled", aiEnabled)
+        .put("aiProvider", aiProvider)
+        .put("aiBaseUrl", aiBaseUrl)
+        .put("aiModel", aiModel)
+        .put("aiSystemPrompt", aiSystemPrompt)
+
+    /**
+     * Builds Concord's `/mesh/tailscale` section for `config.apply` (`source.compose`) injection.
+     * [authKey] is read directly from private `0600` storage and never persisted in settings JSON.
+     */
+    fun toTailscaleMeshConfigJson(authKey: String?): JSONObject {
+        val obj = JSONObject()
+            .put("enable", tailscaleEnabled)
+            .put("state-dir", "tailscale")
+            .put("ephemeral", tailscaleEphemeral)
+            .put("accept-routes", tailscaleAcceptRoutes)
+            .put("exit-node-allow-lan-access", tailscaleExitNodeAllowLan)
+        if (tailscaleHostname.isNotEmpty()) {
+            obj.put("hostname", tailscaleHostname)
+        }
+        if (tailscaleControlUrl.isNotEmpty()) {
+            obj.put("control-url", tailscaleControlUrl)
+        }
+        if (tailscaleExitNode.isNotEmpty()) {
+            obj.put("exit-node", tailscaleExitNode)
+        }
+        if (tailscaleDialerProxy.isNotEmpty()) {
+            obj.put("dialer-proxy", tailscaleDialerProxy)
+        }
+        val cleanKey = authKey?.trim().orEmpty()
+        if (cleanKey.isNotEmpty()) {
+            obj.put("auth-key", cleanKey)
+        }
+        return obj
+    }
+
+    fun tunDiffersFrom(other: VpnSettings): Boolean {
+        val tailscaleRouteChanged =
+            tailscaleEnabled != other.tailscaleEnabled && (bypassLan || other.bypassLan)
+        return bypassMode != other.bypassMode ||
+            mtu != other.mtu ||
+            ipv6 != other.ipv6 ||
+            bypassLan != other.bypassLan ||
+            tunDns != other.tunDns ||
+            tailscaleRouteChanged
+    }
+
+    fun tailscaleDiffersFrom(other: VpnSettings): Boolean {
+        return tailscaleEnabled != other.tailscaleEnabled ||
+            tailscaleHostname != other.tailscaleHostname ||
+            tailscaleControlUrl != other.tailscaleControlUrl ||
+            tailscaleAcceptRoutes != other.tailscaleAcceptRoutes ||
+            tailscaleExitNode != other.tailscaleExitNode ||
+            tailscaleExitNodeAllowLan != other.tailscaleExitNodeAllowLan ||
+            tailscaleEphemeral != other.tailscaleEphemeral ||
+            tailscaleDialerProxy != other.tailscaleDialerProxy
+    }
+
+    fun toCoreOptionsJson(): JSONObject {
+        val options = JSONObject()
+            .put("testUrl", testUrl)
+            .put("delayTestTimeout", testTimeoutMs)
+        if (backgroundMemoryTrim) {
+            options
+                .put("memoryWatchdog", true)
+                .put("memoryLimit", 94_371_840L)        // 90 MiB soft ceiling
+                .put("memorySafetyMargin", 12_582_912L) // 12 MiB safety margin
+                .put("memoryReportOnly", true)          // lossless pool/allocator trim only
+        } else {
+            options.put("memoryWatchdog", false)
+        }
+        return options
+    }
+
+    fun toCorePatchJson(): JSONObject {
+        val patch = JSONObject()
+            .put("ipv6", ipv6)
+            .put("logLevel", logLevel)
+            .put("findProcessMode", findProcessMode)
+            .put("unifiedDelay", unifiedDelay)
+            .put("tcpConcurrent", tcpConcurrent)
+            .put("allowLan", allowLan)
+            .put("options", toCoreOptionsJson())
+        if (mixedPort in 1..65535) {
+            patch.put("mixedPort", mixedPort)
+        }
+        return patch
+    }
+
+    fun coreDiffersFrom(other: VpnSettings): Boolean {
+        return ipv6 != other.ipv6 ||
+            logLevel != other.logLevel ||
+            findProcessMode != other.findProcessMode ||
+            unifiedDelay != other.unifiedDelay ||
+            tcpConcurrent != other.tcpConcurrent ||
+            allowLan != other.allowLan ||
+            mixedPort != other.mixedPort ||
+            testUrl != other.testUrl ||
+            testTimeoutMs != other.testTimeoutMs ||
+            backgroundMemoryTrim != other.backgroundMemoryTrim
+    }
+}
+
+/**
+ * Single-source-of-truth VPN & Core settings store owned exclusively by the `:vpn` process.
+ * Persists atomically as UTF-8 JSON inside private `filesDir/settings/` (no multi-process SharedPreferences).
+ */
+class VpnSettingsStore internal constructor(
+    private val rootDir: File,
+    private val secretRootDir: File = rootDir,
+) {
+    constructor(context: Context) : this(
+        rootDir = File(context.applicationContext.filesDir, "settings"),
+        secretRootDir = context.applicationContext.noBackupFilesDir,
+    )
+
+    init {
+        rootDir.mkdirs()
+        secretRootDir.mkdirs()
+    }
+
+    private val settingsFile = File(rootDir, "vpn_settings.json")
+    private val tailscaleAuthKeyFile = File(secretRootDir, "tailscale_auth_key.secret")
+    private val aiApiKeyFile = File(secretRootDir, "ai_companion_key.secret")
+    private val lock = Any()
+
+    @Volatile
+    private var cached: VpnSettings? = null
+
+    fun getSettings(): VpnSettings = synchronized(lock) {
+        cached?.let { return it }
+        val loaded = if (settingsFile.isFile) {
+            try {
+                mergeWithDefaults(VpnSettings(), JSONObject(settingsFile.readText(Charsets.UTF_8)))
+            } catch (_: Throwable) {
+                VpnSettings()
+            }
+        } else {
+            VpnSettings()
+        }
+        cached = loaded
+        loaded
+    }
+
+    fun getSettingsJson(): JSONObject = synchronized(lock) {
+        getSettings().toJson(
+            hasTailscaleAuthKey = hasTailscaleAuthKeyLocked(),
+            hasAiApiKey = hasAiApiKeyLocked(),
+        )
+    }
+
+    fun hasTailscaleAuthKey(): Boolean = synchronized(lock) {
+        hasTailscaleAuthKeyLocked()
+    }
+
+    fun readTailscaleAuthKey(): String? = synchronized(lock) {
+        if (!tailscaleAuthKeyFile.isFile) return null
+        runCatching {
+            tailscaleAuthKeyFile.readText(Charsets.UTF_8).trim().ifEmpty { null }
+        }.getOrNull()
+    }
+
+    fun hasAiApiKey(): Boolean = synchronized(lock) {
+        hasAiApiKeyLocked()
+    }
+
+    fun readAiApiKey(): String? = synchronized(lock) {
+        if (!aiApiKeyFile.isFile) return null
+        runCatching {
+            aiApiKeyFile.readText(Charsets.UTF_8).trim().ifEmpty { null }
+        }.getOrNull()
+    }
+
+    /**
+     * Stores or clears the BYOK AI Companion API key strictly inside `noBackupFilesDir` (`0600`).
+     * Never writes the key into `vpn_settings.json` or logs.
+     */
+    fun setAiApiKey(rawKey: String?): Boolean = synchronized(lock) {
+        writePrivateSecretFileLocked(
+            targetFile = aiApiKeyFile,
+            tmpName = "ai_companion_key.secret.tmp",
+            rawKey = rawKey,
+            label = "AI API key",
+        )
+    }
+
+    /**
+     * Stores or clears the Tailscale pre-auth key strictly inside `noBackupFilesDir` (`0600`).
+     * Never writes the key into `vpn_settings.json` or logs.
+     */
+    fun setTailscaleAuthKey(rawKey: String?): Boolean = synchronized(lock) {
+        writePrivateSecretFileLocked(
+            targetFile = tailscaleAuthKeyFile,
+            tmpName = "tailscale_auth_key.secret.tmp",
+            rawKey = rawKey,
+            label = "Tailscale auth key",
+        )
+    }
+
+    private fun writePrivateSecretFileLocked(
+        targetFile: File,
+        tmpName: String,
+        rawKey: String?,
+        label: String,
+    ): Boolean {
+        val clean = rawKey?.trim().orEmpty()
+        if (clean.isEmpty()) {
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            return false
+        }
+        if (clean.length > MAX_AUTH_KEY_CHARS || clean.any { it.isISOControl() || it.isWhitespace() }) {
+            throw IllegalArgumentException("Invalid $label format")
+        }
+        secretRootDir.mkdirs()
+        runCatching { Os.chmod(secretRootDir.absolutePath, 0x1C0) } // 0700
+        val tmp = File(secretRootDir, tmpName)
+        tmp.writeText(clean, Charsets.UTF_8)
+        runCatching { Os.chmod(tmp.absolutePath, 0x180) } // 0600
+        if (!tmp.renameTo(targetFile)) {
+            targetFile.writeText(clean, Charsets.UTF_8)
+            tmp.delete()
+        }
+        runCatching { Os.chmod(targetFile.absolutePath, 0x180) } // 0600
+        return true
+    }
+
+    private fun hasTailscaleAuthKeyLocked(): Boolean {
+        return tailscaleAuthKeyFile.isFile && tailscaleAuthKeyFile.length() > 0L
+    }
+
+    private fun hasAiApiKeyLocked(): Boolean {
+        return aiApiKeyFile.isFile && aiApiKeyFile.length() > 0L
+    }
+
+    fun updateSettings(patch: JSONObject): Pair<VpnSettings, VpnSettings> = synchronized(lock) {
+        val previous = getSettings()
+        val updated = mergeWithDefaults(previous, patch)
+        val tmp = File(rootDir, "vpn_settings.json.tmp")
+        val serialized = updated.toPersistedJson().toString(2)
+        tmp.writeText(serialized, Charsets.UTF_8)
+        if (!tmp.renameTo(settingsFile)) {
+            settingsFile.writeText(serialized, Charsets.UTF_8)
+            tmp.delete()
+        }
+        cached = updated
+        previous to updated
+    }
+
+    private fun mergeWithDefaults(base: VpnSettings, patch: JSONObject): VpnSettings {
+        val bypassMode = patch.optNullableString("bypassMode")?.lowercase()?.takeIf {
+            it in VALID_BYPASS_MODES
+        } ?: base.bypassMode
+
+        val mtu = if (patch.has("mtu") && !patch.isNull("mtu")) {
+            patch.optInt("mtu", base.mtu).coerceIn(1280, 9000)
+        } else {
+            base.mtu
+        }
+
+        val ipv6 = if (patch.has("ipv6") && !patch.isNull("ipv6")) {
+            patch.optBoolean("ipv6", base.ipv6)
+        } else {
+            base.ipv6
+        }
+
+        val bypassLan = if (patch.has("bypassLan") && !patch.isNull("bypassLan")) {
+            patch.optBoolean("bypassLan", base.bypassLan)
+        } else {
+            base.bypassLan
+        }
+
+        val tunDns = patch.optNullableString("tunDns")?.trim()?.takeIf { isValidIpv4Literal(it) }
+            ?: base.tunDns
+
+        val autoConnect = if (patch.has("autoConnect") && !patch.isNull("autoConnect")) {
+            patch.optBoolean("autoConnect", base.autoConnect)
+        } else {
+            base.autoConnect
+        }
+
+        val testUrl = patch.optNullableString("testUrl")?.trim()?.takeIf { isValidHttpUrl(it) }
+            ?: base.testUrl
+
+        val testTimeoutMs = if (patch.has("testTimeoutMs") && !patch.isNull("testTimeoutMs")) {
+            patch.optInt("testTimeoutMs", base.testTimeoutMs).coerceIn(1000, 30_000)
+        } else {
+            base.testTimeoutMs
+        }
+
+        val testConcurrency = if (patch.has("testConcurrency") && !patch.isNull("testConcurrency")) {
+            patch.optInt("testConcurrency", base.testConcurrency).coerceIn(1, 32)
+        } else {
+            base.testConcurrency
+        }
+
+        val logLevel = patch.optNullableString("logLevel")?.lowercase()?.takeIf {
+            it in VALID_LOG_LEVELS
+        } ?: base.logLevel
+
+        val findProcessMode = patch.optNullableString("findProcessMode")?.lowercase()?.takeIf {
+            it in VALID_FIND_PROCESS_MODES
+        } ?: base.findProcessMode
+
+        val unifiedDelay = if (patch.has("unifiedDelay") && !patch.isNull("unifiedDelay")) {
+            patch.optBoolean("unifiedDelay", base.unifiedDelay)
+        } else {
+            base.unifiedDelay
+        }
+
+        val tcpConcurrent = if (patch.has("tcpConcurrent") && !patch.isNull("tcpConcurrent")) {
+            patch.optBoolean("tcpConcurrent", base.tcpConcurrent)
+        } else {
+            base.tcpConcurrent
+        }
+
+        val allowLan = if (patch.has("allowLan") && !patch.isNull("allowLan")) {
+            patch.optBoolean("allowLan", base.allowLan)
+        } else {
+            base.allowLan
+        }
+
+        val mixedPort = if (patch.has("mixedPort") && !patch.isNull("mixedPort")) {
+            val raw = patch.optInt("mixedPort", base.mixedPort)
+            if (raw <= 0) 0 else raw.coerceIn(1, 65535)
+        } else {
+            base.mixedPort
+        }
+
+        val backgroundMemoryTrim = if (patch.has("backgroundMemoryTrim") && !patch.isNull("backgroundMemoryTrim")) {
+            patch.optBoolean("backgroundMemoryTrim", base.backgroundMemoryTrim)
+        } else {
+            base.backgroundMemoryTrim
+        }
+
+        val showNotificationSpeed = if (patch.has("showNotificationSpeed") && !patch.isNull("showNotificationSpeed")) {
+            patch.optBoolean("showNotificationSpeed", base.showNotificationSpeed)
+        } else {
+            base.showNotificationSpeed
+        }
+
+        val tailscaleEnabled = if (patch.has("tailscaleEnabled") && !patch.isNull("tailscaleEnabled")) {
+            patch.optBoolean("tailscaleEnabled", base.tailscaleEnabled)
+        } else {
+            base.tailscaleEnabled
+        }
+
+        val tailscaleHostname = if (patch.has("tailscaleHostname")) {
+            val raw = patch.optNullableString("tailscaleHostname")?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                ""
+            } else {
+                raw.filter { !it.isISOControl() && !it.isWhitespace() }.take(63)
+            }
+        } else {
+            base.tailscaleHostname
+        }
+
+        val tailscaleControlUrl = if (patch.has("tailscaleControlUrl")) {
+            val raw = patch.optNullableString("tailscaleControlUrl")?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                ""
+            } else {
+                ExternalUrlValidator.normalizeControlUrl(raw)
+                    ?: throw IllegalArgumentException(
+                        "Invalid Tailscale control URL (must be https:// with a valid host and no credentials)",
+                    )
+            }
+        } else {
+            base.tailscaleControlUrl
+        }
+
+        val tailscaleAcceptRoutes = if (patch.has("tailscaleAcceptRoutes") && !patch.isNull("tailscaleAcceptRoutes")) {
+            patch.optBoolean("tailscaleAcceptRoutes", base.tailscaleAcceptRoutes)
+        } else {
+            base.tailscaleAcceptRoutes
+        }
+
+        val tailscaleExitNode = if (patch.has("tailscaleExitNode")) {
+            val raw = patch.optNullableString("tailscaleExitNode")?.trim().orEmpty()
+            raw.filter { !it.isISOControl() && !it.isWhitespace() }.take(128)
+        } else {
+            base.tailscaleExitNode
+        }
+
+        val tailscaleExitNodeAllowLan = if (patch.has("tailscaleExitNodeAllowLan") && !patch.isNull("tailscaleExitNodeAllowLan")) {
+            patch.optBoolean("tailscaleExitNodeAllowLan", base.tailscaleExitNodeAllowLan)
+        } else {
+            base.tailscaleExitNodeAllowLan
+        }
+
+        val tailscaleEphemeral = if (patch.has("tailscaleEphemeral") && !patch.isNull("tailscaleEphemeral")) {
+            patch.optBoolean("tailscaleEphemeral", base.tailscaleEphemeral)
+        } else {
+            base.tailscaleEphemeral
+        }
+
+        val tailscaleDialerProxy = if (patch.has("tailscaleDialerProxy")) {
+            val raw = patch.optNullableString("tailscaleDialerProxy")?.trim().orEmpty()
+            if (raw.uppercase(Locale.US) == "TAILSCALE") {
+                throw IllegalArgumentException("tailscaleDialerProxy cannot reference TAILSCALE (self-loop)")
+            }
+            raw.filter { !it.isISOControl() }.take(128)
+        } else {
+            base.tailscaleDialerProxy
+        }
+
+        val aiEnabled = if (patch.has("aiEnabled") && !patch.isNull("aiEnabled")) {
+            patch.optBoolean("aiEnabled", base.aiEnabled)
+        } else {
+            base.aiEnabled
+        }
+
+        val aiProvider = if (patch.has("aiProvider")) {
+            patch.optNullableString("aiProvider")?.trim()?.lowercase(Locale.US)?.takeIf {
+                it in VALID_AI_PROVIDERS
+            } ?: base.aiProvider
+        } else {
+            base.aiProvider
+        }
+
+        val aiBaseUrl = if (patch.has("aiBaseUrl")) {
+            val raw = patch.optNullableString("aiBaseUrl")?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                ""
+            } else {
+                AiCompanionClient.validateAndNormalizeBaseUrl(raw, aiProvider).baseUrl
+            }
+        } else {
+            base.aiBaseUrl
+        }
+
+        val aiModel = if (patch.has("aiModel")) {
+            val raw = patch.optNullableString("aiModel")?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                ""
+            } else {
+                AiCompanionClient.normalizeModel(raw, aiProvider)
+            }
+        } else {
+            base.aiModel
+        }
+
+        val aiSystemPrompt = if (patch.has("aiSystemPrompt")) {
+            val raw = patch.optNullableString("aiSystemPrompt")?.trim().orEmpty()
+            raw.filter { !it.isISOControl() || it == '\n' || it == '\t' }.take(MAX_AI_SYSTEM_PROMPT_CHARS)
+        } else {
+            base.aiSystemPrompt
+        }
+
+        return VpnSettings(
+            bypassMode = bypassMode,
+            mtu = mtu,
+            ipv6 = ipv6,
+            bypassLan = bypassLan,
+            tunDns = tunDns,
+            autoConnect = autoConnect,
+            testUrl = testUrl,
+            testTimeoutMs = testTimeoutMs,
+            testConcurrency = testConcurrency,
+            logLevel = logLevel,
+            findProcessMode = findProcessMode,
+            unifiedDelay = unifiedDelay,
+            tcpConcurrent = tcpConcurrent,
+            allowLan = allowLan,
+            mixedPort = mixedPort,
+            backgroundMemoryTrim = backgroundMemoryTrim,
+            showNotificationSpeed = showNotificationSpeed,
+            tailscaleEnabled = tailscaleEnabled,
+            tailscaleHostname = tailscaleHostname,
+            tailscaleControlUrl = tailscaleControlUrl,
+            tailscaleAcceptRoutes = tailscaleAcceptRoutes,
+            tailscaleExitNode = tailscaleExitNode,
+            tailscaleExitNodeAllowLan = tailscaleExitNodeAllowLan,
+            tailscaleEphemeral = tailscaleEphemeral,
+            tailscaleDialerProxy = tailscaleDialerProxy,
+            aiEnabled = aiEnabled,
+            aiProvider = aiProvider,
+            aiBaseUrl = aiBaseUrl,
+            aiModel = aiModel,
+            aiSystemPrompt = aiSystemPrompt,
+        )
+    }
+
+    private fun isValidIpv4Literal(text: String): Boolean {
+        if (!IPV4_REGEX.matches(text)) return false
+        return try {
+            InetAddress.getByName(text) is Inet4Address
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isValidHttpUrl(text: String): Boolean {
+        return try {
+            val u = URL(text)
+            (u.protocol == "https" || u.protocol == "http") && !u.host.isNullOrEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    companion object {
+        private const val MAX_AUTH_KEY_CHARS = 512
+        private const val MAX_AI_SYSTEM_PROMPT_CHARS = 800
+        private val VALID_BYPASS_MODES = setOf("blacklist", "whitelist")
+        private val VALID_LOG_LEVELS = setOf("silent", "error", "warning", "info", "debug")
+        private val VALID_FIND_PROCESS_MODES = setOf("always", "strict", "off")
+        private val VALID_AI_PROVIDERS = setOf(
+            AiCompanionClient.PROVIDER_OPENAI,
+            AiCompanionClient.PROVIDER_GEMINI,
+            AiCompanionClient.PROVIDER_DEEPSEEK,
+        )
+        private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+    }
+}

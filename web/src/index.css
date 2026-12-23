@@ -1,0 +1,179 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* =========================================================================
+   Prisme Concord — Champagne Pearl (Light) / Obsidian Prism (Dark)
+   Zero-lag carried-scroll document geometry & explicit color-scheme sync.
+   ========================================================================= */
+
+:root {
+  color-scheme: light;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --prisme-bg: #f4efe6;
+  --prisme-bg-elevated: rgba(248, 244, 236, 0.86);
+  --prisme-bg-panel: rgba(255, 251, 244, 0.78);
+  --prisme-border: rgba(45, 36, 26, 0.1);
+  --prisme-border-strong: rgba(45, 36, 26, 0.16);
+  --prisme-ink: #1e1914;
+  --prisme-ink-muted: #655b50;
+  --prisme-ink-subtle: #8b7f71;
+  --prisme-accent: #a67c46;
+  --prisme-accent-soft: rgba(166, 124, 70, 0.14);
+  --prisme-backdrop-strength: 0.7;
+  --glass-surface: #f4efe6;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --prisme-bg: #0b0e14;
+  --prisme-bg-elevated: rgba(14, 18, 27, 0.88);
+  --prisme-bg-panel: rgba(18, 23, 33, 0.78);
+  --prisme-border: rgba(240, 234, 224, 0.1);
+  --prisme-border-strong: rgba(240, 234, 224, 0.18);
+  --prisme-ink: #f3eee6;
+  --prisme-ink-muted: #a6a096;
+  --prisme-ink-subtle: #78736b;
+  --prisme-accent: #d8b47e;
+  --prisme-accent-soft: rgba(216, 180, 126, 0.18);
+  --prisme-backdrop-strength: 0.7;
+  --glass-surface: #0b0e14;
+}
+
+/* Day-1 carried scroll: window is the sole scrolling container */
+html,
+body,
+#root {
+  min-height: 100dvh;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  background-color: var(--prisme-bg);
+  color: var(--prisme-ink);
+  font-family:
+    'Inter', 'SF Pro Display', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
+    'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  position: relative;
+  overscroll-behavior-y: none;
+}
+
+/* Bento surfaces: crisp translucent editorial panels (plain DOM, never GlassCard layout wrappers) */
+.bento-panel {
+  background: var(--prisme-bg-panel);
+  border: 1px solid var(--prisme-border);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.45) inset,
+    0 10px 30px -18px rgba(30, 22, 14, 0.16);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+}
+
+:root.dark .bento-panel {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 16px 36px -18px rgba(0, 0, 0, 0.65);
+}
+
+.bento-subpanel {
+  background: rgba(255, 255, 255, 0.46);
+  border: 1px solid var(--prisme-border);
+}
+
+:root.dark .bento-subpanel {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--prisme-border);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@layer base {
+  /* Touch comfort & focus visibility (inside @layer base so component utility `outline-none` wins) */
+  button,
+  [role='button'],
+  [role='switch'],
+  [role='tab'] {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--prisme-accent);
+    outline-offset: 2px;
+  }
+
+  /* GlassInput: keep inner native <input> borderless and apply rounded pill ring on the outer host */
+  [data-glass-host] > input:focus-visible {
+    outline: none;
+  }
+
+  [data-glass-host]:has(> input:focus-visible) {
+    outline: 2px solid var(--prisme-accent);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes prisme-aura-breathe {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translate3d(0, -4px, 0) scale(1.06);
+    opacity: 0.96;
+  }
+}
+
+@keyframes prisme-mote-drift {
+  0% {
+    transform: translate3d(0, 8px, 0) scale(0.85);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.65;
+  }
+  75% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(6px, -26px, 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+.prisme-stage-aura {
+  animation: prisme-aura-breathe var(--aura-speed, 6.5s) ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.prisme-stage-mote {
+  animation: prisme-mote-drift var(--mote-dur, 7s) ease-in-out var(--mote-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

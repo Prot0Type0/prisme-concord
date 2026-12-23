@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""
+Upstream Concord JSON-RPC 2.0 & C ABI contract drift checker.
+
+Verifies that every JSON-RPC method and key wire-format field relied upon by
+`web/src/lib/{concord-rpc.ts,types.ts}` and `android/.../{ConcordCore.kt,PrismeVpnService.kt}`
+still matches `third_party/concord/schema/api.json`, and that `concord_abi.h`
+declares all 6 required C ABI symbols.
+
+Uses only the Python 3 standard library. Exits non-zero on any drift.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+API_SCHEMA_PATH = REPO_ROOT / "third_party" / "concord" / "schema" / "api.json"
+WEB_RPC_PATH = REPO_ROOT / "web" / "src" / "lib" / "concord-rpc.ts"
+WEB_TYPES_PATH = REPO_ROOT / "web" / "src" / "lib" / "types.ts"
+ANDROID_CORE_PATH = (
+    REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "dev" / "prisme" / "concord" / "ConcordCore.kt"
+)
+ANDROID_VPN_PATH = (
+    REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "dev" / "prisme" / "concord" / "PrismeVpnService.kt"
+)
+ABI_HEADER_PATH = REPO_ROOT / "android" / "app" / "src" / "main" / "cpp" / "concord_abi.h"
+
+REQUIRED_C_ABI_SYMBOLS = (
+    "concord_start",
+    "concord_set_platform_host",
+    "concord_adopt_fd",
+    "concord_open_callback",
+    "concord_send",
+    "concord_close",
+)
+
+# Critical upstream $defs properties relied on by Android & Web clients.
+REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
+    "HelloParams": ("client", "protocol"),
+    "HelloResult": ("protocol", "server", "methods", "limits"),
+    "CoreInitParams": ("home", "sdkInt"),
+    "SetPressureParams": ("level",),
+    "ConfigApplyParams": ("source",),
+    "ConfigComposeParams": ("compose", "options", "host"),
+    "ConfigPatchParams": ("allowLan", "mixedPort", "findProcessMode"),
+    "GeoUpdateParams": ("type",),
+    "TrafficWatchParams": ("intervalMs", "credit"),
+    "Traffic": ("up", "down", "totalUp", "totalDown"),
+    "TunStartParams": ("source", "mtu", "dns"),
+    "NetworkUpdateParams": ("dnsServers", "interfaceChanged"),
+    "ProxySelectParams": ("group", "proxy"),
+    "DnsQueryParams": ("name", "qtype"),
+    "MitmCertificateInfo": ("pem", "fingerprint", "subject", "not-before", "not-after"),
+    "MitmExchangeSummary": (
+        "id",
+        "method",
+        "url",
+        "status",
+        "request-size",
+        "response-size",
+        "content-type",
+        "status-class",
+        "action-kinds",
+    ),
+    "MitmExchange": ("id", "request-size", "response-size"),
+    "MitmQueryAnswer": ("capturing", "exchanges", "matched", "median-duration"),
+    "MitmBodyParams": ("id", "response"),
+    "OutboundIp": ("url", "body", "delay", "chains", "epoch", "version", "route", "reused"),
+    "ServiceList": ("items",),
+    "ServiceItem": ("name", "status", "checkedAt", "epoch", "version"),
+    "MeshParams": ("network",),
+    "MeshWatchParams": ("network", "credit"),
+    "MeshStatus": ("network", "state", "login", "name", "exitNode", "peers"),
+    "MeshPeer": ("id", "name", "dnsName", "addrs", "os", "online", "exitOption", "routes", "rx", "tx"),
+    "MeshPingParams": ("network", "addr", "timeoutMs"),
+    "MeshPingResult": ("latencyUs", "path", "via"),
+    "TailscaleStats": ("goBytes",),
+    "TailscaleInbound": ("tcp", "udp"),
+}
+
+# Critical wire-format fields that must remain present in web/src/lib/types.ts.
+REQUIRED_WEB_TYPE_TOKENS = (
+    "'MMDB'",
+    "'ASN'",
+    "'GEOSITE'",
+    "'not-before'",
+    "'not-after'",
+    "'request-size'",
+    "'response-size'",
+    "'content-type'",
+    "'status-class'",
+    "'action-kinds'",
+)
+
+
+def extract_ts_rpc_calls(source: str) -> list[tuple[str, str]]:
+    """Return list of `(method_name, expected_kind_group)` from concord-rpc.ts."""
+    found: list[tuple[str, str]] = []
+    # Match rpcRaw<...>('foo.bar', ...) including generic types with semicolons/newlines
+    for m in re.finditer(
+        r"\.rpcRaw(?:\s*<[\s\S]*?>)?\s*\(\s*['\"]([a-z]+\.[a-zA-Z]+)['\"]",
+        source,
+    ):
+        found.append((m.group(1), "unary_or_rpc"))
+    # Match openStream / subscribeStream / subscribeNativeStream / startStream / watchStream('foo.bar', ...)
+    for m in re.finditer(
+        r"\b(?:openStream|subscribeStream|subscribeNativeStream|startStream|watchStream)\s*\(\s*['\"]([a-z]+\.[a-zA-Z]+)['\"]",
+        source,
+    ):
+        found.append((m.group(1), "stream"))
+    # Also scan explicit quoted known stream method literals passed to stream helpers
+    for m in re.finditer(
+        r"['\"]((?:delay\.run|(?:traffic|proxy|connection|log|dns|events|mesh)\.watch))['\"]",
+        source,
+    ):
+        found.append((m.group(1), "stream"))
+    return found
+
+
+def extract_kt_rpc_calls(source: str) -> list[tuple[str, str]]:
+    """Return list of `(method_name, expected_kind_group)` from Kotlin core/VPN files."""
+    found: list[tuple[str, str]] = []
+    for m in re.finditer(r'\bcall\(\s*"([a-z]+\.[a-zA-Z]+)"', source):
+        found.append((m.group(1), "unary_or_rpc"))
+    for m in re.finditer(r'\bmethod\s*=\s*"([a-z]+\.[a-zA-Z]+)"', source):
+        found.append((m.group(1), "unary_or_rpc"))
+    for m in re.finditer(r'\.put\(\s*"method"\s*,\s*"([a-z]+\.[a-zA-Z]+)"', source):
+        found.append((m.group(1), "unary_or_rpc"))
+    for m in re.finditer(r'\bopenStream\(\s*"([a-z]+\.[a-zA-Z]+)"', source):
+        found.append((m.group(1), "stream"))
+    return found
+
+
+def check_schema() -> tuple[list[str], dict[str, Any]]:
+    errors: list[str] = []
+    if not API_SCHEMA_PATH.is_file():
+        return [f"Missing upstream schema: {API_SCHEMA_PATH}"], {}
+
+    schema = json.loads(API_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if schema.get("version") != 1:
+        errors.append(f"Unexpected api.json schema version: {schema.get('version')!r} (expected 1)")
+
+    methods: dict[str, dict[str, Any]] = {
+        m["name"]: m for m in schema.get("methods", []) if isinstance(m, dict) and "name" in m
+    }
+    defs: dict[str, dict[str, Any]] = schema.get("$defs", {})
+    if not methods or not defs:
+        errors.append("api.json is missing methods or $defs.")
+        return errors, {}
+
+    # 1. Validate required $defs properties
+    for def_name, req_props in REQUIRED_SCHEMA_FIELDS.items():
+        if def_name not in defs:
+            errors.append(f"Upstream $defs missing {def_name!r}")
+            continue
+        props = defs[def_name].get("properties", {})
+        for prop in req_props:
+            if prop not in props:
+                errors.append(f"Upstream $defs.{def_name} missing expected property {prop!r}")
+
+    # Verify ApplySource retains both 'whole' and 'compose' variants
+    apply_variants: set[str] = set()
+    for branch in defs.get("ApplySource", {}).get("oneOf", []):
+        apply_variants.update(branch.get("properties", {}).keys())
+    for expected_variant in ("whole", "compose"):
+        if expected_variant not in apply_variants:
+            errors.append(f"Upstream $defs.ApplySource missing variant {expected_variant!r}")
+
+    # 2. Validate invoked RPC methods across Web & Android sources
+    checked_calls: dict[str, set[str]] = {}
+    sources: list[tuple[Path, str]] = [
+        (WEB_RPC_PATH, "ts"),
+        (ANDROID_CORE_PATH, "kt"),
+        (ANDROID_VPN_PATH, "kt"),
+    ]
+    for path, lang in sources:
+        if not path.is_file():
+            errors.append(f"Missing client source file: {path}")
+            continue
+        text = path.read_text(encoding="utf-8")
+        calls = extract_ts_rpc_calls(text) if lang == "ts" else extract_kt_rpc_calls(text)
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        checked_calls[rel] = set()
+        for method_name, kind_group in calls:
+            checked_calls[rel].add(method_name)
+            spec = methods.get(method_name)
+            if not spec:
+                errors.append(f"{rel}: calls unknown Concord RPC method {method_name!r}")
+                continue
+            actual_kind = spec.get("kind")
+            if kind_group == "stream" and actual_kind != "stream":
+                errors.append(
+                    f"{rel}: {method_name!r} used as stream, but api.json declares kind={actual_kind!r}"
+                )
+            elif kind_group == "unary_or_rpc" and actual_kind not in ("unary", "rpc"):
+                errors.append(
+                    f"{rel}: {method_name!r} used as unary/rpc, but api.json declares kind={actual_kind!r}"
+                )
+
+    # 3. Validate critical wire tokens in web/src/lib/types.ts
+    if not WEB_TYPES_PATH.is_file():
+        errors.append(f"Missing TypeScript types file: {WEB_TYPES_PATH}")
+    else:
+        types_src = WEB_TYPES_PATH.read_text(encoding="utf-8")
+        for token in REQUIRED_WEB_TYPE_TOKENS:
+            if token not in types_src:
+                errors.append(f"web/src/lib/types.ts missing expected wire token {token}")
+
+    # 4. Validate C ABI header declares all 6 required symbols
+    if not ABI_HEADER_PATH.is_file():
+        errors.append(f"Missing C ABI header: {ABI_HEADER_PATH}")
+    else:
+        abi_src = ABI_HEADER_PATH.read_text(encoding="utf-8")
+        for sym in REQUIRED_C_ABI_SYMBOLS:
+            if not re.search(rf"\b{re.escape(sym)}\s*\(", abi_src):
+                errors.append(f"concord_abi.h missing required C ABI declaration: {sym}")
+
+    summary = {
+        "schemaVersion": schema.get("version"),
+        "upstreamMethodCount": len(methods),
+        "verifiedDefs": len(REQUIRED_SCHEMA_FIELDS),
+        "verifiedClientMethods": {k: sorted(v) for k, v in checked_calls.items()},
+        "verifiedAbiSymbols": list(REQUIRED_C_ABI_SYMBOLS),
+    }
+    return errors, summary
+
+
+def main() -> int:
+    errors, summary = check_schema()
+    if errors:
+        print(json.dumps({"ok": False, "errors": errors}, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, **summary}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

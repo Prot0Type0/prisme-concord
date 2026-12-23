@@ -1,0 +1,805 @@
+package dev.prisme.concord
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Log
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.URLEncoder
+import java.util.Locale
+
+/**
+ * UI-process JS <-> Kotlin bridge exposed as `window.PrismeConcordBridge`.
+ *
+ * Implements the v1 (#77/#78) and v2 (#109/#111/#112) contracts:
+ * - Forwards all Concord JSON-RPC 2.0 frames and VPN/Profile/Settings mutations to the isolated
+ *   `:vpn` process over UID-authenticated [VpnIpcClient] (never loads `libconcord.so` in UI).
+ * - Handles local UI-only operations: installed apps scan, Companion/Theme Pack management,
+ *   Edge-to-Edge insets, system bar luminance, dual-process PSS telemetry, and public MITM CA
+ *   certificate export to Downloads.
+ */
+class PrismeConcordBridge(
+    private val context: Context,
+    private val webView: WebView,
+    private val ipcClient: VpnIpcClient,
+    private val host: HostActions,
+) {
+    interface HostActions {
+        fun requestStartVpnWithPermission()
+        fun requestPickProfileFile(reqId: String)
+        fun requestPickPackZip(reqId: String)
+        fun applySystemBarStyle(isDark: Boolean)
+        fun openSystemIntent(intent: Intent): Boolean
+    }
+
+    private val app = context.applicationContext as PrismeApp
+    private val packManager = app.packManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var destroyed = false
+
+    @Volatile
+    var safeTopDp: Int = 0
+
+    @Volatile
+    var safeBottomDp: Int = 0
+
+    fun onRpcMessageFromVpn(rawJson: String) {
+        val quoted = quoteJsString(rawJson)
+        val js = "if(typeof window.__prismeRpcMessage==='function'){window.__prismeRpcMessage($quoted);}"
+        evaluateJsSafe(js)
+    }
+
+    fun onVpnStateFromVpn(stateJson: JSONObject) {
+        val quoted = quoteJsString(stateJson.toString())
+        val js = "if(typeof window.__prismeVpnState==='function'){window.__prismeVpnState($quoted);}"
+        evaluateJsSafe(js)
+    }
+
+    fun onIpcReconnected(generation: Int) {
+        val payload = JSONObject()
+            .put("ready", true)
+            .put("reconnected", true)
+            .put("generation", generation)
+            .put("reason", "ipc_reconnected")
+            .toString()
+        val quoted = quoteJsString(payload)
+        val js = "if(typeof window.__prismeIpcReconnected==='function'){window.__prismeIpcReconnected($quoted);}"
+        evaluateJsSafe(js)
+    }
+
+    fun resetWebRpcSession() {
+        ipcClient.sendRpcReset()
+    }
+
+    fun pushCurrentStateAndInsets() {
+        pushInsetsToJs(safeTopDp, safeBottomDp)
+        onVpnStateFromVpn(ipcClient.cachedVpnState.get())
+    }
+
+    fun pushInsetsToJs(topDp: Int, bottomDp: Int) {
+        safeTopDp = topDp
+        safeBottomDp = bottomDp
+        val js = """
+            (function(){
+              var r = document.documentElement;
+              if (r && r.style) {
+                r.style.setProperty('--safe-top', '${topDp}px');
+                r.style.setProperty('--safe-bottom', '${bottomDp}px');
+              }
+              if (typeof window.__prismeInsets === 'function') {
+                window.__prismeInsets($topDp, $bottomDp);
+              }
+            })();
+        """.trimIndent()
+        evaluateJsSafe(js)
+    }
+
+    fun completeAsyncCallback(reqId: String, ok: Boolean, payload: JSONObject) {
+        val quotedId = quoteJsString(reqId)
+        val quotedPayload = quoteJsString(payload.toString())
+        val js = "if(typeof window.__prismeBridgeCallback==='function'){window.__prismeBridgeCallback($quotedId,$ok,$quotedPayload);}"
+        evaluateJsSafe(js)
+    }
+
+    fun destroy() {
+        destroyed = true
+        bridgeScope.cancel()
+    }
+
+    private fun evaluateJsSafe(script: String) {
+        if (destroyed) return
+        mainHandler.post {
+            if (!destroyed) {
+                runCatching { webView.evaluateJavascript(script, null) }
+            }
+        }
+    }
+
+    private fun quoteJsString(value: String): String {
+        return JSONObject.quote(value)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+    }
+
+    @JavascriptInterface
+    fun getBridgeInfo(): String {
+        val status = runCatching { ipcClient.callCtlSync("getStatus", timeoutMs = 4_000L) }.getOrNull()
+        val vpn = status?.optJSONObject("vpn") ?: ipcClient.cachedVpnState.get()
+        if (status?.optJSONObject("vpn") != null) {
+            ipcClient.cachedVpnState.set(vpn)
+        }
+        val rpcReady = status?.optBoolean("rpcReady", ipcClient.cachedRpcReady) ?: ipcClient.cachedRpcReady
+        val coreError = status?.optNullableString("coreError") ?: ipcClient.cachedCoreError
+        val activeProfileId = status?.optNullableString("activeProfileId")
+            ?: vpn.optNullableString("activeProfileId")
+
+        return JSONObject()
+            .put("platform", "android")
+            .put("version", BuildConfig.VERSION_NAME)
+            .put("multiProcess", true)
+            .put("rpcReady", rpcReady)
+            .put("coreError", coreError ?: JSONObject.NULL)
+            .put("vpnState", vpn.optNullableString("state") ?: "OFF")
+            .put("vpnError", vpn.optNullableString("error") ?: JSONObject.NULL)
+            .put("activeProfileId", activeProfileId ?: JSONObject.NULL)
+            .put("safeTop", safeTopDp)
+            .put("safeBottom", safeBottomDp)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun sendRpc(rawJson: String): String {
+        return ipcClient.sendRpcSync(rawJson)
+    }
+
+    @JavascriptInterface
+    fun getVpnState(): String {
+        val status = runCatching { ipcClient.callCtlSync("getStatus", timeoutMs = 2_500L) }.getOrNull()
+        val vpn = status?.optJSONObject("vpn") ?: ipcClient.cachedVpnState.get()
+        if (status?.optJSONObject("vpn") != null) {
+            ipcClient.cachedVpnState.set(vpn)
+        }
+        return vpn.toString()
+    }
+
+    @JavascriptInterface
+    fun startVpn() {
+        mainHandler.post {
+            if (!destroyed) {
+                host.requestStartVpnWithPermission()
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun stopVpn() {
+        bridgeScope.launch {
+            val sent = runCatching { ipcClient.callCtl("stopVpn", timeoutMs = 4_000L) }.isSuccess
+            if (!sent) {
+                PrismeVpnService.requestStop(app)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun toggleVpn() {
+        when (ipcClient.cachedVpnState.get().optNullableString("state") ?: "OFF") {
+            "CONNECTED", "STARTING" -> stopVpn()
+            "OFF", "ERROR" -> startVpn()
+            else -> Unit
+        }
+    }
+
+    @JavascriptInterface
+    fun restartVpn() {
+        if ((ipcClient.cachedVpnState.get().optNullableString("state") ?: "OFF") == "CONNECTED") {
+            bridgeScope.launch {
+                val sent = runCatching { ipcClient.callCtl("restartVpn", timeoutMs = 5_000L) }.isSuccess
+                if (!sent) {
+                    PrismeVpnService.requestRestart(app)
+                }
+            }
+        } else {
+            startVpn()
+        }
+    }
+
+    @JavascriptInterface
+    fun listProfiles(): String {
+        return try {
+            val res = ipcClient.callCtlSync("listProfiles", timeoutMs = 5_000L)
+            (res.optJSONArray("profiles") ?: JSONArray()).toString()
+        } catch (_: Throwable) {
+            "[]"
+        }
+    }
+
+    @JavascriptInterface
+    fun importProfileUrl(reqId: String, name: String, url: String) {
+        bridgeScope.launch {
+            try {
+                val res = ipcClient.callCtl(
+                    "importProfileUrl",
+                    JSONObject().put("name", name).put("url", url),
+                    timeoutMs = 45_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Download failed"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun importProfileYaml(name: String, yaml: String): String {
+        return try {
+            val res = ipcClient.callCtlSync(
+                "importProfileYaml",
+                JSONObject().put("name", name).put("yaml", yaml).put("sourceType", "yaml"),
+                timeoutMs = 15_000L,
+            )
+            JSONObject()
+                .put("ok", true)
+                .put("profile", res.optJSONObject("profile"))
+                .toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to save YAML profile")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun pickProfileFile(reqId: String) {
+        mainHandler.post {
+            if (!destroyed) {
+                host.requestPickProfileFile(reqId)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun selectProfile(id: String): String {
+        return try {
+            val res = ipcClient.callCtlSync("selectProfile", JSONObject().put("id", id), timeoutMs = 8_000L)
+            JSONObject()
+                .put("ok", true)
+                .put("profile", res.optJSONObject("profile"))
+                .toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to select profile")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun refreshProfile(reqId: String, id: String) {
+        bridgeScope.launch {
+            try {
+                val res = ipcClient.callCtl("refreshProfile", JSONObject().put("id", id), timeoutMs = 45_000L)
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Refresh failed"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun deleteProfile(id: String): String {
+        return try {
+            val res = ipcClient.callCtlSync("deleteProfile", JSONObject().put("id", id), timeoutMs = 6_000L)
+            JSONObject().put("ok", res.optBoolean("ok", false)).toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to delete profile")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun listInstalledApps(reqId: String) {
+        bridgeScope.launch {
+            try {
+                val pm = app.packageManager
+                val installed = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                val bypassedArr = runCatching {
+                    ipcClient.callCtl("getBypassPackages", timeoutMs = 4_000L).optJSONArray("packages")
+                }.getOrNull() ?: JSONArray()
+                val bypassed = HashSet<String>(bypassedArr.length())
+                for (i in 0 until bypassedArr.length()) {
+                    if (!bypassedArr.isNull(i)) {
+                        bypassed.add(bypassedArr.optString(i).trim())
+                    }
+                }
+
+                val entries = installed
+                    .asSequence()
+                    .filter { it.packageName != app.packageName }
+                    .map { info ->
+                        val label = runCatching { pm.getApplicationLabel(info).toString() }
+                            .getOrDefault(info.packageName)
+                        val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        AppEntry(info.packageName, label, isSystem, bypassed.contains(info.packageName))
+                    }
+                    .sortedWith(
+                        compareByDescending<AppEntry> { it.bypassed }
+                            .thenBy { it.isSystem }
+                            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label },
+                    )
+                    .toList()
+
+                val arr = JSONArray()
+                for (entry in entries) {
+                    val encodedPkg = URLEncoder.encode(entry.packageName, "UTF-8")
+                    arr.put(
+                        JSONObject()
+                            .put("packageName", entry.packageName)
+                            .put("label", entry.label)
+                            .put("isSystem", entry.isSystem)
+                            .put("bypassed", entry.bypassed)
+                            .put("iconUrl", "/app-icon/$encodedPkg"),
+                    )
+                }
+                completeAsyncCallback(reqId, true, JSONObject().put("apps", arr))
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to enumerate installed applications", t)
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to list installed apps"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun getBypassPackages(): String {
+        return try {
+            val res = ipcClient.callCtlSync("getBypassPackages", timeoutMs = 4_000L)
+            (res.optJSONArray("packages") ?: JSONArray()).toString()
+        } catch (_: Throwable) {
+            "[]"
+        }
+    }
+
+    @JavascriptInterface
+    fun setBypassPackages(json: String): String {
+        return try {
+            val arr = JSONArray(json)
+            val cleaned = JSONArray()
+            for (i in 0 until arr.length()) {
+                if (arr.isNull(i)) continue
+                val pkg = arr.optString(i).trim()
+                if (pkg.isNotEmpty()) cleaned.put(pkg)
+            }
+            ipcClient.callCtlSync(
+                "setBypassPackages",
+                JSONObject().put("packages", cleaned),
+                timeoutMs = 6_000L,
+            ).toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Invalid bypass package list")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun getVpnSettings(): String {
+        return try {
+            val res = ipcClient.callCtlSync("getVpnSettings", timeoutMs = 4_000L)
+            (res.optJSONObject("settings") ?: VpnSettings().toJson()).toString()
+        } catch (_: Throwable) {
+            VpnSettings().toJson().toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun updateVpnSettings(partialJson: String): String {
+        return try {
+            val patch = JSONObject(partialJson)
+            ipcClient.callCtlSync(
+                "updateVpnSettings",
+                JSONObject().put("settings", patch),
+                timeoutMs = 8_000L,
+            ).toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to update VPN settings")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun getProcessMemoryInfo(): String {
+        val uiMem = VpnIpcProtocol.collectCurrentProcessMemory(includeGraphics = true)
+        val vpnMem = runCatching {
+            ipcClient.callCtlSync("getVpnMemory", timeoutMs = 3_000L)
+        }.getOrElse {
+            fallbackVpnMemoryJson()
+        }
+        return JSONObject()
+            .put("multiProcess", true)
+            .put("uiProcess", uiMem)
+            .put("vpnProcess", vpnMem)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun getProcessMemoryInfoAsync(reqId: String) {
+        bridgeScope.launch {
+            try {
+                val uiMem = VpnIpcProtocol.collectCurrentProcessMemory(includeGraphics = true)
+                val vpnMem = runCatching {
+                    ipcClient.callCtl("getVpnMemory", timeoutMs = 3_000L)
+                }.getOrElse {
+                    fallbackVpnMemoryJson()
+                }
+                val payload = JSONObject()
+                    .put("multiProcess", true)
+                    .put("uiProcess", uiMem)
+                    .put("vpnProcess", vpnMem)
+                completeAsyncCallback(reqId, true, payload)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to read process memory info"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun applyCompose(reqId: String, payloadJson: String) {
+        bridgeScope.launch {
+            try {
+                val parsed = if (payloadJson.isBlank()) JSONObject() else JSONObject(payloadJson)
+                val res = ipcClient.callCtl(
+                    "applyCompose",
+                    JSONObject().put("compose", parsed),
+                    timeoutMs = 185_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to apply compose recipe"),
+                )
+            }
+        }
+    }
+
+    private fun fallbackVpnMemoryJson(): JSONObject = JSONObject()
+        .put("pid", 0)
+        .put("running", false)
+        .put("totalPssKb", 0)
+        .put("nativePssKb", 0)
+        .put("dalvikPssKb", 0)
+        .put("otherPssKb", 0)
+
+    /**
+     * Exports a public X.509 MITM Root CA certificate to Downloads (`prisme-concord-ca.crt`).
+     * Strictly rejects private keys or malformed PEM inputs.
+     */
+    @JavascriptInterface
+    fun exportMitmCertificate(pemText: String): String {
+        return try {
+            val trimmed = pemText.trim()
+            if (trimmed.isEmpty() || trimmed.length > MAX_CERT_PEM_CHARS) {
+                throw IllegalArgumentException("Invalid certificate PEM size")
+            }
+            val upper = trimmed.uppercase(Locale.US)
+            if (upper.contains("PRIVATE KEY")) {
+                throw SecurityException("Refusing to export private key material")
+            }
+            if (!trimmed.contains("-----BEGIN CERTIFICATE-----") ||
+                !trimmed.contains("-----END CERTIFICATE-----")
+            ) {
+                throw IllegalArgumentException("Input is not a valid PEM X.509 certificate")
+            }
+
+            val bytes = (trimmed + "\n").toByteArray(Charsets.UTF_8)
+            val displayName = "prisme-concord-ca.crt"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = app.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/x-x509-ca-cert")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("MediaStore refused Downloads entry creation")
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("Unable to open Downloads output stream")
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("displayName", displayName)
+                    .put("path", "/sdcard/Download/$displayName")
+                    .toString()
+            } else {
+                val dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: File(app.filesDir, "downloads").apply { mkdirs() }
+                val outFile = File(dir, displayName)
+                outFile.writeBytes(bytes)
+                JSONObject()
+                    .put("ok", true)
+                    .put("displayName", displayName)
+                    .put("path", outFile.absolutePath)
+                    .toString()
+            }
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to export MITM certificate")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun openCaCertificateSettings(): String {
+        val securityIntent = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = host.openSystemIntent(securityIntent) || host.openSystemIntent(
+            Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) },
+        )
+        return JSONObject()
+            .put("ok", opened)
+            .apply {
+                if (!opened) put("error", "Unable to open Android security settings")
+            }
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun listPacks(): String {
+        return packManager.listPacksJson().toString()
+    }
+
+    @JavascriptInterface
+    fun pickPackZip(reqId: String) {
+        mainHandler.post {
+            if (!destroyed) {
+                host.requestPickPackZip(reqId)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun setActivePack(packId: String?): String {
+        return try {
+            packManager.setActivePack(packId)
+            JSONObject().put("ok", true).toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to update active pack")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun deletePack(packId: String): String {
+        return try {
+            val ok = packManager.deletePack(packId)
+            JSONObject().put("ok", ok).toString()
+        } catch (t: Throwable) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", t.message ?: "Failed to delete pack")
+                .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun getAppMeta(): String {
+        val repo = ExternalUrlValidator.normalizeGithubRepo(BuildConfig.GITHUB_REPO).orEmpty()
+        val githubUrl = if (repo.isNotEmpty()) "https://github.com/$repo" else ""
+        val releasesUrl = if (repo.isNotEmpty()) "$githubUrl/releases" else ""
+        return JSONObject()
+            .put("versionName", BuildConfig.VERSION_NAME)
+            .put("versionCode", BuildConfig.VERSION_CODE)
+            .put("githubRepo", repo)
+            .put("githubUrl", githubUrl)
+            .put("releasesUrl", releasesUrl)
+            .put("concordCommit", BuildConfig.CONCORD_COMMIT)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun checkForUpdatesAsync(reqId: String) {
+        bridgeScope.launch {
+            try {
+                val result = GitHubReleaseChecker.checkLatestRelease(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    rawGithubRepo = BuildConfig.GITHUB_REPO,
+                )
+                completeAsyncCallback(reqId, true, result)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to check for updates"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun setTailscaleAuthKey(reqId: String, key: String) {
+        bridgeScope.launch {
+            try {
+                val res = ipcClient.callCtl(
+                    "setTailscaleAuthKey",
+                    JSONObject().put("key", key),
+                    timeoutMs = 45_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Failed to update Tailscale auth key"),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun setAiApiKey(reqId: String, key: String) {
+        bridgeScope.launch {
+            try {
+                val res = ipcClient.callCtl(
+                    "setAiApiKey",
+                    JSONObject().put("key", key),
+                    timeoutMs = 10_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", AiCompanionClient.redactSecrets(t.message, key)),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun aiCompanionChatAsync(reqId: String, payloadJson: String) {
+        bridgeScope.launch {
+            try {
+                val parsed = if (payloadJson.isBlank()) JSONObject() else JSONObject(payloadJson)
+                val res = ipcClient.callCtl(
+                    "aiCompanionChat",
+                    JSONObject().put("payload", parsed),
+                    timeoutMs = 130_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", AiCompanionClient.redactSecrets(t.message, null)),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun listAiModelsAsync(reqId: String) {
+        bridgeScope.launch {
+            try {
+                val res = ipcClient.callCtl(
+                    "listAiModels",
+                    timeoutMs = 20_000L,
+                )
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", AiCompanionClient.redactSecrets(t.message, null)),
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun openExternalUrl(url: String): String {
+        val safeUrl = ExternalUrlValidator.normalizeAllowedUrl(url) ?: run {
+            val savedControlUrl = runCatching {
+                ipcClient.callCtlSync("getVpnSettings", timeoutMs = 2_000L)
+                    .optJSONObject("settings")
+                    ?.optNullableString("tailscaleControlUrl")
+            }.getOrNull()
+            ExternalUrlValidator.normalizeAllowedUrl(url, allowedCustomOriginUrl = savedControlUrl)
+        }
+            ?: return JSONObject()
+                .put("ok", false)
+                .put("error", "URL rejected by external whitelist (only GitHub, Tailscale OAuth, or configured HTTPS Headscale control origin allowed)")
+                .toString()
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = host.openSystemIntent(intent)
+        return JSONObject()
+            .put("ok", opened)
+            .apply {
+                if (!opened) put("error", "Unable to open external browser")
+            }
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun setSystemBarStyle(isDark: Boolean) {
+        mainHandler.post {
+            if (!destroyed) {
+                host.applySystemBarStyle(isDark)
+            }
+        }
+    }
+
+    private data class AppEntry(
+        val packageName: String,
+        val label: String,
+        val isSystem: Boolean,
+        val bypassed: Boolean,
+    )
+
+    companion object {
+        private const val TAG = "PrismeConcordBridge"
+        private const val MAX_CERT_PEM_CHARS = 65_536
+    }
+}

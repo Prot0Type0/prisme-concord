@@ -1,0 +1,134 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with Concord submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up pinned Rust 1.100.0 (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up pinned Go 1.27.3 (for on-demand libconcord_tsnet.so)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+          cache-dependency-path: third_party/concord/crates/tsnet/go/go.sum
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: third_party/concord
+
+      - name: Run Companion Pack CLI tests & RPC schema drift check
+        run: |
+          python3 scripts/test_pack_cli.py
+          python3 scripts/check_rpc_schema.py
+
+      - name: Install Android NDK 28.2.13676358 & CMake
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;28.2.13676358" "cmake;3.31.6" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - name: Build libconcord.so & libconcord_tsnet.so (arm64-v8a)
+        run: |
+          chmod +x scripts/build-concord-android.sh
+          ./scripts/build-concord-android.sh
+
+      - name: Verify exported C ABI symbols, 16 KB ELF alignment & clean submodule
+        run: |
+          LLVM_BIN="$ANDROID_SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LLVM_NM="$LLVM_BIN/llvm-nm"
+          LLVM_READELF="$LLVM_BIN/llvm-readelf"
+
+          EXPORTS="$("$LLVM_NM" -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libconcord.so)"
+          for sym in concord_start concord_set_platform_host concord_adopt_fd concord_open_callback concord_send concord_close; do
+            echo "$EXPORTS" | grep -E "[[:space:]]T[[:space:]]+${sym}$" >/dev/null || {
+              echo "Missing required C ABI symbol in libconcord.so: $sym" >&2
+              exit 1
+            }
+          done
+
+          TS_EXPORTS="$("$LLVM_NM" -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libconcord_tsnet.so)"
+          for sym in cts_abi_version cts_rx_ring_layout cts_start cts_rx_ring_acquire cts_rx_ring_release cts_rx_space cts_send cts_query_dns cts_control cts_serve_peerapi cts_link_changed cts_stop cts_conn_ready cts_runtime_bytes; do
+            echo "$TS_EXPORTS" | grep -E "[[:space:]]T[[:space:]]+${sym}$" >/dev/null || {
+              echo "Missing required tsnet symbol in libconcord_tsnet.so: $sym" >&2
+              exit 1
+            }
+          done
+
+          for so in android/app/src/main/jniLibs/arm64-v8a/libconcord.so android/app/src/main/jniLibs/arm64-v8a/libconcord_tsnet.so; do
+            LOADS="$("$LLVM_READELF" -l "$so" | grep -E '^[[:space:]]*LOAD[[:space:]]+')"
+            test -n "$LOADS"
+            if echo "$LOADS" | grep -vE '0x4000[[:space:]]*$' >/dev/null; then
+              echo "16 KB ELF alignment check failed for $so" >&2
+              echo "$LOADS" >&2
+              exit 1
+            fi
+          done
+
+          test -z "$(git -C third_party/concord status --porcelain)" || {
+            echo "third_party/concord submodule is dirty after build!" >&2
+            git -C third_party/concord status --short >&2
+            exit 1
+          }
+
+      - name: Build Liquid Glass web frontend, run unit tests & sync assets
+        run: |
+          cd web
+          npm ci
+          npx tsc --noEmit
+          npm test --if-present
+          npm run build
+          rm -rf ../android/app/src/main/assets/www
+          mkdir -p ../android/app/src/main/assets/www
+          cp -r dist/* ../android/app/src/main/assets/www/
+
+      - name: Run Android JVM unit tests & build Debug APK
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug
+
+      - name: Verify 16 KB page alignment
+        run: |
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
+            android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prisme-concord-arm64-debug
+          path: android/app/build/outputs/apk/debug/*.apk

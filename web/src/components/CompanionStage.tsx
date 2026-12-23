@@ -1,0 +1,2036 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Compass,
+  Minus,
+  Plus,
+  Power,
+  Radar,
+  Radio,
+  RotateCcw,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Zap,
+} from 'lucide-react'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import {
+  loadNativePackLive2dRig,
+  pickCompanionDialogue,
+  pickVariantForTheme,
+  resolveEffectiveLayers,
+  resolvePackAssetUrl,
+} from '@/lib/pack-loader'
+import type {
+  CompanionDialogueKey,
+  InstalledPack,
+  Live2dLayerSpec,
+  Live2dMoodConfig,
+  Live2dNeckFollowConfig,
+  Live2dRigManifest,
+  TrafficSample,
+  VpnState,
+} from '@/lib/types'
+
+interface CompanionFraming {
+  zoom: number
+  offsetY: number
+}
+
+interface CompanionStageProps {
+  activePack: InstalledPack | null
+  vpnState: VpnState
+  accentHex: string
+  isDark: boolean
+  traffic: TrafficSample
+  activeDelayMs?: number | null
+  activeNodeName?: string
+  favoriteNodes?: string[]
+  fastestAltNode?: { name: string; delayMs: number } | null
+  aiEnabled?: boolean
+  chatMode?: boolean
+  externalMood?: 'thinking' | 'interact' | null
+  compact?: boolean
+  embedded?: boolean
+  onOpenStudio: () => void
+  onToggleVpn: () => Promise<void>
+  onQuickProbe: () => void
+  onReleaseMemory: () => Promise<void>
+  onSwitchNode?: (nodeName: string) => void
+  onOpenAiChat?: () => void
+}
+
+interface CompiledLayer {
+  spec: Live2dLayerSpec
+  tex: WebGLTexture
+  nx: number
+  ny: number
+  uv: [number, number, number, number]
+  pivot: [number, number]
+  baseUvs: Float32Array
+  posBufferData: Float32Array
+  posBuffer: WebGLBuffer
+  uvBuffer: WebGLBuffer
+  indexBuffer: WebGLBuffer
+  indexCount: number
+  springX: number
+  springV: number
+}
+
+interface EmpathySnapshot {
+  vpnState: VpnState
+  highSpeed: boolean
+  slow: boolean
+  compact: boolean
+  chatMode: boolean
+  externalMood: 'thinking' | 'interact' | null
+  gyroEnabled: boolean
+  framing: CompanionFraming
+  reaction: 'none' | 'headPat' | 'poke'
+  reactionUntil: number
+}
+
+const GYRO_STORAGE_KEY = 'prisme-companion-gyro-v1'
+const AUTO_THEME_VARIANT_KEY = 'prisme-companion-auto-variant-v1'
+const FRAMING_STORAGE_KEY = 'prisme-companion-framing-v1'
+const DEFAULT_FRAMING: CompanionFraming = { zoom: 1, offsetY: 0 }
+
+const STAGE_MOTES = [
+  { left: '14%', top: '76%', size: 4, dur: '6.8s', delay: '0s' },
+  { left: '28%', top: '62%', size: 3, dur: '7.6s', delay: '-2.1s' },
+  { left: '46%', top: '82%', size: 4, dur: '6.2s', delay: '-3.4s' },
+  { left: '68%', top: '70%', size: 3, dur: '7.4s', delay: '-1.2s' },
+  { left: '82%', top: '58%', size: 4, dur: '6.6s', delay: '-4.2s' },
+  { left: '58%', top: '44%', size: 3, dur: '8.2s', delay: '-2.8s' },
+]
+
+function loadFramingPref(): CompanionFraming {
+  try {
+    const raw = localStorage.getItem(FRAMING_STORAGE_KEY)
+    if (!raw) return DEFAULT_FRAMING
+    const parsed = JSON.parse(raw) as Partial<CompanionFraming>
+    const zoom =
+      typeof parsed.zoom === 'number' && Number.isFinite(parsed.zoom)
+        ? clamp(Math.round(parsed.zoom * 100) / 100, 0.8, 1.35)
+        : 1
+    const offsetY =
+      typeof parsed.offsetY === 'number' && Number.isFinite(parsed.offsetY)
+        ? clamp(Math.round(parsed.offsetY * 100) / 100, -0.15, 0.15)
+        : 0
+    return { zoom, offsetY }
+  } catch {
+    return DEFAULT_FRAMING
+  }
+}
+
+const VERT_SRC = `
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+  v_uv = a_uv;
+}
+`
+
+const FRAG_SRC = `
+precision mediump float;
+uniform sampler2D u_tex;
+uniform sampler2D u_mask;
+uniform float u_useMask;
+uniform vec2 u_uvShift;
+uniform float u_alpha;
+uniform float u_blush;
+uniform vec2 u_blushCenterL;
+uniform vec2 u_blushCenterR;
+uniform vec2 u_blushRadius;
+varying vec2 v_uv;
+void main() {
+  vec2 sampleUv = clamp(v_uv - u_uvShift, vec2(0.0), vec2(1.0));
+  vec4 c = texture2D(u_tex, sampleUv);
+  float maskA = u_useMask > 0.5 ? texture2D(u_mask, v_uv).a : 1.0;
+  float a = maskA * u_alpha;
+  vec3 rgb = c.rgb;
+  if (u_blush > 0.001 && c.a > 0.004) {
+    vec2 dL = (v_uv - u_blushCenterL) / max(u_blushRadius, vec2(0.001));
+    vec2 dR = (v_uv - u_blushCenterR) / max(u_blushRadius, vec2(0.001));
+    float b = max(exp(-dot(dL, dL) * 1.45), exp(-dot(dR, dR) * 1.45));
+    vec3 straight = rgb / c.a;
+    vec3 tinted = mix(straight, straight * vec3(1.04, 0.74, 0.78), b * u_blush * 0.58);
+    rgb = clamp(tinted, 0.0, 1.0) * c.a;
+  }
+  gl_FragColor = vec4(rgb * a, c.a * a);
+}
+`
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v))
+}
+
+function lerp(a: number, b: number, factor: number): number {
+  return a + (b - a) * Math.min(1, factor)
+}
+
+function resolveAnchor(
+  rig: Live2dRigManifest,
+  pivot: string | [number, number] | undefined,
+  fallback: [number, number]
+): [number, number] {
+  if (Array.isArray(pivot) && pivot.length === 2) return [pivot[0], pivot[1]]
+  if (typeof pivot === 'string') {
+    if (rig.anchors?.[pivot]) return rig.anchors[pivot]
+    if (pivot === 'neckPivot' && rig.anchors?.neck) return rig.anchors.neck
+  }
+  return fallback
+}
+
+function moodForEmpathy(snap: EmpathySnapshot, now: number): string {
+  if (now < snap.reactionUntil && snap.reaction !== 'none') return 'interact'
+  if (snap.externalMood === 'interact') return 'interact'
+  if (snap.externalMood === 'thinking') return 'thinking'
+  if (snap.vpnState === 'CONNECTED') return 'connected'
+  if (snap.vpnState === 'STARTING' || snap.vpnState === 'STOPPING') return 'thinking'
+  if (snap.vpnState === 'ERROR') return 'error'
+  return 'idle'
+}
+
+function loadBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === '1' || raw === 'true') return true
+    if (raw === '0' || raw === 'false') return false
+  } catch {
+    // ignore
+  }
+  return fallback
+}
+
+/**
+ * Zero-SDK Open-Source Soft-Body Mesh WebGL Live2D Renderer (`soft-mesh-v1` + `parallax-2d`).
+ *
+ * v1.1 upgrades:
+ * - Head–Neck Zero-Separation Contract (`evalBodyOffset` + shared `[neckDu, neckDv]` + `neckLock` + isotropic `aspectChar` rotation)
+ * - Smooth half-width (`1/2`) bust-up peek framing <-> full-width (`2/2`) stage zoom within a SINGLE WebGL context
+ * - Real-time traffic/VPN empathy modulation + zoned touch (`headPat` vs `poke`) + double-tap shortcut
+ * - Optional gyroscope 2.5D parallax (`DeviceOrientationEvent`) with baseline calibration & auto-pause
+ */
+function SoftMeshLive2dCanvas({
+  rig,
+  variantId,
+  empathy,
+  onZoneTap,
+  onDoubleTap,
+}: {
+  rig: Live2dRigManifest
+  variantId: string | null
+  empathy: EmpathySnapshot
+  onZoneTap: (zone: 'headPat' | 'poke') => void
+  onDoubleTap: () => void
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const pointerRef = useRef({ x: 0, y: 0, tx: 0, ty: 0 })
+  const gyroRef = useRef({
+    rawGamma: null as number | null,
+    rawBeta: null as number | null,
+    baseGamma: null as number | null,
+    baseBeta: null as number | null,
+    smoothX: 0,
+    smoothY: 0,
+  })
+  const burstRef = useRef(0)
+  const bounceVelRef = useRef(0)
+  const lastTapAtRef = useRef(0)
+  const empathyRef = useRef<EmpathySnapshot>(empathy)
+  empathyRef.current = empathy
+
+  const effectiveLayers = useMemo(
+    () => resolveEffectiveLayers(rig, variantId),
+    [rig, variantId]
+  )
+  const effectiveLayersRef = useRef<Live2dLayerSpec[]>(effectiveLayers)
+  effectiveLayersRef.current = effectiveLayers
+  const reloadLayersRef = useRef<((layers: Live2dLayerSpec[]) => void) | null>(null)
+
+  const headZoneV = rig.interaction?.headZoneV ?? [0, 0.38]
+  const gyroScale = rig.interaction?.gyroScale ?? 1.0
+
+  useEffect(() => {
+    canvasRef.current?.setAttribute('data-companion-peek', empathy.compact ? 'half' : 'full')
+  }, [empathy.compact])
+
+  // Optional DeviceOrientationEvent gyroscope listener with 5s auto-recenter + 1.5° deadzone in render loop
+  useEffect(() => {
+    if (!empathy.gyroEnabled) {
+      gyroRef.current = {
+        rawGamma: null,
+        rawBeta: null,
+        baseGamma: null,
+        baseBeta: null,
+        smoothX: 0,
+        smoothY: 0,
+      }
+      return
+    }
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduced || typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) return
+
+    gyroRef.current.baseGamma = null
+    gyroRef.current.baseBeta = null
+
+    const onOrientation = (ev: DeviceOrientationEvent) => {
+      if (document.hidden) return
+      const gamma = typeof ev.gamma === 'number' ? ev.gamma : null
+      const beta = typeof ev.beta === 'number' ? ev.beta : null
+      if (gamma === null || beta === null) return
+      if (gyroRef.current.baseGamma === null || gyroRef.current.baseBeta === null) {
+        gyroRef.current.baseGamma = gamma
+        gyroRef.current.baseBeta = beta
+      }
+      gyroRef.current.rawGamma = gamma
+      gyroRef.current.rawBeta = beta
+    }
+
+    window.addEventListener('deviceorientation', onOrientation, { passive: true })
+    return () => {
+      window.removeEventListener('deviceorientation', onOrientation)
+      gyroRef.current = {
+        rawGamma: null,
+        rawBeta: null,
+        baseGamma: null,
+        baseBeta: null,
+        smoothX: 0,
+        smoothY: 0,
+      }
+    }
+  }, [empathy.gyroEnabled])
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host || rig.layers.length === 0) return
+
+    const canvas = document.createElement('canvas')
+    canvas.setAttribute('aria-label', 'Soft-mesh WebGL companion stage')
+    canvas.setAttribute('data-companion-peek', empathyRef.current.compact ? 'half' : 'full')
+    canvas.className = 'block h-full w-full cursor-pointer rounded-2xl object-contain'
+    host.replaceChildren(canvas)
+    canvasRef.current = canvas
+
+    const gl = canvas.getContext('webgl', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: true,
+      depth: false,
+      stencil: false,
+      powerPreference: 'low-power',
+    })
+    if (!gl) {
+      if (canvas.parentNode === host) host.removeChild(canvas)
+      if (canvasRef.current === canvas) canvasRef.current = null
+      return
+    }
+
+    let disposed = false
+    let contextLost = false
+    let isVisible = true
+    let rafId = 0
+    let loadGeneration = 0
+    let loadedLayersRef: Live2dLayerSpec[] | null = null
+    let compiledLayers: CompiledLayer[] = []
+    let maskById = new Map<string, WebGLTexture>()
+    let vs: WebGLShader | null = null
+    let fs: WebGLShader | null = null
+    let program: WebGLProgram | null = null
+    let aPos = -1
+    let aUv = -1
+    let uTex: WebGLUniformLocation | null = null
+    let uMask: WebGLUniformLocation | null = null
+    let uUseMask: WebGLUniformLocation | null = null
+    let uUvShift: WebGLUniformLocation | null = null
+    let uAlpha: WebGLUniformLocation | null = null
+    let uBlush: WebGLUniformLocation | null = null
+    let uBlushCenterL: WebGLUniformLocation | null = null
+    let uBlushCenterR: WebGLUniformLocation | null = null
+    let uBlushRadius: WebGLUniformLocation | null = null
+    let bodyBreatheAmp = 0.011
+    let nf: Required<Live2dNeckFollowConfig> = {
+      cutoffV: 0.07,
+      fadeSpanV: 0.075,
+      radiusU: 0.088,
+      radiusV: 0.068,
+      followX: 0.004,
+      followY: 0.003,
+    }
+
+    const syncBodyParams = (layers: Live2dLayerSpec[]) => {
+      const bodySpec = layers.find((l) => l.rig === 'body')
+      bodyBreatheAmp = bodySpec?.sway?.breatheAmp ?? 0.011
+      nf = {
+        cutoffV: bodySpec?.neckFollow?.cutoffV ?? 0.07,
+        fadeSpanV: bodySpec?.neckFollow?.fadeSpanV ?? 0.075,
+        radiusU: bodySpec?.neckFollow?.radiusU ?? 0.088,
+        radiusV: bodySpec?.neckFollow?.radiusV ?? 0.068,
+        followX: bodySpec?.neckFollow?.followX ?? 0.004,
+        followY: bodySpec?.neckFollow?.followY ?? 0.003,
+      }
+    }
+
+    const freeLayerResources = () => {
+      for (const layer of compiledLayers) {
+        gl.deleteTexture(layer.tex)
+        gl.deleteBuffer(layer.posBuffer)
+        gl.deleteBuffer(layer.uvBuffer)
+        gl.deleteBuffer(layer.indexBuffer)
+      }
+      compiledLayers = []
+      maskById = new Map()
+    }
+
+    const freeProgramResources = () => {
+      freeLayerResources()
+      if (program) {
+        gl.deleteProgram(program)
+        program = null
+      }
+      if (vs) {
+        gl.deleteShader(vs)
+        vs = null
+      }
+      if (fs) {
+        gl.deleteShader(fs)
+        fs = null
+      }
+    }
+
+    const initPipeline = (): boolean => {
+      const compile = (type: number, source: string) => {
+        const sh = gl.createShader(type)
+        if (!sh) return null
+        gl.shaderSource(sh, source)
+        gl.compileShader(sh)
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh)
+          return null
+        }
+        return sh
+      }
+      vs = compile(gl.VERTEX_SHADER, VERT_SRC)
+      fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC)
+      if (!vs || !fs) return false
+      program = gl.createProgram()
+      if (!program) return false
+      gl.attachShader(program, vs)
+      gl.attachShader(program, fs)
+      gl.linkProgram(program)
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false
+
+      gl.useProgram(program)
+      aPos = gl.getAttribLocation(program, 'a_pos')
+      aUv = gl.getAttribLocation(program, 'a_uv')
+      uTex = gl.getUniformLocation(program, 'u_tex')
+      uMask = gl.getUniformLocation(program, 'u_mask')
+      uUseMask = gl.getUniformLocation(program, 'u_useMask')
+      uUvShift = gl.getUniformLocation(program, 'u_uvShift')
+      uAlpha = gl.getUniformLocation(program, 'u_alpha')
+      uBlush = gl.getUniformLocation(program, 'u_blush')
+      uBlushCenterL = gl.getUniformLocation(program, 'u_blushCenterL')
+      uBlushCenterR = gl.getUniformLocation(program, 'u_blushCenterR')
+      uBlushRadius = gl.getUniformLocation(program, 'u_blushRadius')
+      gl.uniform1i(uTex, 0)
+      gl.uniform1i(uMask, 1)
+
+      gl.enable(gl.BLEND)
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      return true
+    }
+
+    const resize = () => {
+      if (disposed || contextLost) return
+      const rect = canvas.getBoundingClientRect()
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+      const w = Math.max(2, Math.round(rect.width * dpr))
+      const h = Math.max(2, Math.round(rect.height * dpr))
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w
+        canvas.height = h
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height)
+    }
+
+    const loadAllLayers = async (layers: Live2dLayerSpec[], force = false) => {
+      if (!force && layers === loadedLayersRef) return
+      loadedLayersRef = layers
+      const gen = ++loadGeneration
+      syncBodyParams(layers)
+
+      // Decode all bitmaps before touching GPU state so variant switches are 100% flicker-free
+      const decoded: Array<{ spec: Live2dLayerSpec; bitmap: ImageBitmap }> = []
+      const closeDecoded = () => {
+        for (const item of decoded) item.bitmap.close()
+        decoded.length = 0
+      }
+
+      for (const spec of layers) {
+        if (disposed || contextLost || gen !== loadGeneration) {
+          closeDecoded()
+          return
+        }
+        const url = spec.file || spec.src
+        if (!url) continue
+        try {
+          const res = await fetch(url)
+          if (!res.ok) continue
+          const blob = await res.blob()
+          const bitmap = await createImageBitmap(blob)
+          if (disposed || contextLost || gen !== loadGeneration) {
+            bitmap.close()
+            closeDecoded()
+            return
+          }
+          decoded.push({ spec, bitmap })
+        } catch {
+          // Skip unreadable layer gracefully
+        }
+      }
+
+      if (disposed || contextLost || gen !== loadGeneration) {
+        closeDecoded()
+        return
+      }
+
+      freeLayerResources()
+      const defaultPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
+      for (const { spec, bitmap } of decoded) {
+        const tex = gl.createTexture()
+        if (!tex) {
+          bitmap.close()
+          continue
+        }
+        gl.bindTexture(gl.TEXTURE_2D, tex)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+        bitmap.close()
+
+        const nx = Math.max(1, Math.min(32, Math.round(spec.grid?.[0] ?? 4)))
+        const ny = Math.max(1, Math.min(32, Math.round(spec.grid?.[1] ?? 4)))
+        const uv: [number, number, number, number] = spec.uv ?? [0, 0, 1, 1]
+        const vertCount = (nx + 1) * (ny + 1)
+        const baseUvs = new Float32Array(vertCount * 2)
+        const posBufferData = new Float32Array(vertCount * 2)
+        let p = 0
+        for (let j = 0; j <= ny; j++) {
+          const tv = j / ny
+          for (let i = 0; i <= nx; i++) {
+            const tu = i / nx
+            baseUvs[p] = tu
+            baseUvs[p + 1] = tv
+            p += 2
+          }
+        }
+        const indices = new Uint16Array(nx * ny * 6)
+        let q = 0
+        for (let j = 0; j < ny; j++) {
+          for (let i = 0; i < nx; i++) {
+            const r0 = j * (nx + 1) + i
+            const r1 = (j + 1) * (nx + 1) + i
+            indices[q++] = r0
+            indices[q++] = r1
+            indices[q++] = r0 + 1
+            indices[q++] = r0 + 1
+            indices[q++] = r1
+            indices[q++] = r1 + 1
+          }
+        }
+
+        const posBuffer = gl.createBuffer()
+        const uvBuffer = gl.createBuffer()
+        const indexBuffer = gl.createBuffer()
+        if (!posBuffer || !uvBuffer || !indexBuffer) {
+          gl.deleteTexture(tex)
+          if (posBuffer) gl.deleteBuffer(posBuffer)
+          if (uvBuffer) gl.deleteBuffer(uvBuffer)
+          if (indexBuffer) gl.deleteBuffer(indexBuffer)
+          continue
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer)
+        gl.bufferData(gl.ARRAY_BUFFER, posBufferData, gl.DYNAMIC_DRAW)
+        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer)
+        gl.bufferData(gl.ARRAY_BUFFER, baseUvs, gl.STATIC_DRAW)
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer)
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW)
+
+        if (spec.role === 'eye-mask') {
+          maskById.set(spec.id, tex)
+        }
+
+        compiledLayers.push({
+          spec,
+          tex,
+          nx,
+          ny,
+          uv,
+          pivot: resolveAnchor(rig, spec.pivot, defaultPivot),
+          baseUvs,
+          posBufferData,
+          posBuffer,
+          uvBuffer,
+          indexBuffer,
+          indexCount: indices.length,
+          springX: 0,
+          springV: 0,
+        })
+      }
+      scheduleRender()
+    }
+
+    if (!initPipeline()) {
+      freeProgramResources()
+      if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
+      if (canvas.parentNode === host) host.removeChild(canvas)
+      if (canvasRef.current === canvas) canvasRef.current = null
+      return
+    }
+
+    resize()
+    const ro = new ResizeObserver(resize)
+    ro.observe(canvas)
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        isVisible = entries.some((e) => e.isIntersecting)
+        if (isVisible) scheduleRender()
+      },
+      { threshold: 0.01 }
+    )
+    io.observe(canvas)
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const startMs = performance.now()
+    let lastMs = startMs
+    let nextBlinkAt = startMs + 2800 + Math.random() * 2600
+    let blinkStartAt = -1
+    const BLINK_DURATION_MS = 230
+
+    const canvasW = rig.canvasWidth ?? rig.width ?? 832
+    const canvasH = rig.canvasHeight ?? rig.height ?? 1248
+    const charAspect = canvasW / Math.max(1, canvasH)
+    const neckPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
+    const faceCenter = resolveAnchor(rig, 'faceCenter', [
+      neckPivot[0],
+      Math.max(0.05, neckPivot[1] - 0.075),
+    ])
+    const chestPivot = resolveAnchor(rig, 'chestCenter', [
+      0.5,
+      Math.min(0.85, neckPivot[1] + 0.18),
+    ])
+    const blushLAnchor = resolveAnchor(rig, 'blushLeft', [
+      Math.max(0.05, faceCenter[0] - 0.068),
+      Math.min(0.95, faceCenter[1] + 0.036),
+    ])
+    const blushRAnchor = resolveAnchor(rig, 'blushRight', [
+      Math.min(0.95, faceCenter[0] + 0.068),
+      Math.min(0.95, faceCenter[1] + 0.022),
+    ])
+    const blushRadAnchor = resolveAnchor(rig, 'blushRadius', [0.044, 0.022])
+
+    const camFocusY = rig.camera?.focusCenterY ?? 0.3725
+    const camHalfX = rig.camera?.halfSpanX ?? Math.max(0.62, charAspect * 0.85)
+    const camHalfY = rig.camera?.halfSpanY ?? 0.76
+    const peekFocusY = Math.max(0.18, Math.min(camFocusY, faceCenter[1] + 0.085))
+    const isParallaxOnly = rig.renderer === 'parallax-2d'
+
+    syncBodyParams(effectiveLayersRef.current)
+
+    let angleX = 0
+    let angleY = 0
+    let angleZ = 0
+    let bodyX = 0
+    let eyeX = 0
+    let eyeY = 0
+    let bounceY = 0
+    let peekBlend = empathyRef.current.compact ? 1 : 0
+
+    const render = (now: number) => {
+      rafId = 0
+      if (disposed || contextLost || document.hidden || !isVisible || !program) return
+
+      const dt = clamp((now - lastMs) / 1000, 0.001, 0.05)
+      lastMs = now
+      const t = (now - startMs) / 1000
+      const emp = empathyRef.current
+
+      // Smoothly transition between full stage (0) and bust-up peek (1) — including <720px chatMode mini-stage
+      const isBustPeek =
+        emp.compact || (emp.chatMode && canvas.clientWidth > 0 && canvas.clientWidth < 180)
+      peekBlend = lerp(peekBlend, isBustPeek ? 1 : 0, dt * 8)
+
+      // Full-body 2.5D gyroscope filter: 5s slow baseline auto-recenter + 1.5° deadzone
+      const ptr = pointerRef.current
+      const gyro = gyroRef.current
+      if (
+        !reducedMotion &&
+        emp.gyroEnabled &&
+        gyro.rawGamma !== null &&
+        gyro.rawBeta !== null &&
+        gyro.baseGamma !== null &&
+        gyro.baseBeta !== null
+      ) {
+        const recenterAlpha = 1 - Math.exp(-dt / 5.0)
+        gyro.baseGamma += (gyro.rawGamma - gyro.baseGamma) * recenterAlpha
+        gyro.baseBeta += (gyro.rawBeta - gyro.baseBeta) * recenterAlpha
+        const deadzone = (deg: number) =>
+          Math.abs(deg) <= 1.5 ? 0 : Math.sign(deg) * (Math.abs(deg) - 1.5)
+        const targetGx = clamp((deadzone(gyro.rawGamma - gyro.baseGamma) / 24) * gyroScale, -1, 1)
+        const targetGy = clamp((deadzone(gyro.rawBeta - gyro.baseBeta) / 24) * gyroScale, -1, 1)
+        gyro.smoothX = lerp(gyro.smoothX, targetGx, dt * 6.5)
+        gyro.smoothY = lerp(gyro.smoothY, targetGy, dt * 6.5)
+      } else {
+        gyro.smoothX = lerp(gyro.smoothX, 0, dt * 6.0)
+        gyro.smoothY = lerp(gyro.smoothY, 0, dt * 6.0)
+      }
+      const gx = reducedMotion ? 0 : gyro.smoothX
+      const gy = reducedMotion ? 0 : gyro.smoothY
+
+      // Subtle gaze follow from gyro (capped ±0.35 so head never detaches from torso)
+      const gyroGazeX = clamp(gx * 0.35, -0.35, 0.35)
+      const gyroGazeY = clamp(gy * 0.32, -0.35, 0.35)
+      const targetGazeX = clamp(ptr.tx + gyroGazeX, -1, 1)
+      const targetGazeY = clamp(ptr.ty + gyroGazeY, -1, 1)
+      ptr.x = lerp(ptr.x, targetGazeX, dt * 8)
+      ptr.y = lerp(ptr.y, targetGazeY, dt * 8)
+      burstRef.current *= Math.exp(-dt * 4.2)
+
+      const bounceAccel = -bounceY * 150
+      bounceVelRef.current = (bounceVelRef.current + bounceAccel * dt) * Math.exp(-12.5 * dt)
+      bounceY = clamp(bounceY + bounceVelRef.current * dt, -0.018, 0.018)
+
+      const interacting = now < emp.reactionUntil && emp.reaction !== 'none'
+      const isHeadPat = interacting && emp.reaction === 'headPat'
+      const moodKey = moodForEmpathy(emp, now)
+      const mood: Live2dMoodConfig = rig.moods?.[moodKey] ?? {}
+
+      const speedBoost = emp.highSpeed ? 1.18 : emp.vpnState === 'OFF' ? 0.78 : 1.0
+      const breathSpeed = (mood.breathSpeed ?? 1.48) * speedBoost
+      const breath = reducedMotion ? 0 : Math.sin(t * breathSpeed)
+
+      if (!reducedMotion && now >= nextBlinkAt && blinkStartAt < 0) {
+        blinkStartAt = now
+        nextBlinkAt = now + 3100 + Math.random() * 3400
+      }
+      let autoBlink = 0
+      if (blinkStartAt >= 0) {
+        const elapsed = now - blinkStartAt
+        if (elapsed >= BLINK_DURATION_MS) {
+          blinkStartAt = -1
+        } else {
+          const p = elapsed / BLINK_DURATION_MS
+          autoBlink = p < 0.45 ? p / 0.45 : 1 - (p - 0.45) / 0.55
+        }
+      }
+      const patLid = isHeadPat ? 0.88 : 0
+      const blinkVal = clamp(Math.max(mood.lidFloor ?? 0, patLid, autoBlink), 0, 1)
+
+      const idleHeadX = reducedMotion ? 0 : Math.sin(t * 0.58) * 0.16
+      const idleHeadY = reducedMotion ? 0 : Math.sin(t * 0.88 + 0.6) * 0.11
+      const idleHeadZ = reducedMotion ? 0 : Math.sin(t * 0.52 - 0.2) * 0.02
+      const moodTiltZ = isHeadPat && !reducedMotion ? Math.sin(t * 4.8) * 0.032 : interacting && !reducedMotion ? Math.sin(t * 5.2) * 0.022 : 0
+
+      angleX = reducedMotion
+        ? 0
+        : lerp(angleX, clamp(ptr.x * 0.72 + idleHeadX, -0.95, 0.95), dt * 5.8)
+      angleY = reducedMotion
+        ? 0
+        : lerp(angleY, clamp(ptr.y * 0.62 + idleHeadY, -0.85, 0.85), dt * 5.8)
+      angleZ = reducedMotion
+        ? 0
+        : lerp(angleZ, clamp(idleHeadZ + ptr.x * 0.032 + moodTiltZ, -0.07, 0.07), dt * 5.4)
+      bodyX = reducedMotion ? 0 : lerp(bodyX, clamp(angleX * 0.42 + gx * 0.25, -0.85, 0.85), dt * 3.6)
+      eyeX = reducedMotion ? 0 : lerp(eyeX, clamp(ptr.x * 0.95, -1.0, 1.0), dt * 14.0)
+      eyeY = reducedMotion ? 0 : lerp(eyeY, clamp(ptr.y * 0.85, -1.0, 1.0), dt * 14.0)
+
+      const [pivU, pivV] = neckPivot
+      const [fcU0, fcV0] = faceCenter
+      const [chestU, chestV] = chestPivot
+      const cosZ = Math.cos(angleZ)
+      const sinZ = Math.sin(angleZ)
+      const interactDip = isHeadPat && !reducedMotion ? 0.0028 : interacting && !reducedMotion ? 0.0018 : 0
+
+      let bodyOutDu = 0
+      let bodyOutDv = 0
+      const evalBodyOffset = (u: number, v: number) => {
+        const dxC = u - chestU
+        const dyC = v - chestV
+        const chestEnv = Math.exp(-((dxC * dxC) / 0.036 + (dyC * dyC) / 0.025))
+        // Coordinated full-body 2.5D gyro parallax (+0.005 / +0.004) + gentle torso pitch coupling
+        let du =
+          dxC * breath * bodyBreatheAmp * chestEnv * 0.72 +
+          bodyX * 0.007 * (1.0 - Math.max(0, v - 0.45)) +
+          gx * 0.005
+        let dv =
+          -breath * 0.004 * (1.0 - v * 0.55) -
+          chestEnv * breath * 0.0036 +
+          bounceY +
+          gy * 0.004 +
+          (v - chestV) * gy * 0.005
+
+        const cutoffY = pivV + nf.cutoffV
+        if (v < cutoffY) {
+          const ndx = (u - pivU) / nf.radiusU
+          const ndy = (v - pivV) / nf.radiusV
+          const nDist2 = ndx * ndx + ndy * ndy
+          if (nDist2 < 2.8) {
+            const upT = clamp((cutoffY - v) / Math.max(0.01, nf.fadeSpanV), 0, 1)
+            const neckInf = Math.exp(-nDist2 * 1.25) * upT * upT * (3 - 2 * upT)
+            du += angleX * nf.followX * neckInf
+            dv += angleY * nf.followY * neckInf
+          }
+        }
+        bodyOutDu = du
+        bodyOutDv = dv
+      }
+
+      evalBodyOffset(pivU, pivV)
+      const neckDu = bodyOutDu
+      const neckDv = bodyOutDv
+
+      let headOutU = 0
+      let headOutV = 0
+      const evalHeadPoint = (u: number, v: number, zLocal: number) => {
+        const neckLock = clamp((pivV + 0.014 - v) / 0.065, 0, 1)
+        const fcU = u - fcU0
+        const fcV = v - fcV0
+        const r2 = (fcU * fcU) / 0.018 + (fcV * fcV) / 0.013
+        const dome = Math.exp(-r2 * 0.9)
+        const depthPush = (0.28 + dome * 0.66 + zLocal * 0.5) * neckLock
+
+        let ru = u - pivU + angleX * 0.0064 * depthPush
+        const rv = v - pivV + angleY * 0.0044 * depthPush
+        ru *= 1.0 - Math.abs(angleX) * 0.024 * neckLock
+
+        const rx = ru * charAspect
+        const ry = rv
+        const rrx = rx * cosZ - ry * sinZ
+        const rry = rx * sinZ + ry * cosZ
+
+        // NeckLock guarantees 0px head-neck seam (+0.005/+0.004 at collar -> +0.009/+0.007 across face)
+        headOutU = pivU + rrx / charAspect + neckDu + (angleX * 0.002 + gx * 0.004) * neckLock
+        headOutV =
+          pivV + rry + neckDv + (angleY * 0.0018 + gy * 0.003 + interactDip) * neckLock
+      }
+
+      const viewAspect = canvas.width / Math.max(1, canvas.height)
+      const safeViewAspect = Math.max(0.25, viewAspect)
+      // Smooth bust-up peek framing + user micro-tune zoom/offsetY (0 WebGL rebuilds!)
+      const activeFocusY = clamp(
+        lerp(camFocusY, peekFocusY, peekBlend) + emp.framing.offsetY,
+        0.1,
+        0.85
+      )
+      const zoomSpanScale = lerp(1.0, 0.76, peekBlend) / clamp(emp.framing.zoom, 0.8, 1.35)
+      const effectiveHalfY = Math.max(
+        camHalfY * zoomSpanScale,
+        (camHalfX * zoomSpanScale) / safeViewAspect
+      )
+      const scaleY = 1 / Math.max(0.2, effectiveHalfY)
+      const scaleX = scaleY / safeViewAspect
+      const centerWorldY = (0.5 - activeFocusY) * 2.0
+
+      gl.clearColor(0, 0, 0, 0)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      gl.useProgram(program)
+
+      const empathyBlushBonus =
+        isHeadPat ? 0.52 : emp.externalMood === 'interact' ? 0.34 : emp.highSpeed ? 0.14 : 0
+
+      for (const layer of compiledLayers) {
+        const spec = layer.spec
+        if (spec.role === 'eye-mask') continue
+
+        let alpha = spec.opacity ?? 1
+        if (spec.role === 'blink-half') {
+          const s0 = spec.blink?.fadeInStart ?? 0.12
+          const s1 = spec.blink?.fadeOutEnd ?? 0.88
+          const mid = (s0 + s1) * 0.5
+          if (blinkVal <= s0 || blinkVal >= s1) {
+            alpha = 0
+          } else {
+            const dist = Math.abs(blinkVal - mid) / Math.max(0.05, (s1 - s0) * 0.5)
+            alpha *= Math.max(0, 1 - dist)
+          }
+        } else if (spec.role === 'blink-closed') {
+          const s0 = spec.blink?.fadeInStart ?? 0.55
+          const s1 = spec.blink?.fadeOutEnd ?? 1.0
+          alpha *= clamp((blinkVal - s0) / Math.max(0.05, s1 - s0), 0, 1)
+        } else if (spec.role === 'mouth') {
+          const ch = spec.mouth?.channel ?? 'open'
+          const level = ch === 'round' ? (mood.mouthRound ?? 0) : (mood.mouthOpen ?? 0)
+          alpha *= level * (spec.mouth?.weight ?? 1)
+        }
+        if (alpha <= 0.005) continue
+
+        const sway = spec.sway ?? {}
+        const stiffness = sway.stiffness ?? 32
+        const damping = sway.damping ?? 5.2
+        const breeze =
+          0.26 * Math.sin(t * (sway.speed ?? 1.35)) + 0.12 * Math.sin(t * 2.7 + 0.7)
+        const targetSpring = clamp(-angleX * 0.52 - angleZ * 7.5 + breeze, -1.8, 1.8)
+        const accel = (targetSpring - layer.springX) * stiffness - layer.springV * damping
+        layer.springV += accel * dt
+        layer.springX += layer.springV * dt
+
+        const [u0, v0, u1, v1] = layer.uv
+        const duSpan = u1 - u0
+        const dvSpan = v1 - v0
+        const pos = layer.posBufferData
+        const baseUvs = layer.baseUvs
+        const rigType = spec.rig ?? 'rigid'
+        const isBackHair = rigType === 'hair-back'
+        const isHeadBound =
+          !isBackHair &&
+          (rigType === 'head' ||
+            rigType === 'hair-front' ||
+            rigType === 'float' ||
+            rigType === 'ornament' ||
+            (spec.anchor === 'head' && rigType !== 'body' && rigType !== 'flex-appendage'))
+
+        const zLocal =
+          spec.zDepth ??
+          (rigType === 'float'
+            ? -0.2
+            : rigType === 'hair-front'
+              ? 0.04
+              : rigType === 'ornament'
+                ? 0.06
+                : 0.0)
+        const floatV =
+          rigType === 'float' && !reducedMotion
+            ? Math.sin(t * (sway.speed ?? 1.85)) * (sway.amp ?? 0.0024)
+            : 0
+        const ornBounce =
+          rigType === 'ornament' && !reducedMotion
+            ? Math.sin(t * (sway.speed ?? 1.45) - 0.5) * (sway.amp ?? 0.0009) +
+              layer.springX * (sway.springAmp ?? 0.0007)
+            : 0
+
+        for (let idx = 0; idx < baseUvs.length; idx += 2) {
+          const lu = baseUvs[idx]
+          const lv = baseUvs[idx + 1]
+          let u = u0 + lu * duSpan
+          let v = v0 + lv * dvSpan
+
+          if (isParallaxOnly) {
+            const px = sway.parallaxX ?? 0.025
+            const py = sway.parallaxY ?? 0.018
+            const bAmp = sway.breatheAmp ?? 0.008
+            u += ptr.x * px + Math.sin(t * (sway.speed ?? 1.2)) * (sway.amp ?? 0.004)
+            v += ptr.y * py + breath * bAmp
+          } else if (rigType === 'body') {
+            evalBodyOffset(u, v)
+            u += bodyOutDu
+            v += bodyOutDv
+          } else if (isBackHair) {
+            const dropStart = sway.dropStart ?? 0.24
+            const dropSpan = Math.max(0.1, sway.dropSpan ?? 0.65)
+            const drop = clamp((v - dropStart) / dropSpan, 0, 1)
+            const w1 = drop * drop
+            const wave = reducedMotion
+              ? 0
+              : Math.sin(t * (sway.speed ?? 1.32) - v * 5.0 + (u - 0.5) * 2.6) *
+                  (sway.waveAmp ?? 0.0085) +
+                Math.sin(t * 2.2 - v * 8.2) * 0.0028
+            const hairSway = reducedMotion
+              ? 0
+              : layer.springX * (sway.amp ?? 0.02) * Math.pow(drop, 1.45)
+            const breathOut = (u - 0.5) * breath * 0.011 * drop
+            const decayU = sway.neckDecayU ?? 0.6
+            const decayV = sway.neckDecayV ?? 0.4
+            u = u + neckDu * (1 - drop * decayU) + (wave + hairSway) * w1 + breathOut - gx * 0.008 * drop
+            v = v + neckDv * (1 - drop * decayV) + Math.abs(hairSway) * 0.07 * drop - gy * 0.006 * drop
+          } else if (rigType === 'flex-appendage') {
+            const [rootU, rootV] = layer.pivot
+            const dir = sway.dir ?? 1
+            const reach = clamp(((u - rootU) * dir) / Math.max(0.08, sway.reachSpan ?? 0.36), 0, 1)
+            const flex = reach * reach
+            const baseFlap = reducedMotion
+              ? 0
+              : Math.sin(t * breathSpeed - 0.5) * (sway.amp ?? 0.044)
+            const excite = reducedMotion
+              ? 0
+              : Math.sin(t * 10.0) * (sway.burstAmp ?? 0.085) * burstRef.current
+            const tipLag = reducedMotion
+              ? 0
+              : Math.sin(t * breathSpeed - 1.25) * (sway.tipLag ?? 0.032)
+            const ang = ((baseFlap + excite) * reach + tipLag * flex) * dir
+            const cA = Math.cos(ang)
+            const sA = Math.sin(ang)
+            const rx = (u - rootU) * charAspect
+            const ry = v - rootV
+            const rrx = rx * cA - ry * sA
+            const rry = rx * sA + ry * cA
+            u = rootU + rrx / charAspect + bodyX * (sway.bodyFollowX ?? -0.008) - gx * 0.008
+            v =
+              rootV +
+              rry +
+              bounceY -
+              breath * (sway.breatheAmp ?? 0.0026) -
+              gy * 0.006 +
+              (reducedMotion ? 0 : flex * Math.sin(t * 2.0 + v * 6.0) * 0.002)
+          } else if (isHeadBound) {
+            evalHeadPoint(u, v, zLocal)
+            u = headOutU
+            v = headOutV
+
+            if (rigType === 'float') {
+              u += gx * 0.004
+              v += floatV + gy * 0.003
+            } else if (rigType === 'hair-front' && !reducedMotion) {
+              const dropStart = sway.dropStart ?? 0.27
+              const dropSpan = Math.max(0.08, sway.dropSpan ?? 0.26)
+              const tipW = clamp((v - dropStart) / dropSpan, 0, 1)
+              const tipCurve = tipW * tipW
+              const curlSway =
+                (Math.sin(t * (sway.speed ?? 1.62) - v * 8.2 + (u - 0.5) * 3.8) *
+                  (sway.waveAmp ?? 0.0046) +
+                  layer.springX * (sway.amp ?? 0.0078)) *
+                tipCurve
+              u += curlSway
+            } else if (rigType === 'ornament') {
+              u += ornBounce + gx * 0.004
+              v += Math.abs(ornBounce) * 0.25 + gy * 0.003
+            }
+          } else {
+            evalBodyOffset(u, v)
+            u += bodyOutDu
+            v += bodyOutDv
+          }
+
+          const worldX = (u - 0.5) * 2.0 * charAspect
+          const worldY = (0.5 - v) * 2.0
+          pos[idx] = worldX * scaleX
+          pos[idx + 1] = (worldY - centerWorldY) * scaleY
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, layer.posBuffer)
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos)
+        gl.enableVertexAttribArray(aPos)
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, layer.uvBuffer)
+        gl.enableVertexAttribArray(aUv)
+        gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0)
+
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, layer.indexBuffer)
+
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, layer.tex)
+
+        const maskTex = spec.maskLayer ? maskById.get(spec.maskLayer) : undefined
+        if (spec.role === 'iris' && spec.maskLayer && !maskTex) {
+          continue
+        }
+        if (spec.role === 'iris' && maskTex) {
+          gl.activeTexture(gl.TEXTURE1)
+          gl.bindTexture(gl.TEXTURE_2D, maskTex)
+          gl.uniform1f(uUseMask, 1.0)
+          const shiftX = eyeX * (spec.iris?.maxShiftX ?? 0.018)
+          const shiftY = eyeY * (spec.iris?.maxShiftY ?? 0.008)
+          gl.uniform2f(uUvShift, shiftX, shiftY)
+        } else {
+          gl.uniform1f(uUseMask, 0.0)
+          gl.uniform2f(uUvShift, 0.0, 0.0)
+        }
+
+        const supportsBlush =
+          spec.role === 'face-base' || spec.role === 'blink-half' || spec.role === 'blink-closed'
+        const blushLevel = supportsBlush
+          ? clamp(Math.max(mood.blush ?? 0, empathyBlushBonus), 0, 1)
+          : 0
+        if (blushLevel > 0.001 && duSpan > 0.001 && dvSpan > 0.001) {
+          gl.uniform1f(uBlush, blushLevel)
+          gl.uniform2f(
+            uBlushCenterL,
+            (blushLAnchor[0] - u0) / duSpan,
+            (blushLAnchor[1] - v0) / dvSpan
+          )
+          gl.uniform2f(
+            uBlushCenterR,
+            (blushRAnchor[0] - u0) / duSpan,
+            (blushRAnchor[1] - v0) / dvSpan
+          )
+          gl.uniform2f(uBlushRadius, blushRadAnchor[0] / duSpan, blushRadAnchor[1] / dvSpan)
+        } else {
+          gl.uniform1f(uBlush, 0.0)
+        }
+
+        gl.uniform1f(uAlpha, alpha)
+        gl.drawElements(gl.TRIANGLES, layer.indexCount, gl.UNSIGNED_SHORT, 0)
+      }
+
+      if (!reducedMotion && !document.hidden && isVisible) {
+        rafId = requestAnimationFrame(render)
+      }
+    }
+
+    const scheduleRender = () => {
+      if (!disposed && !contextLost && !document.hidden && isVisible && rafId === 0) {
+        rafId = requestAnimationFrame(render)
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+      } else {
+        lastMs = performance.now()
+        scheduleRender()
+      }
+    }
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault()
+      contextLost = true
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const onContextRestored = () => {
+      if (disposed) return
+      contextLost = false
+      if (initPipeline()) {
+        resize()
+        void loadAllLayers(effectiveLayersRef.current, true)
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    canvas.addEventListener('webglcontextlost', onContextLost)
+    canvas.addEventListener('webglcontextrestored', onContextRestored)
+
+    reloadLayersRef.current = (layers) => {
+      void loadAllLayers(layers)
+    }
+    void loadAllLayers(effectiveLayersRef.current)
+
+    return () => {
+      disposed = true
+      reloadLayersRef.current = null
+      if (rafId !== 0) cancelAnimationFrame(rafId)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      canvas.removeEventListener('webglcontextlost', onContextLost)
+      canvas.removeEventListener('webglcontextrestored', onContextRestored)
+      ro.disconnect()
+      io.disconnect()
+      freeProgramResources()
+      if (!contextLost && !gl.isContextLost()) {
+        gl.getExtension('WEBGL_lose_context')?.loseContext()
+      }
+      if (canvas.parentNode === host) host.removeChild(canvas)
+      if (canvasRef.current === canvas) canvasRef.current = null
+    }
+  }, [rig])
+
+  // Swap variant textures on the EXISTING WebGL context (0 extra contexts, 0 lost-context taint)
+  useEffect(() => {
+    reloadLayersRef.current?.(effectiveLayers)
+  }, [effectiveLayers])
+
+  return (
+    <div
+      ref={hostRef}
+      onPointerMove={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect()
+        pointerRef.current.tx = clamp(
+          ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2,
+          -1,
+          1
+        )
+        pointerRef.current.ty = clamp(
+          ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2,
+          -1,
+          1
+        )
+      }}
+      onPointerLeave={() => {
+        pointerRef.current.tx = 0
+        pointerRef.current.ty = 0
+      }}
+      onPointerDown={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect()
+        const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
+        const now = performance.now()
+        if (now - lastTapAtRef.current <= 320) {
+          lastTapAtRef.current = 0
+          burstRef.current = 1.0
+          bounceVelRef.current = -0.095
+          onDoubleTap()
+          return
+        }
+        lastTapAtRef.current = now
+        const isHead = normY >= headZoneV[0] && normY <= headZoneV[1]
+        if (isHead) {
+          bounceVelRef.current = -0.075
+          burstRef.current = 0.55
+          onZoneTap('headPat')
+        } else {
+          bounceVelRef.current = -0.095
+          burstRef.current = 1.0
+          onZoneTap('poke')
+        }
+      }}
+      className={`${
+        empathy.chatMode
+          ? 'h-[104px] w-[92px] min-[720px]:h-72 min-[720px]:w-full'
+          : empathy.compact
+            ? 'h-44 w-full sm:h-52'
+            : 'h-60 w-full sm:h-72'
+      } cursor-pointer overflow-hidden rounded-2xl transition-[height] duration-200`}
+    />
+  )
+}
+
+export function CompanionStage({
+  activePack,
+  vpnState,
+  accentHex,
+  isDark,
+  traffic,
+  activeDelayMs,
+  activeNodeName,
+  favoriteNodes = [],
+  fastestAltNode = null,
+  aiEnabled = false,
+  chatMode = false,
+  externalMood = null,
+  compact = false,
+  embedded = false,
+  onOpenStudio,
+  onToggleVpn,
+  onQuickProbe,
+  onReleaseMemory,
+  onSwitchNode,
+  onOpenAiChat,
+}: CompanionStageProps) {
+  const { t, locale } = useI18n()
+  const [rig, setRig] = useState<Live2dRigManifest | null>(null)
+  const [variantId, setVariantId] = useState<string | null>(null)
+  const [gyroEnabled, setGyroEnabled] = useState<boolean>(() =>
+    loadBoolPref(GYRO_STORAGE_KEY, false)
+  )
+  const [autoThemeVariant, setAutoThemeVariant] = useState<boolean>(() =>
+    loadBoolPref(AUTO_THEME_VARIANT_KEY, true)
+  )
+  const [framing, setFraming] = useState<CompanionFraming>(() => loadFramingPref())
+  const [framingOpen, setFramingOpen] = useState(false)
+  const [reaction, setReaction] = useState<{
+    kind: 'none' | 'headPat' | 'poke'
+    until: number
+    seed: number
+  }>({ kind: 'none', until: 0, seed: 0 })
+
+  const updateFraming = (next: CompanionFraming) => {
+    const clean: CompanionFraming = {
+      zoom: clamp(Math.round(next.zoom * 100) / 100, 0.8, 1.35),
+      offsetY: clamp(Math.round(next.offsetY * 100) / 100, -0.15, 0.15),
+    }
+    setFraming(clean)
+    try {
+      localStorage.setItem(FRAMING_STORAGE_KEY, JSON.stringify(clean))
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    let active = true
+    if (!activePack) {
+      setRig(null)
+      setVariantId(null)
+      return
+    }
+    const defaultVar = activePack.manifest.companion?.defaultVariant ?? null
+    setVariantId(defaultVar)
+
+    if (activePack.source === 'browser') {
+      setRig(activePack.live2dRig ?? null)
+      return
+    }
+    void loadNativePackLive2dRig(activePack).then((loaded) => {
+      if (active) setRig(loaded)
+    })
+    return () => {
+      active = false
+    }
+  }, [activePack])
+
+  const variantEntries = useMemo(() => {
+    const out: Array<{ id: string; label: string; themeHint?: 'light' | 'dark' | 'any' }> = []
+    if (rig?.variants) {
+      for (const [id, def] of Object.entries(rig.variants)) {
+        out.push({ id, label: def.label || id, themeHint: def.themeHint })
+      }
+    }
+    return out
+  }, [rig])
+
+  const hasThemeHintVariants = useMemo(
+    () => variantEntries.some((v) => v.themeHint === 'light' || v.themeHint === 'dark'),
+    [variantEntries]
+  )
+
+  // Derive active outfit immediately so light/dark auto-theme never causes a double texture fetch
+  const activeVariantId = useMemo(() => {
+    if (autoThemeVariant && rig && hasThemeHintVariants) {
+      return pickVariantForTheme(rig, isDark) ?? variantId
+    }
+    return variantId
+  }, [autoThemeVariant, rig, hasThemeHintVariants, isDark, variantId])
+
+  // Expire temporary headPat / poke bubble after 2.6s
+  useEffect(() => {
+    if (reaction.kind === 'none') return
+    const msLeft = Math.max(0, reaction.until - performance.now())
+    const timer = window.setTimeout(() => {
+      setReaction((prev) => ({ ...prev, kind: 'none' }))
+    }, msLeft + 40)
+    return () => window.clearTimeout(timer)
+  }, [reaction])
+
+  const toggleGyro = async () => {
+    const next = !gyroEnabled
+    if (next && typeof window !== 'undefined') {
+      const devOri = window.DeviceOrientationEvent as unknown as {
+        requestPermission?: () => Promise<'granted' | 'denied'>
+      }
+      if (typeof devOri?.requestPermission === 'function') {
+        try {
+          const perm = await devOri.requestPermission()
+          if (perm !== 'granted') return
+        } catch {
+          return
+        }
+      }
+    }
+    setGyroEnabled(next)
+    try {
+      localStorage.setItem(GYRO_STORAGE_KEY, next ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+
+  const toggleAutoThemeVariant = () => {
+    const next = !autoThemeVariant
+    setAutoThemeVariant(next)
+    try {
+      localStorage.setItem(AUTO_THEME_VARIANT_KEY, next ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  const highSpeed = vpnState === 'CONNECTED' && traffic.down >= 2_000_000
+  const slow =
+    vpnState === 'CONNECTED' &&
+    typeof activeDelayMs === 'number' &&
+    (activeDelayMs < 0 || activeDelayMs > 320)
+
+  const dialogueKey: CompanionDialogueKey = useMemo(() => {
+    if (reaction.kind !== 'none') return reaction.kind
+    if (vpnState === 'OFF' || vpnState === 'ERROR') return 'disconnected'
+    if (highSpeed) return 'highSpeed'
+    if (slow) return 'slow'
+    const hour = new Date().getHours()
+    if (isDark && (hour >= 22 || hour < 6)) return 'night'
+    return 'connected'
+  }, [reaction.kind, vpnState, highSpeed, slow, isDark])
+
+  const mergedDialogues = rig?.dialogues ?? activePack?.manifest.companion?.dialogues
+  const bubbleText = pickCompanionDialogue(
+    mergedDialogues,
+    dialogueKey,
+    locale,
+    t(`companion.dlg.${dialogueKey}` as MessageKey),
+    reaction.seed
+  )
+
+  const empathy: EmpathySnapshot = {
+    vpnState,
+    highSpeed,
+    slow,
+    compact,
+    chatMode,
+    externalMood,
+    gyroEnabled,
+    framing,
+    reaction: reaction.kind,
+    reactionUntil: reaction.until,
+  }
+
+  const showSmartSwitch = Boolean(
+    fastestAltNode &&
+      onSwitchNode &&
+      fastestAltNode.name !== activeNodeName &&
+      (slow || (typeof activeDelayMs === 'number' && activeDelayMs > fastestAltNode.delayMs + 80))
+  )
+
+  const handleCycleFavoriteNode = () => {
+    if (!onSwitchNode || favoriteNodes.length === 0) return
+    const idx = activeNodeName ? favoriteNodes.indexOf(activeNodeName) : -1
+    const nextNode = favoriteNodes[(idx + 1) % favoriteNodes.length]
+    if (nextNode && nextNode !== activeNodeName) onSwitchNode(nextNode)
+  }
+
+  const moodKey = moodForEmpathy(empathy, performance.now())
+  const moodSpritePath =
+    activePack?.manifest.companion?.moodSprites?.[moodKey] ||
+    activePack?.manifest.companion?.moodSprites?.idle ||
+    activePack?.manifest.companion?.fallbackSprite
+  const fallbackSpriteUrl = resolvePackAssetUrl(activePack, moodSpritePath)
+
+  const canRenderWebgl = Boolean(
+    rig && rig.layers.length > 0 && (!reducedMotion || !fallbackSpriteUrl)
+  )
+  const hasCompanionVisual = Boolean(canRenderWebgl || fallbackSpriteUrl)
+
+  const containerClass = embedded
+    ? 'flex flex-col gap-2.5'
+    : chatMode
+      ? 'bento-panel flex flex-col gap-2 rounded-[22px] p-2 min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:p-5'
+      : `bento-panel flex flex-col gap-2.5 ${compact ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'}`
+
+  return (
+    <div className={containerClass} data-companion-stage-mode={chatMode ? 'chat' : compact ? 'compact' : 'full'}>
+      <div
+        className={`flex-wrap items-center justify-between gap-2 ${
+          chatMode ? (hasCompanionVisual ? 'hidden min-[720px]:flex' : 'hidden') : 'flex'
+        }`}
+      >
+        {!chatMode && (
+          <div className="min-w-[140px] flex-1">
+            <div className="flex items-center gap-1.5">
+              <span
+                className="inline-flex size-2 shrink-0 rounded-full"
+                style={{ backgroundColor: accentHex }}
+              />
+              <h2
+                className={`truncate font-semibold tracking-tight ${compact ? 'text-xs' : 'text-sm'}`}
+              >
+                {activePack?.manifest.companion?.displayName ||
+                  activePack?.name ||
+                  t('overview.widget.companion')}
+              </h2>
+            </div>
+            {!compact && (
+              <p className="mt-0.5 truncate text-xs text-[var(--prisme-ink-muted)]">
+                {activePack
+                  ? `${t('stage.packSub')} · ${activePack.author || t('stage.localArchive')}`
+                  : t('overview.companionSub')}
+              </p>
+            )}
+          </div>
+        )}
+
+        {hasCompanionVisual ? (
+          <div className={`flex shrink-0 flex-wrap items-center gap-1.5 ${chatMode ? 'w-full justify-between' : ''}`}>
+            {aiEnabled && onOpenAiChat && !chatMode && (
+              <button
+                type="button"
+                data-companion-ai-btn=""
+                aria-label={t('companion.aiOpen')}
+                onClick={onOpenAiChat}
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
+                style={{
+                  borderColor: accentHex,
+                  backgroundColor: 'var(--prisme-accent-soft)',
+                  color: accentHex,
+                }}
+              >
+                <Sparkles className="size-3.5 shrink-0" />
+                <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-companion-gyro={gyroEnabled ? 'on' : 'off'}
+              aria-pressed={gyroEnabled}
+              aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+              onClick={() => void toggleGyro()}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-medium transition-colors"
+              style={
+                gyroEnabled
+                  ? {
+                      borderColor: accentHex,
+                      backgroundColor: 'var(--prisme-accent-soft)',
+                      color: accentHex,
+                    }
+                  : {
+                      borderColor: 'var(--prisme-border)',
+                      color: 'var(--prisme-ink-muted)',
+                    }
+              }
+            >
+              <Smartphone className="size-3.5 shrink-0" />
+              {!compact && <span>{gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}</span>}
+            </button>
+
+            {canRenderWebgl && (
+              <button
+                type="button"
+                data-companion-framing-toggle={framingOpen ? 'open' : 'closed'}
+                aria-expanded={framingOpen}
+                aria-label={t('companion.framing')}
+                onClick={() => setFramingOpen((v) => !v)}
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors"
+                style={
+                  framingOpen
+                    ? {
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }
+                    : {
+                        borderColor: 'var(--prisme-border)',
+                        color: 'var(--prisme-ink-muted)',
+                      }
+                }
+              >
+                <SlidersHorizontal className="size-3.5 shrink-0" />
+              </button>
+            )}
+
+            {!compact && (
+              <button
+                type="button"
+                aria-label={t('companion.quickProbe')}
+                onClick={onQuickProbe}
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+              >
+                <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                <span>{t('companion.quickProbe')}</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          aiEnabled &&
+          onOpenAiChat &&
+          !chatMode && (
+            <button
+              type="button"
+              data-companion-ai-btn=""
+              aria-label={t('companion.aiOpen')}
+              onClick={onOpenAiChat}
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
+              style={{
+                borderColor: accentHex,
+                backgroundColor: 'var(--prisme-accent-soft)',
+                color: accentHex,
+              }}
+            >
+              <Sparkles className="size-3.5 shrink-0" />
+              <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
+            </button>
+          )
+        )}
+      </div>
+
+      {hasCompanionVisual ? (
+        <div
+          className={`relative flex flex-col gap-2 overflow-hidden rounded-2xl ${
+            chatMode
+              ? 'p-0 min-[720px]:bento-subpanel min-[720px]:p-3'
+              : `bento-subpanel ${compact ? 'p-2' : 'p-3'}`
+          }`}
+        >
+          <div
+            className={
+              chatMode
+                ? 'flex flex-row items-center gap-2.5 min-[720px]:flex-col min-[720px]:items-stretch min-[720px]:gap-2'
+                : 'contents'
+            }
+          >
+            {/* Scenic Optical Aura & Lightweight CSS Floating Motes Stage */}
+            <div
+              className={`relative overflow-hidden rounded-2xl ${
+                chatMode ? 'shrink-0 bg-black/[0.03] dark:bg-white/[0.04] min-[720px]:w-full min-[720px]:bg-transparent min-[720px]:dark:bg-transparent' : ''
+              }`}
+            >
+              <div
+                aria-hidden="true"
+                data-companion-aura=""
+                className="prisme-stage-aura pointer-events-none absolute inset-0 rounded-2xl"
+                style={
+                  {
+                    '--aura-speed': highSpeed ? '3.8s' : '6.8s',
+                    background: isDark
+                      ? `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 24%, transparent), rgba(14, 20, 32, 0.32) 58%, transparent 82%)`
+                      : `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 20%, transparent), rgba(255, 250, 240, 0.38) 58%, transparent 82%)`,
+                  } as React.CSSProperties
+                }
+              />
+              {vpnState !== 'OFF' && !reducedMotion && (
+                <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+                  {STAGE_MOTES.map((mote, idx) => (
+                    <span
+                      key={idx}
+                      className="prisme-stage-mote absolute rounded-full"
+                      style={
+                        {
+                          left: mote.left,
+                          top: mote.top,
+                          width: `${mote.size}px`,
+                          height: `${mote.size}px`,
+                          backgroundColor: accentHex,
+                          boxShadow: `0 0 8px ${accentHex}`,
+                          '--mote-dur': mote.dur,
+                          '--mote-delay': mote.delay,
+                        } as React.CSSProperties
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+
+              <div className="relative z-[1]">
+                {canRenderWebgl && rig ? (
+                  <SoftMeshLive2dCanvas
+                    rig={rig}
+                    variantId={activeVariantId}
+                    empathy={empathy}
+                    onZoneTap={(zone) =>
+                      setReaction((prev) => ({
+                        kind: zone,
+                        until: performance.now() + 2600,
+                        seed: prev.seed + 1,
+                      }))
+                    }
+                    onDoubleTap={onQuickProbe}
+                  />
+                ) : fallbackSpriteUrl ? (
+                  <img
+                    src={fallbackSpriteUrl}
+                    alt={activePack?.manifest.companion?.displayName || 'Companion'}
+                    className={`${
+                      chatMode
+                        ? 'h-[104px] w-[92px] min-[720px]:h-60 min-[720px]:w-full'
+                        : compact
+                          ? 'h-44 w-full'
+                          : 'h-60 w-full'
+                    } rounded-xl object-contain`}
+                  />
+                ) : null}
+              </div>
+            </div>
+
+            {/* Right column in <720px compact horizontal chatMode; transparent on >=720px & non-chatMode */}
+            <div
+              className={
+                chatMode
+                  ? 'flex min-w-0 flex-1 flex-col justify-between gap-1.5 min-[720px]:contents'
+                  : 'contents'
+              }
+            >
+              {/* Non-occluding empathy speech bubble + smart switch recommendation */}
+              <div
+                data-companion-bubble={dialogueKey}
+                className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] text-[11px] ${
+                  chatMode ? 'px-2.5 py-1.5 min-[720px]:gap-2 min-[720px]:px-3 min-[720px]:py-2' : 'gap-2 px-3 py-2'
+                }`}
+              >
+                <p
+                  className={`min-w-0 flex-1 leading-snug text-[var(--prisme-ink)] ${
+                    chatMode ? 'line-clamp-2 min-[720px]:line-clamp-none min-[720px]:min-w-[160px]' : 'min-w-[160px]'
+                  }`}
+                >
+                  {bubbleText}
+                </p>
+
+                {(dialogueKey === 'disconnected' || dialogueKey === 'slow' || showSmartSwitch) && (
+                  <div
+                    className={`shrink-0 flex-wrap items-center gap-2 ${
+                      chatMode ? 'hidden min-[720px]:flex' : 'flex'
+                    }`}
+                  >
+                    {showSmartSwitch && fastestAltNode && onSwitchNode && (
+                      <button
+                        type="button"
+                        data-companion-smart-switch=""
+                        onClick={() => onSwitchNode(fastestAltNode.name)}
+                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
+                        style={{
+                          borderColor: accentHex,
+                          backgroundColor: 'var(--prisme-accent-soft)',
+                          color: accentHex,
+                        }}
+                      >
+                        <Zap className="size-3.5 shrink-0" />
+                        <span className="max-w-[140px] truncate">
+                          {t('companion.smartSwitch')} {fastestAltNode.name} ({fastestAltNode.delayMs}ms)
+                        </span>
+                      </button>
+                    )}
+
+                    {dialogueKey === 'disconnected' ? (
+                      <button
+                        type="button"
+                        onClick={() => void onToggleVpn()}
+                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
+                        style={{
+                          borderColor: accentHex,
+                          backgroundColor: 'var(--prisme-accent-soft)',
+                          color: accentHex,
+                        }}
+                      >
+                        <Power className="size-3.5" />
+                        <span>{t('companion.quickReconnect')}</span>
+                      </button>
+                    ) : dialogueKey === 'slow' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={onQuickProbe}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
+                          style={{
+                            borderColor: accentHex,
+                            backgroundColor: 'var(--prisme-accent-soft)',
+                            color: accentHex,
+                          }}
+                        >
+                          <Radar className="size-3.5" />
+                          <span>{t('companion.quickProbe')}</span>
+                        </button>
+                        {!compact && (
+                          <button
+                            type="button"
+                            onClick={() => void onReleaseMemory()}
+                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                          >
+                            <Trash2 className="size-3.5" />
+                            <span>{t('companion.quickTrim')}</span>
+                          </button>
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
+              {/* Compact <720px icon-only controls row in chatMode (keeps bar height ~120px) */}
+              {chatMode && (
+                <div
+                  data-chat-mini-controls=""
+                  className="flex items-center gap-1.5 min-[720px]:hidden"
+                >
+                  <button
+                    type="button"
+                    data-companion-gyro-mini={gyroEnabled ? 'on' : 'off'}
+                    aria-pressed={gyroEnabled}
+                    aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                    onClick={() => void toggleGyro()}
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
+                    style={
+                      gyroEnabled
+                        ? {
+                            borderColor: accentHex,
+                            backgroundColor: 'var(--prisme-accent-soft)',
+                            color: accentHex,
+                          }
+                        : {
+                            borderColor: 'var(--prisme-border)',
+                            color: 'var(--prisme-ink-muted)',
+                          }
+                    }
+                  >
+                    <Smartphone className="size-4 shrink-0" />
+                  </button>
+
+                  {canRenderWebgl && (
+                    <button
+                      type="button"
+                      data-companion-framing-mini={framingOpen ? 'open' : 'closed'}
+                      aria-expanded={framingOpen}
+                      aria-label={t('companion.framing')}
+                      onClick={() => setFramingOpen((v) => !v)}
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors"
+                      style={
+                        framingOpen
+                          ? {
+                              borderColor: accentHex,
+                              backgroundColor: 'var(--prisme-accent-soft)',
+                              color: accentHex,
+                            }
+                          : {
+                              borderColor: 'var(--prisme-border)',
+                              color: 'var(--prisme-ink-muted)',
+                            }
+                      }
+                    >
+                      <SlidersHorizontal className="size-4 shrink-0" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    aria-label={t('companion.quickProbe')}
+                    onClick={onQuickProbe}
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                  >
+                    <Radar className="size-4 shrink-0" style={{ color: accentHex }} />
+                  </button>
+
+                  {dialogueKey === 'disconnected' && (
+                    <button
+                      type="button"
+                      aria-label={t('companion.quickReconnect')}
+                      onClick={() => void onToggleVpn()}
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <Power className="size-4 shrink-0" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Practical Quick Node Dock (hidden on <720px in chatMode since header already displays active exit) */}
+              {activeNodeName && (
+                <button
+                  type="button"
+                  data-companion-node-dock=""
+                  disabled={!onSwitchNode || favoriteNodes.length <= 1}
+                  title={t('companion.dockCycle')}
+                  onClick={handleCycleFavoriteNode}
+                  className={`${
+                    chatMode ? 'hidden min-[720px]:flex' : 'flex'
+                  } min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-left text-[11px] transition-colors hover:bg-black/[0.03] disabled:cursor-default dark:hover:bg-white/[0.06]`}
+                >
+                  <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                    <span className="truncate font-medium text-[var(--prisme-ink)]">
+                      {activeNodeName}
+                    </span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
+                    {typeof activeDelayMs === 'number' && activeDelayMs > 0
+                      ? `${activeDelayMs} ms`
+                      : activeDelayMs === -1
+                        ? t('proxies.timeout')
+                        : '—'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Lightweight Framing Micro-Tune Popover (expands below the compact bar when toggled open) */}
+          {framingOpen && canRenderWebgl && (
+            <div
+              data-companion-framing-panel=""
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
+                <button
+                  type="button"
+                  aria-label="Zoom out"
+                  onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
+                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                >
+                  <Minus className="size-3.5" />
+                </button>
+                <span className="w-11 text-center font-mono tabular-nums">
+                  {framing.zoom.toFixed(2)}×
+                </span>
+                <button
+                  type="button"
+                  aria-label="Zoom in"
+                  onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
+                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
+                <button
+                  type="button"
+                  aria-label="Shift up"
+                  onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
+                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                >
+                  <Minus className="size-3.5" />
+                </button>
+                <span className="w-11 text-center font-mono tabular-nums">
+                  {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Shift down"
+                  onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
+                  className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => updateFraming(DEFAULT_FRAMING)}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+              >
+                <RotateCcw className="size-3" />
+                <span>{t('companion.framingReset')}</span>
+              </button>
+            </div>
+          )}
+
+          {variantEntries.length > 1 && (
+            <div
+              className={`${
+                chatMode ? 'hidden min-[720px]:flex' : 'flex'
+              } flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2`}
+            >
+              {!compact && (
+                <span className="text-[11px] font-medium text-[var(--prisme-ink-muted)]">
+                  {t('stage.variant')}
+                </span>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {variantEntries.map((v) => {
+                  const active = (activeVariantId ?? variantEntries[0].id) === v.id
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      data-variant-btn={v.id}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setAutoThemeVariant(false)
+                        setVariantId(v.id)
+                      }}
+                      className="min-h-[44px] cursor-pointer rounded-full border px-3 text-[11px] font-medium transition-colors"
+                      style={
+                        active
+                          ? {
+                              borderColor: accentHex,
+                              backgroundColor: 'var(--prisme-accent-soft)',
+                              color: accentHex,
+                            }
+                          : {
+                              borderColor: 'var(--prisme-border)',
+                              color: 'var(--prisme-ink-muted)',
+                            }
+                      }
+                    >
+                      {v.label}
+                    </button>
+                  )
+                })}
+                {hasThemeHintVariants && (
+                  <button
+                    type="button"
+                    data-variant-auto={autoThemeVariant ? 'on' : 'off'}
+                    aria-pressed={autoThemeVariant}
+                    onClick={toggleAutoThemeVariant}
+                    className="min-h-[44px] cursor-pointer rounded-full border px-3 text-[11px] font-medium transition-colors"
+                    style={
+                      autoThemeVariant
+                        ? {
+                            borderColor: accentHex,
+                            backgroundColor: 'var(--prisme-accent-soft)',
+                            color: accentHex,
+                          }
+                        : {
+                            borderColor: 'var(--prisme-border)',
+                            color: 'var(--prisme-ink-muted)',
+                          }
+                    }
+                  >
+                    {t('companion.themeAuto')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          className={`bento-subpanel relative overflow-hidden rounded-2xl ${
+            chatMode ? 'p-2.5 min-[720px]:px-4 min-[720px]:py-3.5' : compact ? 'p-3' : 'px-4 py-3.5'
+          }`}
+          style={{
+            background: `linear-gradient(135deg, color-mix(in srgb, ${accentHex} 12%, transparent), transparent 62%)`,
+          }}
+        >
+          <div
+            className={`flex gap-2.5 ${
+              chatMode
+                ? 'flex-row items-center justify-between min-[720px]:flex-col min-[720px]:items-stretch'
+                : compact
+                  ? 'flex-col'
+                  : 'flex-col min-[480px]:flex-row min-[480px]:flex-wrap min-[480px]:items-center min-[480px]:justify-between'
+            }`}
+          >
+            <div
+              className={`flex flex-1 items-center gap-2.5 ${
+                chatMode ? 'min-w-0 min-[720px]:min-w-[160px]' : 'min-w-[160px]'
+              }`}
+            >
+              <div
+                className={`grid shrink-0 place-items-center rounded-2xl border border-[var(--prisme-border)] ${
+                  chatMode ? 'size-9 min-[720px]:size-11' : compact ? 'size-9' : 'size-11'
+                }`}
+                style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+              >
+                <Compass className={chatMode ? 'size-4 min-[720px]:size-5' : compact ? 'size-4' : 'size-5'} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-semibold">{t('stage.neutralTitle')}</p>
+                <p
+                  className={`mt-0.5 text-[11px] leading-snug text-[var(--prisme-ink-muted)] ${
+                    chatMode
+                      ? 'line-clamp-1 min-[720px]:line-clamp-none min-[720px]:leading-relaxed'
+                      : compact
+                        ? 'line-clamp-2'
+                        : 'leading-relaxed'
+                  }`}
+                >
+                  {t('stage.neutralDesc')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenStudio}
+              className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08] ${
+                chatMode ? 'w-auto min-[720px]:w-full' : compact ? 'w-full' : 'w-full min-[480px]:w-auto'
+              }`}
+            >
+              <Sparkles className="size-3.5 shrink-0" />
+              <span className="truncate">{t('stage.openStudio')}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

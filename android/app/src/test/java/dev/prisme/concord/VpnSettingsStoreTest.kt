@@ -1,0 +1,224 @@
+package dev.prisme.concord
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class VpnSettingsStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun defaultsAndNonDestructiveMixedPortInCorePatch() {
+        val store = VpnSettingsStore(tempFolder.newFolder("settings_default"))
+        val defaults = store.getSettings()
+        assertEquals("blacklist", defaults.bypassMode)
+        assertEquals(1500, defaults.mtu)
+        assertEquals(0, defaults.mixedPort)
+        assertFalse(defaults.allowLan)
+        assertTrue(defaults.showNotificationSpeed)
+
+        // mixedPort == 0 must NOT emit mixedPort into config.patch so YAML values are preserved.
+        val patch0 = defaults.toCorePatchJson()
+        assertFalse(patch0.has("mixedPort"))
+        assertFalse(patch0.getBoolean("allowLan"))
+        assertTrue(patch0.getJSONObject("options").getBoolean("memoryWatchdog"))
+
+        // Explicit mixedPort (1..65535) must be emitted.
+        val (_, updated) = store.updateSettings(
+            JSONObject()
+                .put("mixedPort", 7890)
+                .put("allowLan", true)
+                .put("showNotificationSpeed", false),
+        )
+        assertEquals(7890, updated.mixedPort)
+        assertTrue(updated.allowLan)
+        assertFalse(updated.showNotificationSpeed)
+
+        val patch1 = updated.toCorePatchJson()
+        assertEquals(7890, patch1.getInt("mixedPort"))
+        assertTrue(patch1.getBoolean("allowLan"))
+
+        // Persisted reload across new store instance.
+        val reloaded = VpnSettingsStore(File(tempFolder.root, "settings_default")).getSettings()
+        assertEquals(7890, reloaded.mixedPort)
+        assertTrue(reloaded.allowLan)
+        assertFalse(reloaded.showNotificationSpeed)
+    }
+
+    @Test
+    fun clampingValidationAndCorruptFileFallback() {
+        val dir = tempFolder.newFolder("settings_clamp")
+        val store = VpnSettingsStore(dir)
+        val (_, clamped) = store.updateSettings(
+            JSONObject()
+                .put("mtu", 99999)
+                .put("mixedPort", 70000)
+                .put("testTimeoutMs", 100)
+                .put("testConcurrency", 999)
+                .put("tunDns", "not-an-ip")
+                .put("bypassMode", "invalid")
+                .put("logLevel", "verbose"),
+        )
+        assertEquals(9000, clamped.mtu)
+        assertEquals(65535, clamped.mixedPort)
+        assertEquals(1000, clamped.testTimeoutMs)
+        assertEquals(32, clamped.testConcurrency)
+        assertEquals("172.19.0.2", clamped.tunDns)
+        assertEquals("blacklist", clamped.bypassMode)
+        assertEquals("info", clamped.logLevel)
+
+        // Setting mixedPort to 0 or negative resets to inherit mode (0).
+        val (_, inherited) = store.updateSettings(JSONObject().put("mixedPort", -5))
+        assertEquals(0, inherited.mixedPort)
+        assertFalse(inherited.toCorePatchJson().has("mixedPort"))
+
+        // Corrupt JSON recovers safely to defaults.
+        File(dir, "vpn_settings.json").writeText("{corrupt json!!!", Charsets.UTF_8)
+        val recovered = VpnSettingsStore(dir).getSettings()
+        assertEquals(1500, recovered.mtu)
+        assertEquals(0, recovered.mixedPort)
+    }
+
+    @Test
+    fun tailscaleSettingsAndSecretAuthKeyIsolation() {
+        val settingsDir = tempFolder.newFolder("ts_settings")
+        val secretDir = tempFolder.newFolder("ts_secrets")
+        val store = VpnSettingsStore(settingsDir, secretDir)
+
+        assertFalse(store.hasTailscaleAuthKey())
+        assertFalse(store.getSettingsJson().getBoolean("tailscaleHasAuthKey"))
+
+        val (_, updated) = store.updateSettings(
+            JSONObject()
+                .put("tailscaleEnabled", true)
+                .put("tailscaleHostname", "prisme-mobile")
+                .put("tailscaleControlUrl", "https://headscale.example.com:8443/")
+                .put("tailscaleAcceptRoutes", true)
+                .put("tailscaleExitNode", "100.64.0.9")
+                .put("tailscaleExitNodeAllowLan", true)
+                .put("tailscaleEphemeral", false)
+                .put("tailscaleDialerProxy", "ProxyGroup"),
+        )
+        assertTrue(updated.tailscaleEnabled)
+        assertEquals("prisme-mobile", updated.tailscaleHostname)
+        assertEquals("https://headscale.example.com:8443", updated.tailscaleControlUrl)
+        assertTrue(updated.tailscaleAcceptRoutes)
+        assertEquals("100.64.0.9", updated.tailscaleExitNode)
+        assertTrue(updated.tailscaleExitNodeAllowLan)
+        assertEquals("ProxyGroup", updated.tailscaleDialerProxy)
+
+        // Write-only auth key must live strictly in secretDir, NEVER in vpn_settings.json.
+        val dummyKey = "tskey-auth-example-unit-test-only"
+        assertTrue(store.setTailscaleAuthKey(dummyKey))
+        assertTrue(store.hasTailscaleAuthKey())
+        assertTrue(store.getSettingsJson().getBoolean("tailscaleHasAuthKey"))
+        assertEquals(dummyKey, store.readTailscaleAuthKey())
+
+        val persistedText = File(settingsDir, "vpn_settings.json").readText(Charsets.UTF_8)
+        assertFalse("Auth key must NEVER appear in vpn_settings.json", persistedText.contains(dummyKey))
+        assertFalse("Settings JSON export must NEVER contain auth key", store.getSettingsJson().toString().contains(dummyKey))
+
+        val meshJson = updated.toTailscaleMeshConfigJson(store.readTailscaleAuthKey())
+        assertTrue(meshJson.getBoolean("enable"))
+        assertEquals("tailscale", meshJson.getString("state-dir"))
+        assertEquals("prisme-mobile", meshJson.getString("hostname"))
+        assertEquals("https://headscale.example.com:8443", meshJson.getString("control-url"))
+        assertEquals("100.64.0.9", meshJson.getString("exit-node"))
+        assertEquals(dummyKey, meshJson.getString("auth-key"))
+
+        // Clear auth key cleanly
+        assertFalse(store.setTailscaleAuthKey(""))
+        assertFalse(store.hasTailscaleAuthKey())
+        assertFalse(File(secretDir, "tailscale_auth_key.secret").exists())
+
+        // Self-loop dialer-proxy and cleartext control URL must be rejected
+        var rejectedSelfLoop = false
+        try {
+            store.updateSettings(JSONObject().put("tailscaleDialerProxy", "tailscale"))
+        } catch (_: IllegalArgumentException) {
+            rejectedSelfLoop = true
+        }
+        assertTrue("tailscaleDialerProxy=TAILSCALE must be rejected", rejectedSelfLoop)
+
+        var rejectedHttpControl = false
+        try {
+            store.updateSettings(JSONObject().put("tailscaleControlUrl", "http://headscale.example.com"))
+        } catch (_: IllegalArgumentException) {
+            rejectedHttpControl = true
+        }
+        assertTrue("Cleartext http:// controlUrl must be rejected", rejectedHttpControl)
+
+        // Transactional rollback via toPersistedJson() must restore exact previous state.
+        val beforeChange = store.getSettings()
+        val (prev, changed) = store.updateSettings(
+            JSONObject()
+                .put("tailscaleDialerProxy", "NonExistentGroup")
+                .put("tailscaleExitNode", "100.64.0.99"),
+        )
+        assertEquals(beforeChange, prev)
+        assertEquals("NonExistentGroup", changed.tailscaleDialerProxy)
+        val (_, rolledBack) = store.updateSettings(prev.toPersistedJson())
+        assertEquals(beforeChange, rolledBack)
+        assertEquals(beforeChange, VpnSettingsStore(settingsDir, secretDir).getSettings())
+    }
+
+    @Test
+    fun byokAiSettingsDefaultsAndSecretApiKeyIsolation() {
+        val settingsDir = tempFolder.newFolder("ai_settings")
+        val secretDir = tempFolder.newFolder("ai_secrets")
+        val store = VpnSettingsStore(settingsDir, secretDir)
+
+        val defaults = store.getSettings()
+        assertFalse(defaults.aiEnabled)
+        assertEquals("openai", defaults.aiProvider)
+        assertEquals("", defaults.aiBaseUrl)
+        assertEquals("", defaults.aiModel)
+        assertFalse(store.hasAiApiKey())
+        assertFalse(store.getSettingsJson().getBoolean("aiHasApiKey"))
+
+        val (_, updated) = store.updateSettings(
+            JSONObject()
+                .put("aiEnabled", true)
+                .put("aiProvider", "gemini")
+                .put("aiBaseUrl", "https://generativelanguage.googleapis.com/")
+                .put("aiModel", "gemini-2.5-flash")
+                .put("aiSystemPrompt", "Concise proxy diagnostics."),
+        )
+        assertTrue(updated.aiEnabled)
+        assertEquals("gemini", updated.aiProvider)
+        assertEquals("https://generativelanguage.googleapis.com", updated.aiBaseUrl)
+        assertEquals("gemini-2.5-flash", updated.aiModel)
+
+        val dummyApiKey = "AIzaSyUnitTestSecretIsolation9999999"
+        assertTrue(store.setAiApiKey(dummyApiKey))
+        assertTrue(store.hasAiApiKey())
+        assertTrue(store.getSettingsJson().getBoolean("aiHasApiKey"))
+        assertEquals(dummyApiKey, store.readAiApiKey())
+
+        val persistedText = File(settingsDir, "vpn_settings.json").readText(Charsets.UTF_8)
+        assertFalse("AI API key must NEVER appear in vpn_settings.json", persistedText.contains(dummyApiKey))
+        assertFalse("Settings JSON export must NEVER contain AI API key", store.getSettingsJson().toString().contains(dummyApiKey))
+        assertTrue(File(secretDir, "ai_companion_key.secret").isFile)
+
+        // Clearing key removes secret file cleanly
+        assertFalse(store.setAiApiKey(""))
+        assertFalse(store.hasAiApiKey())
+        assertFalse(File(secretDir, "ai_companion_key.secret").exists())
+
+        // SSRF metadata baseUrl must be rejected on updateSettings
+        var rejectedSsrf = false
+        try {
+            store.updateSettings(JSONObject().put("aiBaseUrl", "https://169.254.169.254/latest"))
+        } catch (_: RuntimeException) {
+            rejectedSsrf = true
+        }
+        assertTrue("SSRF metadata aiBaseUrl must be rejected", rejectedSsrf)
+    }
+}

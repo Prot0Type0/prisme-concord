@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Option B: Spectral Split Prism strictly inside 63dp Adaptive Icon safe circle (r <= 31.5dp) -->
+    <group>
+        <clip-path android:pathData="M54,26.5 L78.5,72.5 C79.4,74.2 78.2,76.2 76.3,76.2 L31.7,76.2 C29.8,76.2 28.6,74.2 29.5,72.5 Z" />
+        <path
+            android:fillColor="#F5F2EC"
+            android:pathData="M24,24 H84 V80 H24 Z" />
+        <path
+            android:fillColor="#D6AE78"
+            android:pathData="M22,63.2 L86,43.5 L86,51.6 L22,71.3 Z" />
+        <path
+            android:fillColor="#E3A5B9"
+            android:pathData="M22,71.3 L86,51.6 L86,58.8 L22,78.5 Z" />
+        <path
+            android:fillColor="#7EB4E8"
+            android:pathData="M22,78.5 L86,58.8 L86,66.1 L22,85.8 Z" />
+    </group>
+    <!-- Inner obsidian prism cutout -->
+    <path
+        android:fillColor="#12141B"
+        android:pathData="M54,42.5 L62.5,58.2 L45.5,58.2 Z" />
+</vector>

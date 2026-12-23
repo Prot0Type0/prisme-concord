@@ -1,0 +1,43 @@
+# Build & dependencies
+node_modules/
+dist/
+web/node_modules/
+web/dist/
+.vite/
+
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/app/.cxx/
+android/app/src/main/jniLibs/**/*.so
+android/app/src/main/assets/www/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Rust / Concord build outputs
+target/
+third_party/concord/target/
+third_party/concord/assets/ca-certificates.crt
+
+# Personal configs, secrets & local companion packs (NEVER commit)
+*.local.yaml
+*.secret.yaml
+local-profiles/
+companion-packs/
+.env
+.env.*
+!.env.example
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
