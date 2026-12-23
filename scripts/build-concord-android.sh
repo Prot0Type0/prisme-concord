@@ -161,10 +161,13 @@ if [ "$SKIP_TSNET" -eq 0 ]; then
   fi
   (
     cd "$TSNET_GO_DIR"
-    CGO_ENABLED=1 GOOS=android GOARCH="$GOARCH" ${GOARM_VAL:+GOARM="$GOARM_VAL"} \
-      GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly \
-      CC="$CLANG" CGO_LDFLAGS="$CGO_LD" \
-      "$GO_BIN" build -buildmode=c-shared -trimpath -buildvcs=false \
+    export CGO_ENABLED=1 GOOS=android GOARCH="$GOARCH"
+    if [ -n "$GOARM_VAL" ]; then
+      export GOARM="$GOARM_VAL"
+    fi
+    export GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly
+    export CC="$CLANG" CGO_LDFLAGS="$CGO_LD"
+    "$GO_BIN" build -buildmode=c-shared -trimpath -buildvcs=false \
       -tags "$OMIT_TAGS" -ldflags "$LDFLAGS" \
       -o "$OUT_DIR/libconcord_tsnet.so" .
   )
