@@ -7,11 +7,13 @@ import android.net.LocalSocketAddress
 import android.os.Process
 import android.system.Os
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,10 +24,23 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+data class LocalProxyEndpoint(
+    val port: Int = 0,
+    val basicAuthHeader: String? = null,
+)
 
 /**
  * UID-authenticated LocalServerSocket IPC server hosted inside the `:vpn` process.
@@ -44,14 +59,53 @@ object VpnIpcServer {
     private const val TAG = "VpnIpcServer"
     private const val SEND_QUEUE_CAPACITY = 256
     private const val MAX_PRE_READY_RPC_QUEUE = 64
+    private const val STALE_STAGED_FILE_AGE_MS = 10L * 60L * 1000L
+    private const val LOOPBACK_PROXY_PROVISION_ATTEMPTS = 3
+    private const val LOOPBACK_TCP_PROBE_TIMEOUT_MS = 500
+    private const val MAX_RPC_STRING_ID_CHARS = 512
     private val QUEUE_POISON = String(charArrayOf('\u0000'))
     private val VALID_TUNNEL_MODES = setOf("rule", "global", "direct")
     private val STAGED_PROFILE_FILE_REGEX = Regex("^profile_import_[a-fA-F0-9]{16,64}\\.tmp$")
+    private val LOOPBACK_IPV4_BYTES = byteArrayOf(127, 0, 0, 1)
+    private const val LOOPBACK_IPV4_INT = 0x7F000001L
+    private val PERSISTENT_CTL_COMMANDS = setOf(
+        "updateVpnSettings",
+        "setTailscaleAuthKey",
+        "setAiApiKey",
+        "applyCompose",
+        "importProfileUrl",
+        "importProfileYaml",
+        "importProfileStaged",
+        "refreshProfile",
+        "selectProfile",
+        "deleteProfile",
+        "setBypassPackages",
+    )
+    private val COMPOSE_YAML_KEY_TO_PATCH_KEY = mapOf(
+        "ipv6" to "ipv6",
+        "log-level" to "logLevel",
+        "find-process-mode" to "findProcessMode",
+        "unified-delay" to "unifiedDelay",
+        "tcp-concurrent" to "tcpConcurrent",
+        "allow-lan" to "allowLan",
+        "mixed-port" to "mixedPort",
+    )
 
     private val started = AtomicBoolean(false)
     private val activeClients = AtomicInteger(0)
+    private val idleSyncSeq = AtomicLong(0L)
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pressureMutex = Mutex()
+    private val autoProvisionLock = Any()
+    private var autoProvisionedMixedPort: Int = 0
+    private var preAutoProvisionBindAddress: String? = null
+    private val hostCredentialLock = Any()
+
+    @Volatile
+    private var hostCredentialPair: Pair<String, String>? = null
+
+    @Volatile
+    private var installedHostCredentialGeneration: Long = -1L
 
     @Volatile
     private var serverSocket: LocalServerSocket? = null
@@ -68,47 +122,80 @@ object VpnIpcServer {
         if (!started.compareAndSet(false, true)) {
             return
         }
+        cleanupStaleStagedProfileFiles(app)
 
         val acceptThread = Thread({
-            var rawSock: LocalSocket? = null
+            var restartBackoffMs = 500L
             try {
-                val socketFile = VpnIpcProtocol.resolveSocketFile(app)
-                if (socketFile.exists()) {
-                    socketFile.delete()
-                }
-                rawSock = LocalSocket(LocalSocket.SOCKET_STREAM)
-                rawSock.bind(
-                    LocalSocketAddress(
-                        socketFile.absolutePath,
-                        LocalSocketAddress.Namespace.FILESYSTEM,
-                    ),
-                )
-                runCatching { Os.chmod(socketFile.absolutePath, 0x180) } // 0600 owner-only
-                val srv = LocalServerSocket(rawSock.fileDescriptor)
-                boundServerSocket = rawSock
-                serverSocket = srv
-                Log.i(TAG, "IPC server listening on filesystem:${socketFile.absolutePath}")
                 while (true) {
-                    val client = try {
-                        srv.accept()
+                    var rawSock: LocalSocket? = null
+                    var boundOk = false
+                    try {
+                        val socketFile = VpnIpcProtocol.resolveSocketFile(app)
+                        if (socketFile.exists()) {
+                            socketFile.delete()
+                        }
+                        rawSock = LocalSocket(LocalSocket.SOCKET_STREAM)
+                        rawSock.bind(
+                            LocalSocketAddress(
+                                socketFile.absolutePath,
+                                LocalSocketAddress.Namespace.FILESYSTEM,
+                            ),
+                        )
+                        runCatching { Os.chmod(socketFile.absolutePath, 0x180) } // 0600 owner-only
+                        val srv = LocalServerSocket(rawSock.fileDescriptor)
+                        boundServerSocket = rawSock
+                        serverSocket = srv
+                        boundOk = true
+                        restartBackoffMs = 500L
+                        Log.i(TAG, "IPC server listening on filesystem:${socketFile.absolutePath}")
+                        while (true) {
+                            val client = try {
+                                srv.accept()
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "LocalServerSocket.accept stopped: ${t.message}")
+                                break
+                            }
+                            handleAcceptedSocket(app, client)
+                        }
                     } catch (t: Throwable) {
-                        Log.w(TAG, "LocalServerSocket.accept stopped: ${t.message}")
+                        Log.e(TAG, "VpnIpcServer accept loop error", t)
+                    } finally {
+                        runCatching { serverSocket?.close() }
+                        runCatching { rawSock?.close() }
+                        boundServerSocket = null
+                        serverSocket = null
+                    }
+                    try {
+                        Thread.sleep(if (boundOk) 500L else restartBackoffMs)
+                    } catch (_: InterruptedException) {
                         break
                     }
-                    handleAcceptedSocket(app, client)
+                    restartBackoffMs = (restartBackoffMs * 2).coerceAtMost(5_000L)
                 }
-            } catch (t: Throwable) {
-                Log.e(TAG, "Failed to start VpnIpcServer", t)
             } finally {
-                runCatching { serverSocket?.close() }
-                runCatching { rawSock?.close() }
-                boundServerSocket = null
-                serverSocket = null
                 started.set(false)
             }
         }, "prisme-vpn-ipc-accept")
         acceptThread.isDaemon = true
         acceptThread.start()
+    }
+
+    private fun cleanupStaleStagedProfileFiles(app: PrismeApp, excludeFileName: String? = null) {
+        serverScope.launch {
+            runCatching {
+                val cutoff = System.currentTimeMillis() - STALE_STAGED_FILE_AGE_MS
+                app.cacheDir.listFiles()?.forEach { file ->
+                    if (file.isFile &&
+                        file.name != excludeFileName &&
+                        STAGED_PROFILE_FILE_REGEX.matches(file.name) &&
+                        file.lastModified() < cutoff
+                    ) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
     }
 
     private fun handleAcceptedSocket(app: PrismeApp, client: LocalSocket) {
@@ -140,6 +227,7 @@ object VpnIpcServer {
         val sessionLock = Any()
         val preReadyLock = Any()
         val preReadyQueue = ArrayDeque<String>()
+        var preReadyDraining = false
         var preReadyDrainJob: Job? = null
         val pendingModePatches = ConcurrentHashMap<String, String>()
         var webSession: ConcordCore.WebRpcSession? = null
@@ -172,7 +260,7 @@ object VpnIpcServer {
 
             fun sendEnvelope(obj: JSONObject): Boolean {
                 if (clientClosed.get()) return false
-                val encoded = obj.toString()
+                val encoded = encodeBoundedFrame(obj) ?: return true
                 if (!sendQueue.offer(encoded)) {
                     Log.w(TAG, "IPC send queue saturated ($SEND_QUEUE_CAPACITY frames); disconnecting stalled peer")
                     if (clientClosed.compareAndSet(false, true)) {
@@ -261,6 +349,57 @@ object VpnIpcServer {
                 }
             }
 
+            var schedulePreReadyDrain: (() -> Unit)? = null
+            schedulePreReadyDrain = {
+                preReadyDrainJob = clientScope.launch {
+                    try {
+                        val init = runCatchingNonCancellation { ConcordCore.ensureInitialized(app) }
+                            .getOrElse { Result.failure(it) }
+                        while (!clientClosed.get()) {
+                            val next = synchronized(preReadyLock) {
+                                if (preReadyQueue.isEmpty()) {
+                                    null
+                                } else {
+                                    preReadyQueue.removeFirst()
+                                }
+                            } ?: break
+                            runCatchingNonCancellation {
+                                if (init.isSuccess) {
+                                    dispatchToSession(next)
+                                } else {
+                                    replySyntheticRpcError(
+                                        next,
+                                        ConcordCore.lastInitError ?: "Concord core is not ready",
+                                        ::sendEnvelope,
+                                    )
+                                }
+                            }.onFailure { t ->
+                                Log.w(TAG, "Pre-ready RPC dispatch error: ${t.message}")
+                            }
+                        }
+                    } finally {
+                        val shouldReschedule = synchronized(preReadyLock) {
+                            if (!clientClosed.get() && clientScope.isActive && preReadyQueue.isNotEmpty()) {
+                                true
+                            } else {
+                                preReadyDraining = false
+                                false
+                            }
+                        }
+                        if (shouldReschedule) {
+                            try {
+                                schedulePreReadyDrain?.invoke()
+                            } catch (t: Throwable) {
+                                synchronized(preReadyLock) {
+                                    preReadyDraining = false
+                                }
+                                throw t
+                            }
+                        }
+                    }
+                }
+            }
+
             fun enqueuePreReadyRpc(rawJson: String) {
                 var accepted = true
                 var startDrain = false
@@ -269,7 +408,8 @@ object VpnIpcServer {
                         accepted = false
                     } else {
                         preReadyQueue.addLast(rawJson)
-                        if (preReadyDrainJob == null || preReadyDrainJob?.isActive != true) {
+                        if (!preReadyDraining) {
+                            preReadyDraining = true
                             startDrain = true
                         }
                     }
@@ -279,22 +419,13 @@ object VpnIpcServer {
                     return
                 }
                 if (startDrain) {
-                    preReadyDrainJob = clientScope.launch {
-                        val init = ConcordCore.ensureInitialized(app)
-                        while (!clientClosed.get()) {
-                            val next = synchronized(preReadyLock) {
-                                if (preReadyQueue.isEmpty()) null else preReadyQueue.removeFirst()
-                            } ?: break
-                            if (init.isSuccess) {
-                                dispatchToSession(next)
-                            } else {
-                                replySyntheticRpcError(
-                                    next,
-                                    ConcordCore.lastInitError ?: "Concord core is not ready",
-                                    ::sendEnvelope,
-                                )
-                            }
+                    try {
+                        schedulePreReadyDrain?.invoke()
+                    } catch (t: Throwable) {
+                        synchronized(preReadyLock) {
+                            preReadyDraining = false
                         }
+                        throw t
                     }
                 }
             }
@@ -318,7 +449,7 @@ object VpnIpcServer {
                     openOrGetSession()
                     pressureMutex.withLock {
                         if (!clientClosed.get() && activeClients.get() > 0 && ConcordCore.isReady) {
-                            runCatching { ConcordCore.setPressure(0) }
+                            runCatchingNonCancellation { ConcordCore.setPressure(0) }
                         }
                     }
                 }
@@ -345,8 +476,10 @@ object VpnIpcServer {
                 when (env.optNullableString("type")) {
                     "rpc" -> {
                         val payload = env.optNullableString("payload") ?: continue
-                        val hasPreReady = synchronized(preReadyLock) { preReadyQueue.isNotEmpty() }
-                        if (!hasPreReady && ConcordCore.isReady) {
+                        val dispatchDirect = synchronized(preReadyLock) {
+                            !preReadyDraining && preReadyQueue.isEmpty() && ConcordCore.isReady
+                        }
+                        if (dispatchDirect) {
                             dispatchToSession(payload)
                         } else {
                             enqueuePreReadyRpc(payload)
@@ -359,9 +492,12 @@ object VpnIpcServer {
                         val id = env.optLong("id", 0L)
                         val cmd = env.optNullableString("cmd") ?: continue
                         val params = env.optJSONObject("params") ?: JSONObject()
-                        clientScope.launch {
+                        val execScope = if (cmd in PERSISTENT_CTL_COMMANDS) serverScope else clientScope
+                        execScope.launch {
                             val reply = handleControlCommand(app, id, cmd, params)
-                            sendEnvelope(reply)
+                            if (!clientClosed.get()) {
+                                sendEnvelope(reply)
+                            }
                         }
                     }
                 }
@@ -459,14 +595,17 @@ object VpnIpcServer {
                     val name = params.optNullableString("name") ?: ""
                     val url = params.optNullableString("url")
                         ?: throw IllegalArgumentException("URL is required")
-                    val localProxyPort = resolveActiveLocalProxyPort(settingsStore.getSettings())
+                    val failClosed = isVpnActiveOrTransitioning()
+                    val proxyEndpoint = resolveActiveLocalProxyEndpoint(settingsStore.getSettings())
                     val profile = profileStore.importFromUrl(
                         name = name,
                         rawUrl = url,
-                        localHttpProxyPort = localProxyPort,
+                        localHttpProxyPort = proxyEndpoint.port,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        localProxyBasicAuth = proxyEndpoint.basicAuthHeader,
                     )
                     if (profile.active) {
-                        PrismeVpnService.notifyActiveProfileChanged(app)
+                        notifyOrSyncActiveProfile(app)
                     }
                     JSONObject().put("profile", profile.toJson())
                 }
@@ -481,7 +620,7 @@ object VpnIpcServer {
                         sourceType = sourceType,
                     )
                     if (profile.active) {
-                        PrismeVpnService.notifyActiveProfileChanged(app)
+                        notifyOrSyncActiveProfile(app)
                     }
                     JSONObject().put("profile", profile.toJson())
                 }
@@ -493,6 +632,7 @@ object VpnIpcServer {
                     if (!STAGED_PROFILE_FILE_REGEX.matches(stagedFileName)) {
                         throw SecurityException("Invalid staged profile file name")
                     }
+                    cleanupStaleStagedProfileFiles(app, excludeFileName = stagedFileName)
                     val cacheRoot = app.cacheDir.canonicalFile
                     val stagedFile = File(cacheRoot, stagedFileName).canonicalFile
                     if (!stagedFile.path.startsWith(cacheRoot.path + File.separator)) {
@@ -508,7 +648,7 @@ object VpnIpcServer {
                         runCatching { stagedFile.delete() }
                     }
                     if (profile.active) {
-                        PrismeVpnService.notifyActiveProfileChanged(app)
+                        notifyOrSyncActiveProfile(app)
                     }
                     JSONObject().put("profile", profile.toJson())
                 }
@@ -516,38 +656,54 @@ object VpnIpcServer {
                     val profileId = params.optNullableString("id")
                         ?: throw IllegalArgumentException("Profile id is required")
                     val selected = profileStore.selectProfile(profileId)
-                    PrismeVpnService.notifyActiveProfileChanged(app)
+                    notifyOrSyncActiveProfile(app)
                     JSONObject().put("profile", selected.toJson())
                 }
                 "refreshProfile" -> {
                     val profileId = params.optNullableString("id")
                         ?: throw IllegalArgumentException("Profile id is required")
-                    val localProxyPort = resolveActiveLocalProxyPort(settingsStore.getSettings())
+                    val failClosed = isVpnActiveOrTransitioning()
+                    val proxyEndpoint = resolveActiveLocalProxyEndpoint(settingsStore.getSettings())
                     val updated = profileStore.refreshProfile(
                         id = profileId,
-                        localHttpProxyPort = localProxyPort,
+                        localHttpProxyPort = proxyEndpoint.port,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        localProxyBasicAuth = proxyEndpoint.basicAuthHeader,
                     )
                     if (updated.active) {
-                        PrismeVpnService.notifyActiveProfileChanged(app)
+                        notifyOrSyncActiveProfile(app)
                     }
                     JSONObject().put("profile", updated.toJson())
                 }
                 "deleteProfile" -> {
                     val profileId = params.optNullableString("id")
                         ?: throw IllegalArgumentException("Profile id is required")
-                    val wasActive = profileStore.getActiveProfile()?.first?.id == profileId
-                    val removed = profileStore.deleteProfile(profileId)
-                    if (removed && wasActive) {
+                    val deleted = profileStore.deleteProfileDetailed(profileId)
+                    if (deleted.removed && deleted.wasActive) {
                         val vpnState = PrismeVpnService.stateFlow.value.state
                         if (vpnState == VpnState.CONNECTED || vpnState == VpnState.STARTING) {
-                            if (profileStore.getActiveProfile() != null) {
+                            if (deleted.nextActiveId != null) {
                                 PrismeVpnService.notifyActiveProfileChanged(app)
                             } else {
                                 PrismeVpnService.requestStop(app)
                             }
+                        } else {
+                            if (deleted.nextActiveId == null) {
+                                PrismeVpnService.updateState { cur ->
+                                    if (!isVpnActiveState(cur.state)) {
+                                        cur.copy(activeProfileId = null, activeProfileName = null)
+                                    } else {
+                                        cur
+                                    }
+                                }
+                            }
+                            syncActiveProfileWhenIdleAsync(app)
                         }
                     }
-                    JSONObject().put("ok", removed)
+                    JSONObject()
+                        .put("ok", deleted.removed)
+                        .put("wasActive", deleted.wasActive)
+                        .put("nextActiveId", deleted.nextActiveId ?: JSONObject.NULL)
                 }
                 "getBypassPackages" -> {
                     JSONObject().put("packages", JSONArray(profileStore.getBypassPackages()))
@@ -561,7 +717,8 @@ object VpnIpcServer {
                         if (pkg.isNotEmpty()) list.add(pkg)
                     }
                     val saved = profileStore.setBypassPackages(list)
-                    val restartRequired = PrismeVpnService.stateFlow.value.state == VpnState.CONNECTED
+                    val vpnState = PrismeVpnService.stateFlow.value.state
+                    val restartRequired = vpnState == VpnState.CONNECTED || vpnState == VpnState.STARTING
                     JSONObject()
                         .put("ok", true)
                         .put("count", saved.size)
@@ -574,11 +731,17 @@ object VpnIpcServer {
                     val patch = params.optJSONObject("settings") ?: params
                     ConcordCore.configMutex.withLock {
                         val (previous, updated) = settingsStore.updateSettings(patch)
-                        val isConnected = PrismeVpnService.stateFlow.value.state == VpnState.CONNECTED
+                        val vpnState = PrismeVpnService.stateFlow.value.state
+                        val isConnected = vpnState == VpnState.CONNECTED
+                        val isActiveOrStarting = vpnState == VpnState.CONNECTED || vpnState == VpnState.STARTING
                         val clearedMixedPortOverride = previous.mixedPort > 0 && updated.mixedPort == 0
                         val clearedTestUrl = previous.testUrl.isNotEmpty() && updated.testUrl.isEmpty()
-                        val restartRequired = isConnected &&
-                            (updated.tunDiffersFrom(previous) || clearedMixedPortOverride || clearedTestUrl)
+                        val restartRequired = isActiveOrStarting && (
+                            updated.tunDiffersFrom(previous) ||
+                                clearedMixedPortOverride ||
+                                clearedTestUrl ||
+                                (vpnState == VpnState.STARTING && (updated.coreDiffersFrom(previous) || updated.tailscaleDiffersFrom(previous)))
+                            )
                         if (isConnected && ConcordCore.isReady) {
                             if (updated.tailscaleDiffersFrom(previous)) {
                                 val activePair = profileStore.getActiveProfile()
@@ -590,6 +753,9 @@ object VpnIpcServer {
                                             settings = updated,
                                             tailscaleAuthKey = settingsStore.readTailscaleAuthKey(),
                                         )
+                                        resetAutoProvisionedPort()
+                                    } catch (e: CancellationException) {
+                                        throw e
                                     } catch (t: Throwable) {
                                         // Serialized under configMutex so rollback cannot clobber concurrent edits.
                                         runCatching { settingsStore.updateSettings(previous.toPersistedJson()) }
@@ -600,9 +766,9 @@ object VpnIpcServer {
                                             put("mode", preApplyMode)
                                         }
                                     }
-                                    runCatching { ConcordCore.patchConfigLocked(postPatch) }
+                                    runCatchingNonCancellation { ConcordCore.patchConfigLocked(postPatch) }
                                         .onFailure { Log.w(TAG, "Post-tailscale settings config.patch failed: ${it.message}") }
-                                    runCatching {
+                                    runCatchingNonCancellation {
                                         ConcordCore.generalConfig().optNullableString("mode")?.let { mode ->
                                             if (mode in VALID_TUNNEL_MODES) {
                                                 PrismeVpnService.updateMode(mode)
@@ -611,12 +777,26 @@ object VpnIpcServer {
                                     }
                                 }
                             } else if (updated.coreDiffersFrom(previous)) {
+                                val (activeAutoPort, savedBind) = synchronized(autoProvisionLock) {
+                                    autoProvisionedMixedPort to preAutoProvisionBindAddress
+                                }
+                                val (guardedPatch, clearAutoAfterCommit) = applyAutoProvisionedPortGuard(
+                                    patch = updated.toCorePatchJson(),
+                                    settings = updated,
+                                    activeAutoProvisionedPort = activeAutoPort,
+                                    savedBindAddress = savedBind,
+                                )
                                 try {
-                                    ConcordCore.patchConfigLocked(updated.toCorePatchJson())
+                                    ConcordCore.patchConfigLocked(guardedPatch)
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (t: Throwable) {
                                     Log.w(TAG, "Live settings config.patch failed: ${t.message}")
                                     runCatching { settingsStore.updateSettings(previous.toPersistedJson()) }
                                     throw t
+                                }
+                                if (clearAutoAfterCommit) {
+                                    resetAutoProvisionedPort()
                                 }
                             }
                         }
@@ -646,6 +826,9 @@ object VpnIpcServer {
                                         settings = settings,
                                         tailscaleAuthKey = settingsStore.readTailscaleAuthKey(),
                                     )
+                                    resetAutoProvisionedPort()
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (t: Throwable) {
                                     runCatching { settingsStore.setTailscaleAuthKey(previousKey) }
                                     throw t
@@ -655,8 +838,8 @@ object VpnIpcServer {
                                         put("mode", preApplyMode)
                                     }
                                 }
-                                runCatching { ConcordCore.patchConfigLocked(postPatch) }
-                                runCatching {
+                                runCatchingNonCancellation { ConcordCore.patchConfigLocked(postPatch) }
+                                runCatchingNonCancellation {
                                     ConcordCore.generalConfig().optNullableString("mode")?.let { mode ->
                                         if (mode in VALID_TUNNEL_MODES) {
                                             PrismeVpnService.updateMode(mode)
@@ -683,30 +866,42 @@ object VpnIpcServer {
                     val payload = params.optJSONObject("payload") ?: params
                     val settings = settingsStore.getSettings()
                     val apiKey = settingsStore.readAiApiKey()
+                    val failClosed = isVpnActiveOrTransitioning()
+                    val proxyEndpoint = resolveActiveLocalProxyEndpoint(settings)
                     AiCompanionClient.chat(
                         settings = settings,
                         apiKey = apiKey,
                         payload = payload,
-                        localHttpProxyPort = resolveActiveLocalProxyPort(settings),
+                        localHttpProxyPort = proxyEndpoint.port,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        localProxyBasicAuth = proxyEndpoint.basicAuthHeader,
                     )
                 }
                 "listAiModels" -> {
                     val settings = settingsStore.getSettings()
                     val apiKey = settingsStore.readAiApiKey()
+                    val failClosed = isVpnActiveOrTransitioning()
+                    val proxyEndpoint = resolveActiveLocalProxyEndpoint(settings)
                     AiCompanionClient.listModels(
                         settings = settings,
                         apiKey = apiKey,
-                        localHttpProxyPort = resolveActiveLocalProxyPort(settings),
+                        localHttpProxyPort = proxyEndpoint.port,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        localProxyBasicAuth = proxyEndpoint.basicAuthHeader,
                     )
                 }
                 "checkForUpdates" -> {
                     val currentVersion = params.optNullableString("currentVersion") ?: BuildConfig.VERSION_NAME
                     val githubRepo = params.optNullableString("githubRepo") ?: BuildConfig.GITHUB_REPO
                     val settings = settingsStore.getSettings()
+                    val failClosed = isVpnActiveOrTransitioning()
+                    val proxyEndpoint = resolveActiveLocalProxyEndpoint(settings)
                     GitHubReleaseChecker.checkLatestRelease(
                         currentVersion = currentVersion,
                         rawGithubRepo = githubRepo,
-                        localHttpProxyPort = resolveActiveLocalProxyPort(settings),
+                        localHttpProxyPort = proxyEndpoint.port,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        localProxyBasicAuth = proxyEndpoint.basicAuthHeader,
                     )
                 }
                 "applyCompose" -> {
@@ -718,6 +913,13 @@ object VpnIpcServer {
                     val activePair = profileStore.getActiveProfile()
                         ?: throw IllegalStateException("No active profile selected. Import a YAML profile first.")
                     val composePayload = params.optJSONObject("compose") ?: params
+                    val failClosed = isVpnActiveOrTransitioning()
+                    GeoDbSeeder.ensureGeoDatabasesForProfile(
+                        context = app,
+                        profileFile = activePair.second,
+                        failClosedWhenProxyUnavailable = failClosed,
+                        proxyResolver = { resolveActiveLocalProxyEndpoint(settingsStore.getSettings()) },
+                    )
                     ConcordCore.configMutex.withLock {
                         val settings = settingsStore.getSettings()
                         val result = ConcordCore.applyComposeLocked(
@@ -726,9 +928,16 @@ object VpnIpcServer {
                             settings = settings,
                             tailscaleAuthKey = settingsStore.readTailscaleAuthKey(),
                         )
-                        runCatching { ConcordCore.patchConfigLocked(settings.toCorePatchJson()) }
-                            .onFailure { Log.w(TAG, "Post-compose settings config.patch warning: ${it.message}") }
-                        runCatching {
+                        resetAutoProvisionedPort()
+                        val filteredPatch = filterCorePatchExcludingComposeKeys(
+                            basePatch = settings.toCorePatchJson(),
+                            composePayload = composePayload,
+                        )
+                        if (filteredPatch.length() > 0) {
+                            runCatchingNonCancellation { ConcordCore.patchConfigLocked(filteredPatch) }
+                                .onFailure { Log.w(TAG, "Post-compose settings config.patch warning: ${it.message}") }
+                        }
+                        runCatchingNonCancellation {
                             ConcordCore.generalConfig().optNullableString("mode")?.let { mode ->
                                 if (mode in VALID_TUNNEL_MODES) {
                                     PrismeVpnService.updateMode(mode)
@@ -747,7 +956,7 @@ object VpnIpcServer {
                     JSONObject().put("ok", true)
                 }
                 "reportPermissionDenied" -> {
-                    PrismeVpnService.reportPermissionDenied()
+                    PrismeVpnService.reportPermissionDenied(app)
                     JSONObject().put("ok", true)
                 }
                 "memoryPressure" -> {
@@ -760,9 +969,9 @@ object VpnIpcServer {
                     } else {
                         pressureMutex.withLock {
                             if (ConcordCore.isReady) {
-                                runCatching { ConcordCore.setPressure(level) }
+                                runCatchingNonCancellation { ConcordCore.setPressure(level) }
                                 if (release || level >= 2) {
-                                    runCatching { ConcordCore.releaseMemory() }
+                                    runCatchingNonCancellation { ConcordCore.releaseMemory() }
                                 }
                             }
                         }
@@ -779,6 +988,8 @@ object VpnIpcServer {
                 .put("id", id)
                 .put("ok", true)
                 .put("data", data)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             JSONObject()
                 .put("type", "ctlReply")
@@ -788,18 +999,648 @@ object VpnIpcServer {
         }
     }
 
-    private suspend fun resolveActiveLocalProxyPort(settings: VpnSettings): Int {
-        if (PrismeVpnService.stateFlow.value.state != VpnState.CONNECTED || !ConcordCore.isReady) {
-            return 0
+    internal fun resetAutoProvisionedPort() {
+        synchronized(autoProvisionLock) {
+            autoProvisionedMixedPort = 0
+            preAutoProvisionBindAddress = null
         }
-        val general = runCatching { ConcordCore.generalConfig() }.getOrNull()
-        val corePort = general?.optInt("mixedPort", 0)?.takeIf { it in 1..65535 }
-            ?: general?.optInt("port", 0)?.takeIf { it in 1..65535 }
-            ?: 0
-        return when {
-            corePort in 1..65535 -> corePort
-            settings.mixedPort in 1..65535 -> settings.mixedPort
-            else -> 0
+    }
+
+    internal fun isVpnActiveState(state: VpnState): Boolean {
+        return state == VpnState.CONNECTED || state == VpnState.STARTING || state == VpnState.STOPPING
+    }
+
+    private fun isVpnActiveOrTransitioning(): Boolean {
+        return isVpnActiveState(PrismeVpnService.stateFlow.value.state)
+    }
+
+    internal fun isLoopbackReachableBindAddress(general: JSONObject?): Boolean {
+        if (general == null) return false
+        val allowLan = general.optBoolean("allowLan", false)
+        if (!allowLan) return true
+        val bindAddress = general.optNullableString("bindAddress")?.trim().orEmpty()
+        return bindAddress.isEmpty() ||
+            bindAddress == "*" ||
+            bindAddress.equals("localhost", ignoreCase = true) ||
+            bindAddress == "127.0.0.1" ||
+            bindAddress == "0.0.0.0" ||
+            bindAddress == "::" ||
+            bindAddress == "[::]"
+    }
+
+    internal fun hasListenerFault(engineState: JSONObject?, serviceName: String): Boolean {
+        val faults = engineState?.optJSONArray("faults") ?: return false
+        for (i in 0 until faults.length()) {
+            val fault = faults.optJSONObject(i) ?: continue
+            if (fault.optNullableString("service").equals(serviceName, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun extractReachableLocalHttpPort(
+        general: JSONObject?,
+        engineState: JSONObject? = null,
+    ): Int {
+        if (!isLoopbackReachableBindAddress(general)) return 0
+        if (engineState != null) {
+            val state = engineState.optNullableString("state")
+            if (!state.isNullOrEmpty() && !state.equals("running", ignoreCase = true)) {
+                return 0
+            }
+        }
+        val safeGeneral = general ?: return 0
+        val mixedPort = safeGeneral.optInt("mixedPort", 0)
+        if (mixedPort in 1..65535 && !hasListenerFault(engineState, "mixed")) {
+            return mixedPort
+        }
+        val httpPort = safeGeneral.optInt("port", 0)
+        if (httpPort in 1..65535 && !hasListenerFault(engineState, "http")) {
+            return httpPort
+        }
+        return 0
+    }
+
+    internal fun isLoopbackCoveredBySkipAuth(skipAuthPrefixes: JSONArray?): Boolean {
+        if (skipAuthPrefixes == null || skipAuthPrefixes.length() == 0) return false
+        for (i in 0 until skipAuthPrefixes.length()) {
+            val raw = skipAuthPrefixes.optString(i, "").trim()
+            if (raw.isEmpty()) continue
+            val slashIdx = raw.indexOf('/')
+            val ipPart = if (slashIdx >= 0) raw.substring(0, slashIdx).trim() else raw
+            val prefixLen = if (slashIdx >= 0) {
+                raw.substring(slashIdx + 1).trim().toIntOrNull() ?: continue
+            } else {
+                32
+            }
+            if (prefixLen !in 0..32) continue
+            val ipBits = parseStrictIpv4ToLong(ipPart) ?: continue
+            val mask = if (prefixLen == 0) 0L else (0xFFFFFFFFL shl (32 - prefixLen)) and 0xFFFFFFFFL
+            if ((ipBits and mask) == (LOOPBACK_IPV4_INT and mask)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun parseStrictIpv4ToLong(text: String): Long? {
+        val parts = text.split('.')
+        if (parts.size != 4) return null
+        var acc = 0L
+        for (part in parts) {
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            if (part.length > 1 && part[0] == '0') return null
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            acc = (acc shl 8) or v.toLong()
+        }
+        return acc
+    }
+
+    internal fun requiresLoopbackProxyAuth(general: JSONObject?): Boolean {
+        if (general == null) return false
+        val authArr = general.optJSONArray("authentication") ?: return false
+        if (authArr.length() == 0) return false
+        return !isLoopbackCoveredBySkipAuth(general.optJSONArray("skipAuthPrefixes"))
+    }
+
+    /**
+     * Guards live `config.patch` payloads when an internal ephemeral `autoProvisionedMixedPort`
+     * is active:
+     * - If `settings.mixedPort == 0`, pins `bindAddress` to `127.0.0.1` so toggling `allowLan` or
+     *   updating unrelated core settings (`logLevel`, etc.) never exposes the ephemeral port to LAN.
+     * - If `settings.mixedPort > 0`, restores `savedBindAddress` (default `*`) and signals the
+     *   caller to clear `autoProvisionedMixedPort` once the patch commits.
+     */
+    internal fun applyAutoProvisionedPortGuard(
+        patch: JSONObject,
+        settings: VpnSettings,
+        activeAutoProvisionedPort: Int,
+        savedBindAddress: String?,
+    ): Pair<JSONObject, Boolean> {
+        val copy = JSONObject(patch.toString())
+        if (activeAutoProvisionedPort !in 1..65535) {
+            return copy to false
+        }
+        if (settings.mixedPort in 1..65535) {
+            copy.put("bindAddress", savedBindAddress?.ifBlank { "*" } ?: "*")
+            return copy to true
+        }
+        copy.put("bindAddress", "127.0.0.1")
+        return copy to false
+    }
+
+    private fun getOrCreateHostCredential(): Pair<String, String> {
+        hostCredentialPair?.let { return it }
+        synchronized(hostCredentialLock) {
+            hostCredentialPair?.let { return it }
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            val hex = StringBuilder(32)
+            for (b in bytes) {
+                hex.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+            }
+            val created = "prisme_host" to hex.toString()
+            hostCredentialPair = created
+            return created
+        }
+    }
+
+    internal fun formatBasicProxyAuthHeader(user: String, pass: String): String {
+        val encoded = Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
+        return "Basic $encoded"
+    }
+
+    private suspend fun ensureHostCredentialPatchedLocked(): String? {
+        val gen = ConcordCore.currentControlSessionGeneration
+        val existing = hostCredentialPair
+        if (installedHostCredentialGeneration == gen && existing != null) {
+            return formatBasicProxyAuthHeader(existing.first, existing.second)
+        }
+        val (user, pass) = getOrCreateHostCredential()
+        val ok = runCatchingNonCancellation {
+            ConcordCore.patchConfigLocked(JSONObject().put("hostCredential", "$user:$pass"))
+        }.isSuccess
+        return if (ok) {
+            installedHostCredentialGeneration = gen
+            formatBasicProxyAuthHeader(user, pass)
+        } else {
+            Log.w(TAG, "Failed to install Concord loopback hostCredential for authenticated proxy")
+            null
+        }
+    }
+
+    private fun allocateFreeLoopbackPort(): Int? {
+        return runCatching {
+            ServerSocket(0, 1, InetAddress.getByAddress(LOOPBACK_IPV4_BYTES)).use { sock ->
+                sock.reuseAddress = true
+                sock.localPort.takeIf { it in 1024..65535 }
+            }
+        }.getOrNull()
+    }
+
+    private fun probeLoopbackTcpPort(port: Int, timeoutMs: Int = LOOPBACK_TCP_PROBE_TIMEOUT_MS): Boolean {
+        if (port !in 1..65535) return false
+        return runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(InetAddress.getByAddress(LOOPBACK_IPV4_BYTES), port), timeoutMs)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    internal suspend fun resolveActiveLocalProxyPort(settings: VpnSettings): Int {
+        return resolveActiveLocalProxyEndpoint(settings).port
+    }
+
+    internal suspend fun resolveActiveLocalProxyEndpoint(settings: VpnSettings): LocalProxyEndpoint {
+        val state = PrismeVpnService.stateFlow.value.state
+        if (!isVpnActiveState(state) || !ConcordCore.isReady) {
+            return LocalProxyEndpoint()
+        }
+        val initialGeneral = runCatchingNonCancellation { ConcordCore.generalConfig() }.getOrNull()
+        val initialEngine = runCatchingNonCancellation { ConcordCore.engineStateSnapshot() }.getOrNull()
+        val existingPort = extractReachableLocalHttpPort(initialGeneral, initialEngine)
+        if (existingPort in 1..65535 && initialEngine != null && probeLoopbackTcpPort(existingPort)) {
+            if (requiresLoopbackProxyAuth(initialGeneral)) {
+                val authHeader = ConcordCore.configMutex.withLock {
+                    if (PrismeVpnService.stateFlow.value.state != VpnState.CONNECTED || !ConcordCore.isReady) {
+                        null
+                    } else {
+                        ensureHostCredentialPatchedLocked()
+                    }
+                } ?: return LocalProxyEndpoint()
+                return LocalProxyEndpoint(port = existingPort, basicAuthHeader = authHeader)
+            }
+            return LocalProxyEndpoint(port = existingPort, basicAuthHeader = null)
+        }
+        // During STARTING / STOPPING, do not mutate listeners; callers receive failClosed=true.
+        if (state != VpnState.CONNECTED) {
+            return LocalProxyEndpoint()
+        }
+
+        // VPN is CONNECTED with no healthy loopback-reachable HTTP/mixed listener:
+        // Auto-provision a loopback-bound (127.0.0.1) local mixed port via config.patch while
+        // preserving any custom non-loopback LAN bindAddress and verifying listener faults.
+        return ConcordCore.configMutex.withLock {
+            if (PrismeVpnService.stateFlow.value.state != VpnState.CONNECTED || !ConcordCore.isReady) {
+                return@withLock LocalProxyEndpoint()
+            }
+            val recheckGeneral = runCatchingNonCancellation { ConcordCore.generalConfig() }.getOrNull()
+                ?: return@withLock LocalProxyEndpoint()
+            val recheckEngine = runCatchingNonCancellation { ConcordCore.engineStateSnapshot() }.getOrNull()
+                ?: return@withLock LocalProxyEndpoint()
+
+            // Never clobber an explicit user LAN allowLan=true + custom non-loopback bindAddress.
+            if (!isLoopbackReachableBindAddress(recheckGeneral)) {
+                Log.w(
+                    TAG,
+                    "Refusing to override custom non-loopback bindAddress (${recheckGeneral.optNullableString("bindAddress")}) while allowLan=true",
+                )
+                return@withLock LocalProxyEndpoint()
+            }
+
+            val recheckPort = extractReachableLocalHttpPort(recheckGeneral, recheckEngine)
+            if (recheckPort in 1..65535 && probeLoopbackTcpPort(recheckPort)) {
+                if (requiresLoopbackProxyAuth(recheckGeneral)) {
+                    val authHeader = ensureHostCredentialPatchedLocked() ?: return@withLock LocalProxyEndpoint()
+                    return@withLock LocalProxyEndpoint(port = recheckPort, basicAuthHeader = authHeader)
+                }
+                return@withLock LocalProxyEndpoint(port = recheckPort, basicAuthHeader = null)
+            }
+
+            val needsAuth = requiresLoopbackProxyAuth(recheckGeneral)
+            val credPair = if (needsAuth) getOrCreateHostCredential() else null
+            val credLine = credPair?.let { "${it.first}:${it.second}" }
+            val authHeader = credPair?.let { formatBasicProxyAuthHeader(it.first, it.second) }
+            val origBindAddress = recheckGeneral.optNullableString("bindAddress")?.ifBlank { "*" } ?: "*"
+            val origMixedPort = recheckGeneral.optInt("mixedPort", 0)
+            val triedPorts = HashSet<Int>()
+            var mutatedListener = false
+
+            // Try user's explicit settings.mixedPort first if it isn't already the faulted port.
+            if (settings.mixedPort in 1024..65535 && settings.mixedPort != origMixedPort) {
+                val preferred = settings.mixedPort
+                triedPorts.add(preferred)
+                val patch = JSONObject().put("mixedPort", preferred)
+                if (credLine != null) {
+                    patch.put("hostCredential", credLine)
+                }
+                if (runCatchingNonCancellation { ConcordCore.patchConfigLocked(patch) }.isSuccess) {
+                    mutatedListener = true
+                    val verifiedGeneral = runCatchingNonCancellation { ConcordCore.generalConfig() }.getOrNull()
+                    val verifiedEngine = runCatchingNonCancellation { ConcordCore.engineStateSnapshot() }.getOrNull()
+                    if (extractReachableLocalHttpPort(verifiedGeneral, verifiedEngine) == preferred &&
+                        probeLoopbackTcpPort(preferred)
+                    ) {
+                        synchronized(autoProvisionLock) {
+                            autoProvisionedMixedPort = 0
+                            preAutoProvisionBindAddress = null
+                        }
+                        if (authHeader != null) {
+                            installedHostCredentialGeneration = ConcordCore.currentControlSessionGeneration
+                        }
+                        return@withLock LocalProxyEndpoint(port = preferred, basicAuthHeader = authHeader)
+                    }
+                }
+            }
+
+            // Allocate a fresh ephemeral loopback port inside each attempt to minimize TOCTOU races
+            // and verify both engine.state listener faults and live TCP loopback reachability.
+            for (attempt in 0 until LOOPBACK_PROXY_PROVISION_ATTEMPTS) {
+                val candidate = allocateFreeLoopbackPort() ?: continue
+                if (!triedPorts.add(candidate)) continue
+                val patch = JSONObject()
+                    .put("mixedPort", candidate)
+                    .put("bindAddress", "127.0.0.1")
+                if (credLine != null) {
+                    patch.put("hostCredential", credLine)
+                }
+                val patched = runCatchingNonCancellation { ConcordCore.patchConfigLocked(patch) }.isSuccess
+                if (!patched) continue
+                mutatedListener = true
+                val verifiedGeneral = runCatchingNonCancellation { ConcordCore.generalConfig() }.getOrNull()
+                val verifiedEngine = runCatchingNonCancellation { ConcordCore.engineStateSnapshot() }.getOrNull()
+                if (extractReachableLocalHttpPort(verifiedGeneral, verifiedEngine) == candidate &&
+                    probeLoopbackTcpPort(candidate)
+                ) {
+                    synchronized(autoProvisionLock) {
+                        if (autoProvisionedMixedPort == 0) {
+                            preAutoProvisionBindAddress = origBindAddress
+                        }
+                        autoProvisionedMixedPort = candidate
+                    }
+                    if (authHeader != null) {
+                        installedHostCredentialGeneration = ConcordCore.currentControlSessionGeneration
+                    }
+                    Log.i(TAG, "Auto-provisioned loopback-only local mixed proxy on 127.0.0.1:$candidate (attempt=${attempt + 1})")
+                    return@withLock LocalProxyEndpoint(port = candidate, basicAuthHeader = authHeader)
+                }
+                Log.w(TAG, "Auto-provisioned candidate port $candidate failed bind/probe verification (attempt=${attempt + 1})")
+            }
+
+            if (mutatedListener) {
+                runCatchingNonCancellation {
+                    ConcordCore.patchConfigLocked(
+                        JSONObject()
+                            .put("mixedPort", origMixedPort)
+                            .put("bindAddress", origBindAddress),
+                    )
+                }
+            }
+            LocalProxyEndpoint()
+        }
+    }
+
+    internal fun filterCorePatchExcludingComposeKeys(
+        basePatch: JSONObject,
+        composePayload: JSONObject,
+    ): JSONObject {
+        val filtered = JSONObject(basePatch.toString())
+        val patchArr = composePayload.optJSONArray("patch") ?: return filtered
+        for (i in 0 until patchArr.length()) {
+            val entry = patchArr.optJSONObject(i) ?: continue
+            val path = entry.optNullableString("path")?.trim().orEmpty()
+            if (path.isEmpty()) {
+                val rootObj = entry.optJSONObject("value") ?: continue
+                val keys = rootObj.keys()
+                while (keys.hasNext()) {
+                    val yamlKey = keys.next()
+                    COMPOSE_YAML_KEY_TO_PATCH_KEY[yamlKey]?.let { filtered.remove(it) }
+                }
+            } else if (path.startsWith("/")) {
+                val topKey = path.removePrefix("/").substringBefore("/")
+                COMPOSE_YAML_KEY_TO_PATCH_KEY[topKey]?.let { filtered.remove(it) }
+            }
+        }
+        return filtered
+    }
+
+    internal fun encodeBoundedFrame(
+        obj: JSONObject,
+        maxBytes: Int = VpnIpcProtocol.MAX_FRAME_BYTES,
+    ): String? {
+        val encoded = obj.toString()
+        if (encoded.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+            return encoded
+        }
+        runCatching {
+            Log.w(TAG, "IPC frame exceeded $maxBytes bytes; returning compact error frame without closing socket")
+        }
+        return when (obj.optNullableString("type")) {
+            "ctlReply" -> JSONObject()
+                .put("type", "ctlReply")
+                .put("id", obj.optLong("id", 0L))
+                .put("ok", false)
+                .put("error", "IPC response exceeds 20 MiB frame limit")
+                .toString()
+            "rpc" -> {
+                val payload = obj.optNullableString("payload").orEmpty()
+                val parsedId = extractTopLevelRpcResponseId(payload) ?: return null
+                val errResp = JSONObject()
+                    .put("jsonrpc", "2.0")
+                    .put("id", parsedId)
+                    .put(
+                        "error",
+                        JSONObject()
+                            .put("code", -32016)
+                            .put("message", "RPC response exceeds 20 MiB IPC frame limit")
+                            .put("data", JSONObject().put("kind", "payload_too_large")),
+                    )
+                JSONObject()
+                    .put("type", "rpc")
+                    .put("payload", errResp.toString())
+                    .toString()
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Strict single-pass depth-1 JSON scanner that extracts ONLY a top-level `"id"` (string or
+     * integer) when top-level `"method"` is absent. Nested objects/arrays (e.g., `$/event` arrays
+     * or large `result` payloads containing `"id"` fields) are skipped without allocations so an
+     * oversized stream notification or nested item can never synthesize an error for another RPC.
+     */
+    internal fun extractTopLevelRpcResponseId(payload: String): Any? {
+        val len = payload.length
+        var i = skipJsonWhitespace(payload, 0)
+        if (i >= len || payload[i] != '{') return null
+        i++ // consume '{'
+
+        var topLevelId: Any? = null
+        while (true) {
+            i = skipJsonWhitespace(payload, i)
+            if (i >= len) return null
+            if (payload[i] == '}') {
+                return topLevelId
+            }
+            if (payload[i] != '"') return null
+            val (key, afterKey) = parseJsonStringToken(payload, i, maxChars = 64) ?: return null
+            i = skipJsonWhitespace(payload, afterKey)
+            if (i >= len || payload[i] != ':') return null
+            i = skipJsonWhitespace(payload, i + 1)
+            if (i >= len) return null
+
+            when (key) {
+                "method" -> {
+                    // Any JSON-RPC frame carrying a top-level "method" is a notification or
+                    // request (such as $/event), never an RPC response.
+                    return null
+                }
+                "id" -> {
+                    val ch = payload[i]
+                    if (ch == '"') {
+                        val (strId, afterVal) = parseJsonStringToken(payload, i, maxChars = MAX_RPC_STRING_ID_CHARS)
+                            ?: return null
+                        topLevelId = strId
+                        i = afterVal
+                    } else if (ch == '-' || ch in '0'..'9') {
+                        val start = i
+                        if (ch == '-') i++
+                        while (i < len && payload[i] in '0'..'9') i++
+                        // Reject non-integer JSON numbers (fractional/exponent) as RPC IDs.
+                        if (i < len && (payload[i] == '.' || payload[i] == 'e' || payload[i] == 'E')) {
+                            i = skipJsonPrimitiveTail(payload, i)
+                            topLevelId = null
+                        } else {
+                            topLevelId = payload.substring(start, i).toLongOrNull()
+                        }
+                    } else {
+                        i = skipJsonValue(payload, i)
+                        if (i < 0) return null
+                        topLevelId = null
+                    }
+                }
+                else -> {
+                    i = skipJsonValue(payload, i)
+                    if (i < 0) return null
+                }
+            }
+
+            i = skipJsonWhitespace(payload, i)
+            if (i >= len) return null
+            when (payload[i]) {
+                ',' -> i++
+                '}' -> return topLevelId
+                else -> return null
+            }
+        }
+    }
+
+    private fun skipJsonWhitespace(s: String, start: Int): Int {
+        var i = start
+        val len = s.length
+        while (i < len) {
+            when (s[i]) {
+                ' ', '\t', '\r', '\n' -> i++
+                else -> return i
+            }
+        }
+        return i
+    }
+
+    private fun parseJsonStringToken(s: String, start: Int, maxChars: Int): Pair<String, Int>? {
+        val len = s.length
+        if (start >= len || s[start] != '"') return null
+        val sb = StringBuilder()
+        var i = start + 1
+        while (i < len) {
+            val ch = s[i]
+            if (ch == '"') {
+                return sb.toString() to (i + 1)
+            }
+            if (sb.length >= maxChars) return null
+            if (ch == '\\') {
+                if (i + 1 >= len) return null
+                val esc = s[i + 1]
+                when (esc) {
+                    '"', '\\', '/' -> {
+                        sb.append(esc)
+                        i += 2
+                    }
+                    'b' -> {
+                        sb.append('\b')
+                        i += 2
+                    }
+                    'f' -> {
+                        sb.append('\u000C')
+                        i += 2
+                    }
+                    'n' -> {
+                        sb.append('\n')
+                        i += 2
+                    }
+                    'r' -> {
+                        sb.append('\r')
+                        i += 2
+                    }
+                    't' -> {
+                        sb.append('\t')
+                        i += 2
+                    }
+                    'u' -> {
+                        if (i + 5 >= len) return null
+                        val code = s.substring(i + 2, i + 6).toIntOrNull(16) ?: return null
+                        sb.append(Char(code))
+                        i += 6
+                    }
+                    else -> return null
+                }
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return null
+    }
+
+    private fun skipJsonString(s: String, start: Int): Int {
+        val len = s.length
+        var i = start + 1
+        while (i < len) {
+            val ch = s[i]
+            if (ch == '"') return i + 1
+            if (ch == '\\') {
+                i += 2
+            } else {
+                i++
+            }
+        }
+        return -1
+    }
+
+    private fun skipJsonPrimitiveTail(s: String, start: Int): Int {
+        val len = s.length
+        var i = start
+        while (i < len) {
+            when (s[i]) {
+                ',', '}', ']', ' ', '\t', '\r', '\n' -> return i
+                else -> i++
+            }
+        }
+        return i
+    }
+
+    private fun skipJsonValue(s: String, start: Int): Int {
+        val len = s.length
+        if (start >= len) return -1
+        return when (s[start]) {
+            '"' -> skipJsonString(s, start)
+            '{', '[' -> {
+                var depth = 1
+                var i = start + 1
+                while (i < len && depth > 0) {
+                    when (s[i]) {
+                        '"' -> {
+                            i = skipJsonString(s, i)
+                            if (i < 0) return -1
+                        }
+                        '{', '[' -> {
+                            depth++
+                            i++
+                        }
+                        '}', ']' -> {
+                            depth--
+                            i++
+                        }
+                        else -> i++
+                    }
+                }
+                if (depth == 0) i else -1
+            }
+            else -> skipJsonPrimitiveTail(s, start)
+        }
+    }
+
+    private fun notifyOrSyncActiveProfile(app: PrismeApp) {
+        val state = PrismeVpnService.stateFlow.value.state
+        if (state == VpnState.CONNECTED || state == VpnState.STARTING) {
+            PrismeVpnService.notifyActiveProfileChanged(app)
+        } else {
+            syncActiveProfileWhenIdleAsync(app)
+        }
+    }
+
+    private fun syncActiveProfileWhenIdleAsync(app: PrismeApp) {
+        if (!ConcordCore.isReady) return
+        val seq = idleSyncSeq.incrementAndGet()
+        serverScope.launch {
+            runCatchingNonCancellation {
+                val state = PrismeVpnService.stateFlow.value.state
+                if (isVpnActiveState(state) || !ConcordCore.isReady) {
+                    return@runCatchingNonCancellation
+                }
+                val activePair = app.profileStore.getActiveProfile()
+                if (activePair != null) {
+                    GeoDbSeeder.ensureGeoDatabasesForProfile(app, activePair.second)
+                }
+                if (idleSyncSeq.get() != seq) return@runCatchingNonCancellation
+                ConcordCore.configMutex.withLock {
+                    val stateNow = PrismeVpnService.stateFlow.value.state
+                    if (isVpnActiveState(stateNow) || !ConcordCore.isReady) {
+                        return@withLock
+                    }
+                    if (idleSyncSeq.get() != seq) return@withLock
+                    val latestActive = app.profileStore.getActiveProfile()
+                    if (latestActive == null) {
+                        ConcordCore.applyEmptyFallbackLocked("No active profile")
+                        resetAutoProvisionedPort()
+                        return@withLock
+                    }
+                    val settings = app.vpnSettingsStore.getSettings()
+                    ConcordCore.applyProfileForSettingsLocked(
+                        profilePath = latestActive.second.absolutePath,
+                        settings = settings,
+                        tailscaleAuthKey = app.vpnSettingsStore.readTailscaleAuthKey(),
+                    )
+                    resetAutoProvisionedPort()
+                    runCatchingNonCancellation { ConcordCore.patchConfigLocked(settings.toCorePatchJson()) }
+                }
+            }.onFailure {
+                Log.w(TAG, "Idle active profile sync warning: ${it.message}")
+            }
         }
     }
 
@@ -827,8 +1668,8 @@ object VpnIpcServer {
         serverScope.launch {
             pressureMutex.withLock {
                 if (activeClients.get() > 0 || !ConcordCore.isReady) return@withLock
-                runCatching { ConcordCore.setPressure(1) }
-                runCatching { ConcordCore.releaseMemory() }
+                runCatchingNonCancellation { ConcordCore.setPressure(1) }
+                runCatchingNonCancellation { ConcordCore.releaseMemory() }
             }
         }
     }

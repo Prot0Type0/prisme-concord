@@ -3,10 +3,13 @@ import {
   ConcordRpcClient,
   extractDelaysFromHistory,
   extractDelaysWithTimestamps,
+  isIpcConnectingError,
+  isPublicHttpUrl,
   sanitizeVpnSettingsForExport,
   sanitizeVpnSettingsPatch,
   validateAiBaseUrl,
   validateExternalUrl,
+  validateVpnSettingsPatch,
 } from '../concord-rpc'
 import { DEFAULT_VPN_SETTINGS } from '../demo-engine'
 
@@ -189,8 +192,8 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
   it('enforces strict GitHub HTTPS whitelist in openExternalUrl and exposes getAppMeta defaults', () => {
     const client = new ConcordRpcClient()
     const meta = client.getAppMeta()
-    expect(meta.versionName).toBe('0.2.10')
-    expect(meta.versionCode).toBe(11)
+    expect(meta.versionName).toBe('0.3.0')
+    expect(meta.versionCode).toBe(12)
     expect(meta.githubRepo).toBe('Prot0Type0/prisme-concord')
 
     expect(client.openExternalUrl('https://github.com/Prot0Type0/prisme-concord').ok).toBe(true)
@@ -723,5 +726,324 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
       w.clearTimeout = prevClearTimeout
       vi.useRealTimers()
     }
+  })
+
+  it('enforces Android-parity validateAiBaseUrl rules and validates testConcurrency=32 & mixedPort', () => {
+    // Allowed endpoints
+    expect(validateAiBaseUrl('').ok).toBe(true)
+    expect(validateAiBaseUrl('https://api.openai.com/v1').ok).toBe(true)
+    expect(validateAiBaseUrl('http://127.0.0.1:11434/v1').ok).toBe(true)
+    expect(validateAiBaseUrl('http://localhost:11434/v1').ok).toBe(true)
+    expect(validateAiBaseUrl('https://127.0.0.1:8443/v1').ok).toBe(true)
+    expect(validateAiBaseUrl('https://[2606:4700:4700::1111]/v1').ok).toBe(true)
+
+    // Blocked: IPv6 Zone ID, query/fragment, RFC1918, CGNAT, ULA, ::1, .local/.ts.net, non-standard IPv4, Teredo/Doc/Bench
+    expect(validateAiBaseUrl('https://[::1%250]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[fe80::1%eth0]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://api.openai.com/v1?key=abc').ok).toBe(false)
+    expect(validateAiBaseUrl('https://api.openai.com/v1#frag').ok).toBe(false)
+    expect(validateAiBaseUrl('https://10.0.0.1/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://172.16.0.5/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://192.168.1.1/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://100.64.0.10/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[fd00::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[fc00::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('http://[::1]:11434/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://printer.local/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://node.tailnet.ts.net/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('http://127.1:11434/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://0x7f000001/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[2001:db8::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[2001:2::1]/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('https://[2001:0::1]/v1').ok).toBe(false)
+    // Port 0 rejection (Android AiCompanionClient port !in 1..65535 parity)
+    expect(validateAiBaseUrl('https://api.openai.com:0/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('http://127.0.0.1:0/v1').ok).toBe(false)
+    expect(validateAiBaseUrl('http://localhost:00/v1').ok).toBe(false)
+
+    // testConcurrency upper bound aligned to 32 (matching Android VpnSettingsStore & slider)
+    expect(sanitizeVpnSettingsPatch({ testConcurrency: 32 })).toEqual({ testConcurrency: 32 })
+    expect(sanitizeVpnSettingsPatch({ testConcurrency: 99 })).toEqual({ testConcurrency: 32 })
+
+    // validateVpnSettingsPatch rejects privileged / out-of-range mixedPort and empty patches
+    expect(validateVpnSettingsPatch({ mixedPort: 0 })).toEqual({ ok: true, patch: { mixedPort: 0 } })
+    expect(validateVpnSettingsPatch({ mixedPort: 7890 })).toEqual({
+      ok: true,
+      patch: { mixedPort: 7890 },
+    })
+    expect(validateVpnSettingsPatch({ mixedPort: 808 }).ok).toBe(false)
+    expect(validateVpnSettingsPatch({ mixedPort: 1023 }).ok).toBe(false)
+    expect(validateVpnSettingsPatch({ mixedPort: 70000 }).ok).toBe(false)
+    expect(validateVpnSettingsPatch({}).ok).toBe(false)
+
+    // Demo mode updateVpnSettings returns ok: false on invalid mixedPort / empty patch
+    const w = (globalThis as unknown as { window: Window }).window
+    w.PrismeConcordBridge = undefined
+    const demoClient = new ConcordRpcClient()
+    expect(demoClient.updateVpnSettings({ mixedPort: 808 }).ok).toBe(false)
+    expect(demoClient.updateVpnSettings({}).ok).toBe(false)
+    expect(demoClient.updateVpnSettings({ testConcurrency: 32 }).settings?.testConcurrency).toBe(32)
+  })
+
+  it('clears pendingReconnectBeforeListener on getBridgeInfo, diffs __prismeInsets, aborts probes with $/cancel, and fires runDelayBatch watchdog', async () => {
+    const w = (globalThis as unknown as { window: Window }).window
+    const origDocument = (globalThis as Record<string, unknown>).document
+    const styleStore = new Map<string, string>()
+    const setPropertySpy = vi.fn((k: string, v: string) => {
+      styleStore.set(k, v)
+    })
+    ;(globalThis as Record<string, unknown>).document = {
+      documentElement: {
+        style: {
+          getPropertyValue: (k: string) => styleStore.get(k) ?? '',
+          setProperty: setPropertySpy,
+        },
+      },
+    }
+
+    try {
+      w.PrismeConcordBridge = {
+        ...w.PrismeConcordBridge,
+        getBridgeInfo: () =>
+          JSON.stringify({
+            platform: 'android',
+            version: '0.3.0',
+            rpcReady: true,
+            vpnState: 'OFF',
+            ipcGeneration: 3,
+            safeTop: 28,
+            safeBottom: 16,
+          }),
+      }
+      const client = new ConcordRpcClient()
+
+      // 1. Pre-listener reconnect followed by getBridgeInfo ingesting same generation clears pending flag
+      w.__prismeIpcReconnected?.(JSON.stringify({ ready: true, reconnected: true, generation: 3 }))
+      client.getBridgeInfo()
+      const reconnectSpy = vi.fn()
+      const off = client.onIpcReconnected(reconnectSpy)
+      await Promise.resolve()
+      expect(reconnectSpy).not.toHaveBeenCalled()
+      off()
+
+      // 2. __prismeInsets skips redundant writes when values did not change
+      setPropertySpy.mockClear()
+      w.__prismeInsets?.(28, 16)
+      expect(setPropertySpy).not.toHaveBeenCalled()
+      w.__prismeInsets?.(32, 16)
+      expect(setPropertySpy).toHaveBeenCalledTimes(1)
+      expect(setPropertySpy).toHaveBeenCalledWith('--safe-top', '32px')
+
+      // 3. probeOutboundIp and probeServices emit $/cancel when AbortSignal aborts
+      const ipAc = new AbortController()
+      const ipPromise = client.probeOutboundIp('JP-01', null, { signal: ipAc.signal })
+      const ipFrame = sentFrames.at(-1)!
+      expect(ipFrame.method).toBe('probe.outboundIp')
+      ipAc.abort()
+      await expect(ipPromise).rejects.toThrow(/cancelled/i)
+      expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: ipFrame.id } })
+
+      const svcAc = new AbortController()
+      const svcPromise = client.probeServices('JP-01', [], { signal: svcAc.signal })
+      const svcFrame = sentFrames.at(-1)!
+      expect(svcFrame.method).toBe('probe.services')
+      svcAc.abort()
+      await expect(svcPromise).rejects.toThrow(/cancelled/i)
+      expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: svcFrame.id } })
+
+      // 4. runDelayBatch inactivity watchdog resets on each event and cancels + calls onError on hang
+      vi.useFakeTimers()
+      const prevSetTimeout = w.setTimeout
+      const prevClearTimeout = w.clearTimeout
+      w.setTimeout = globalThis.setTimeout.bind(globalThis)
+      w.clearTimeout = globalThis.clearTimeout.bind(globalThis)
+      try {
+        const results: string[] = []
+        const onDone = vi.fn()
+        const onError = vi.fn()
+        client.runDelayBatch(['JP-01', 'SG-01'], (r) => results.push(r.name), onDone, '', 5000, 6, null, onError)
+        const batchFrame = sentFrames.at(-1)!
+        expect(batchFrame.method).toBe('delay.run')
+        w.__prismeRpcMessage?.(
+          JSON.stringify({ jsonrpc: '2.0', id: batchFrame.id, result: { sub: 91, snapshot: {} } })
+        )
+        // Advance 15s (under 20s watchdog floor), then receive an event which extends watchdog
+        await vi.advanceTimersByTimeAsync(15_000)
+        w.__prismeRpcMessage?.(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: '$/event',
+            params: { sub: 91, data: [{ type: 'result', name: 'JP-01', url: '', value: 42 }] },
+          })
+        )
+        expect(results).toEqual(['JP-01'])
+        await vi.advanceTimersByTimeAsync(15_000)
+        expect(onError).not.toHaveBeenCalled()
+        // Exceed 20s of silence after last event -> watchdog cancels stream and invokes onError
+        await vi.advanceTimersByTimeAsync(5_500)
+        expect(onError).toHaveBeenCalledTimes(1)
+        expect(onDone).not.toHaveBeenCalled()
+        expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: batchFrame.id } })
+      } finally {
+        w.setTimeout = prevSetTimeout
+        w.clearTimeout = prevClearTimeout
+        vi.useRealTimers()
+      }
+    } finally {
+      ;(globalThis as Record<string, unknown>).document = origDocument
+    }
+  })
+
+  it('supports Deep Link, OpenTab, BackHandler, and preserves cached state on ipc_connecting', async () => {
+    const w = (globalThis as unknown as { window: Window }).window
+    let bridgeConnecting = false
+    w.PrismeConcordBridge = {
+      ...w.PrismeConcordBridge,
+      consumePendingDeepLink: () =>
+        JSON.stringify({ url: 'https://sub.example.com/a.yaml', name: 'Sub A' }),
+      consumePendingOpenTab: () => 'profiles',
+      getVpnSettings: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify({ ...DEFAULT_VPN_SETTINGS, mtu: 1420 }),
+      listProfiles: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify({
+              activeId: 'p1',
+              profiles: [{ id: 'p1', name: 'Saved Profile', updatedAt: 1, sizeBytes: 100 }],
+            }),
+      getBypassPackages: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify(['com.example.app']),
+      sendRpc: () => JSON.stringify({ code: 'ipc_connecting', message: 'IPC connecting' }),
+    }
+
+    const client = new ConcordRpcClient()
+
+    // Pending pull from native bridge
+    expect(client.consumePendingDeepLink()).toEqual({
+      url: 'https://sub.example.com/a.yaml',
+      name: 'Sub A',
+    })
+    expect(client.consumePendingOpenTab()).toBe('profiles')
+
+    // Live push events via window hooks
+    const receivedLinks: Array<{ url: string; name?: string }> = []
+    const receivedTabs: string[] = []
+    const offLink = client.onDeepLink((p) => receivedLinks.push(p))
+    const offTab = client.onOpenTab((tab) => receivedTabs.push(tab))
+    w.__prismeDeepLink?.(JSON.stringify({ url: 'https://sub.example.com/b.yaml' }))
+    w.__prismeOpenTab?.('proxies')
+    w.__prismeOpenTab?.('invalid_tab')
+    expect(receivedLinks).toEqual([{ url: 'https://sub.example.com/b.yaml', name: undefined }])
+    expect(receivedTabs).toEqual(['proxies'])
+    offLink()
+    offTab()
+
+    // Back handler registration & cleanup
+    expect(w.__prismeHandleBack?.()).toBe(false)
+    const offBack = client.setBackHandler(() => true)
+    expect(w.__prismeHandleBack?.()).toBe(true)
+    offBack()
+    expect(w.__prismeHandleBack?.()).toBe(false)
+
+    // Populate caches, then simulate transient ipc_connecting -> caches remain intact
+    expect(client.getVpnSettings().mtu).toBe(1420)
+    expect(client.listProfiles().profiles).toHaveLength(1)
+    expect(client.getBypassPackages()).toEqual(['com.example.app'])
+    bridgeConnecting = true
+    expect(client.getVpnSettings().mtu).toBe(1420)
+    expect(client.listProfiles().profiles).toHaveLength(1)
+    expect(client.getBypassPackages()).toEqual(['com.example.app'])
+
+    // Structured ipc_connecting RPC error tagging
+    const rpcErr = await client.getRules().catch((e: unknown) => e)
+    expect(isIpcConnectingError(rpcErr)).toBe(true)
+  })
+
+  it('validates public HTTP(S) URLs strictly, prefers native readClipboardText, and updates/invalidates fallback caches on mutation', async () => {
+    // 1. isPublicHttpUrl allow & deny cases (Android VpnSettingsStore parity)
+    expect(isPublicHttpUrl('https://www.gstatic.com/generate_204')).toBe(true)
+    expect(isPublicHttpUrl('http://cp.cloudflare.com/generate_204')).toBe(true)
+    expect(isPublicHttpUrl('https://1.1.1.1/generate_204')).toBe(true)
+
+    expect(isPublicHttpUrl('')).toBe(false)
+    expect(isPublicHttpUrl('http://100.64.0.1/generate_204')).toBe(false)
+    expect(isPublicHttpUrl('https://100.127.255.254/204')).toBe(false)
+    expect(isPublicHttpUrl('http://127.1/generate_204')).toBe(false)
+    expect(isPublicHttpUrl('http://127.0.0.1/204')).toBe(false)
+    expect(isPublicHttpUrl('http://localhost/204')).toBe(false)
+    expect(isPublicHttpUrl('http://printer.local/204')).toBe(false)
+    expect(isPublicHttpUrl('https://node.tailnet.ts.net/204')).toBe(false)
+    expect(isPublicHttpUrl('http://169.254.169.254/latest')).toBe(false)
+    expect(isPublicHttpUrl('http://192.168.1.1/204')).toBe(false)
+    expect(isPublicHttpUrl('http://[::1]/204')).toBe(false)
+    expect(isPublicHttpUrl('http://[fd00::1]/204')).toBe(false)
+    expect(isPublicHttpUrl('http://[::ffff:127.0.0.1]/204')).toBe(false)
+    expect(isPublicHttpUrl('https://user:pass@example.com/204')).toBe(false)
+    expect(isPublicHttpUrl('https://example.com/204#frag')).toBe(false)
+    expect(isPublicHttpUrl('ftp://example.com/204')).toBe(false)
+    // Port 0 rejection (Android VpnSettingsStore port !in 1..65535 parity)
+    expect(isPublicHttpUrl('http://example.com:0/204')).toBe(false)
+    expect(isPublicHttpUrl('https://www.gstatic.com:0/generate_204')).toBe(false)
+    expect(isPublicHttpUrl('https://www.gstatic.com:000/generate_204')).toBe(false)
+
+    // 2. Native readClipboardText priority & non-native fallback
+    const w = (globalThis as unknown as { window: Window }).window
+    let bridgeConnecting = false
+    w.PrismeConcordBridge = {
+      ...w.PrismeConcordBridge,
+      readClipboardText: () => 'https://sub.example.com/from-native.yaml',
+      getVpnSettings: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify({ ...DEFAULT_VPN_SETTINGS, mtu: 1500 }),
+      updateVpnSettings: (partialJson: string) => {
+        const parsed = JSON.parse(partialJson) as Partial<typeof DEFAULT_VPN_SETTINGS>
+        return JSON.stringify({
+          ok: true,
+          settings: { ...DEFAULT_VPN_SETTINGS, ...parsed },
+          restartRequired: false,
+        })
+      },
+      getBypassPackages: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify(['com.alpha.app']),
+      setBypassPackages: () => JSON.stringify({ ok: true, restartRequired: false }),
+      listProfiles: () =>
+        bridgeConnecting
+          ? JSON.stringify({ error: 'ipc_connecting' })
+          : JSON.stringify({
+              activeId: 'p1',
+              profiles: [{ id: 'p1', name: 'Old Profile', updatedAt: 1, sizeBytes: 100 }],
+            }),
+      deleteProfile: () => JSON.stringify({ ok: true }),
+    }
+    const client = new ConcordRpcClient()
+    expect(await client.readClipboardText()).toBe('https://sub.example.com/from-native.yaml')
+
+    // 3. Fallback caches update on mutation and invalidate on profile deletion
+    expect(client.getVpnSettings().mtu).toBe(1500)
+    expect(client.getBypassPackages()).toEqual(['com.alpha.app'])
+    expect(client.listProfiles().profiles).toHaveLength(1)
+
+    expect(client.updateVpnSettings({ mtu: 1400 }).ok).toBe(true)
+    expect((await client.setAiApiKey('sk-test-secret-123456')).ok).toBe(true)
+    expect((await client.setTailscaleAuthKey('tskey-auth-123456')).ok).toBe(true)
+    expect(client.setBypassPackages([]).ok).toBe(true)
+    expect(client.deleteProfile('p1').ok).toBe(true)
+
+    // Now simulate transient ipc_connecting -> updated caches survive & deleted profile does NOT resurrect
+    bridgeConnecting = true
+    const cachedSettings = client.getVpnSettings()
+    expect(cachedSettings.mtu).toBe(1400)
+    expect(cachedSettings.aiHasApiKey).toBe(true)
+    expect(cachedSettings.tailscaleHasAuthKey).toBe(true)
+    expect(client.getBypassPackages()).toEqual([])
+    expect(client.listProfiles().profiles).toEqual([])
   })
 })

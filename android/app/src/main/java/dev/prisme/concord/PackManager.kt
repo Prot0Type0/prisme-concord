@@ -7,7 +7,9 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 /**
@@ -15,8 +17,12 @@ import java.util.zip.ZipInputStream
  *
  * Security invariants:
  * - Strict Zip-Slip rejection (absolute paths, `..`, backslashes, NUL bytes, symlink/canonical check).
- * - Strict byte-counted decompression limits (guards against zip bombs regardless of forged ZipEntry.size).
- * - All relative paths in `pack.json` are verified to stay within the pack root.
+ * - Strict byte-counted decompression limits (guards against zip bombs regardless of forged ZipEntry.size),
+ *   including a 1 MiB ceiling on every `.json` entry (referenced or unreferenced).
+ * - Rejects duplicate ZIP entries and verifies every referenced file in `pack.json` and Live2D
+ *   sub-manifests actually exists inside the extracted pack root.
+ * - Automatically cleans orphan `.stage_*` directories and rolls back interrupted `.bak_*`
+ *   replacements on startup and pack listing.
  */
 class PackManager internal constructor(
     val packsRootDir: File,
@@ -31,19 +37,26 @@ class PackManager internal constructor(
         openContentInput = { uri -> context.applicationContext.contentResolver.openInputStream(uri) },
     )
 
+    private val lock = Any()
+    private val activeImports = AtomicInteger(0)
+
     init {
         packsRootDir.mkdirs()
+        synchronized(lock) {
+            reconcileOrphanDirectoriesLocked()
+        }
     }
-
-    private val lock = Any()
 
     companion object {
         private const val MAX_PACK_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L // 64 MiB
         private const val MAX_SINGLE_FILE_BYTES = 16L * 1024L * 1024L       // 16 MiB
         private const val MAX_MANIFEST_BYTES = 1L * 1024L * 1024L           // 1 MiB
         private const val MAX_ENTRY_COUNT = 160
-        private const val MAX_RAW_ZIP_ENTRIES = 512
+        private const val MAX_RAW_ZIP_ENTRIES = 600
         private const val MAX_PERSONA_HINT_CHARS = 400
+        private const val STAGE_PREFIX = ".stage_"
+        private const val BACKUP_PREFIX = ".bak_"
+        private const val CACHE_STAGE_PREFIX = "pack_stage_"
         private val SAFE_PACK_ID = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
         private val SAFE_ACCENT_HEX = Regex("^#[0-9a-fA-F]{6}$")
         private val ALLOWED_EXTENSIONS = setOf("json", "webp", "png", "jpg", "jpeg", "avif", "svg")
@@ -63,15 +76,109 @@ class PackManager internal constructor(
     private fun writeStateLocked(state: JSONObject) {
         val parent = stateFile.parentFile ?: packsRootDir
         parent.mkdirs()
-        val tmp = File(parent, "packs_state.json.tmp")
-        tmp.writeText(state.toString(2), Charsets.UTF_8)
-        if (!tmp.renameTo(stateFile)) {
-            stateFile.writeText(state.toString(2), Charsets.UTF_8)
-            tmp.delete()
+        val tmp = File(parent, ".packs_state.json.${UUID.randomUUID()}.tmp")
+        val encoded = state.toString(2)
+        try {
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(stateFile)) {
+                tmp.copyTo(stateFile, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
+    /**
+     * Cleans interrupted `.stage_*` directories and restores or discards crash-interrupted `.bak_*`
+     * backups inside [packsRootDir]. Must be called under [lock], where no swap is in progress.
+     */
+    private fun reconcileOrphanDirectoriesLocked() {
+        packsRootDir.mkdirs()
+        val canonicalPacksPrefix = runCatching { packsRootDir.canonicalPath + File.separator }
+            .getOrNull() ?: return
+
+        val entries = (packsRootDir.listFiles() ?: emptyArray())
+            .sortedWith(
+                compareByDescending<File> { it.lastModified() }
+                    .thenByDescending { it.name },
+            )
+        for (entry in entries) {
+            val name = entry.name
+            if (name.startsWith(STAGE_PREFIX)) {
+                runCatching { entry.deleteRecursively() }
+                continue
+            }
+            if (!name.startsWith(BACKUP_PREFIX)) {
+                continue
+            }
+            if (!entry.isDirectory) {
+                runCatching { entry.delete() }
+                continue
+            }
+            val manifestFile = File(entry, "pack.json")
+            val restoredPackId = if (manifestFile.isFile && manifestFile.length() <= MAX_MANIFEST_BYTES) {
+                runCatching {
+                    val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+                    val id = manifest.optNullableString("id")?.trim().orEmpty()
+                    if (manifest.optInt("schemaVersion", -1) == 1 && SAFE_PACK_ID.matches(id)) id else null
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            if (restoredPackId == null) {
+                runCatching { entry.deleteRecursively() }
+                continue
+            }
+
+            val targetDir = File(packsRootDir, restoredPackId)
+            val targetCanonicalOk = runCatching {
+                targetDir.canonicalPath.startsWith(canonicalPacksPrefix)
+            }.getOrDefault(false)
+            if (!targetCanonicalOk) {
+                runCatching { entry.deleteRecursively() }
+                continue
+            }
+
+            val targetManifest = File(targetDir, "pack.json")
+            val targetHasValidPack = targetDir.isDirectory &&
+                targetManifest.isFile &&
+                targetManifest.length() <= MAX_MANIFEST_BYTES &&
+                runCatching {
+                    JSONObject(targetManifest.readText(Charsets.UTF_8)).optInt("schemaVersion", -1) == 1
+                }.getOrDefault(false)
+
+            if (targetHasValidPack) {
+                // Swap already committed cleanly before process exit; discard stale backup.
+                runCatching { entry.deleteRecursively() }
+            } else {
+                // Swap crashed mid-flight after moving previous pack to .bak_*; roll back cleanly.
+                if (targetDir.exists()) {
+                    runCatching { targetDir.deleteRecursively() }
+                }
+                val moved = runCatching { entry.renameTo(targetDir) }.getOrDefault(false)
+                if (!moved) {
+                    runCatching {
+                        entry.copyRecursively(targetDir, overwrite = true)
+                        entry.deleteRecursively()
+                    }
+                }
+            }
+        }
+
+        if (activeImports.get() == 0 && cacheRootDir.isDirectory) {
+            runCatching {
+                cacheRootDir.listFiles { f -> f.name.startsWith(CACHE_STAGE_PREFIX) }?.forEach { stale ->
+                    runCatching { stale.deleteRecursively() }
+                }
+            }
         }
     }
 
     fun listPacksJson(): JSONObject = synchronized(lock) {
+        reconcileOrphanDirectoriesLocked()
         val state = readStateLocked()
         var activeId = state.optNullableString("activePackId")
         val packsArray = JSONArray()
@@ -107,6 +214,7 @@ class PackManager internal constructor(
     }
 
     fun setActivePack(packId: String?): Boolean = synchronized(lock) {
+        reconcileOrphanDirectoriesLocked()
         val clean = packId?.trim()?.ifEmpty { null }
         if (clean != null) {
             if (!SAFE_PACK_ID.matches(clean)) {
@@ -124,6 +232,7 @@ class PackManager internal constructor(
     }
 
     fun deletePack(packId: String): Boolean = synchronized(lock) {
+        reconcileOrphanDirectoriesLocked()
         if (!SAFE_PACK_ID.matches(packId)) return false
         val target = File(packsRootDir, packId)
         val canonicalRoot = packsRootDir.canonicalPath + File.separator
@@ -146,12 +255,14 @@ class PackManager internal constructor(
     }
 
     internal fun importPackZipStream(input: java.io.InputStream): JSONObject {
+        activeImports.incrementAndGet()
         cacheRootDir.mkdirs()
         val stagingDir = File(
             cacheRootDir,
-            "pack_stage_" + UUID.randomUUID().toString().replace("-", ""),
+            CACHE_STAGE_PREFIX + UUID.randomUUID().toString().replace("-", ""),
         )
         if (!stagingDir.mkdirs()) {
+            activeImports.decrementAndGet()
             throw IllegalStateException("Failed to create pack staging directory")
         }
 
@@ -161,6 +272,7 @@ class PackManager internal constructor(
             var totalBytes = 0L
             var rawEntryCount = 0
             var fileCount = 0
+            val seenFileEntries = HashSet<String>()
             val buffer = ByteArray(16 * 1024)
 
             ZipInputStream(BufferedInputStream(input)).use { zis ->
@@ -172,13 +284,13 @@ class PackManager internal constructor(
                     }
 
                     val rawName = entry.name
-                    validateEntryPath(rawName)
-                    if (isIgnoredArchiveMetadata(rawName)) {
+                    val cleanEntryPath = validateEntryPath(rawName, isDirectory = entry.isDirectory)
+                    if (isIgnoredArchiveMetadata(cleanEntryPath)) {
                         zis.closeEntry()
                         continue
                     }
 
-                    val outFile = File(stagingDir, rawName)
+                    val outFile = File(stagingDir, cleanEntryPath)
                     val canonicalOut = outFile.canonicalFile
                     if (entry.isDirectory) {
                         if (!canonicalOut.path.startsWith(canonicalStagePrefix) &&
@@ -186,20 +298,30 @@ class PackManager internal constructor(
                         ) {
                             throw SecurityException("Zip-Slip directory traversal rejected: $rawName")
                         }
+                        if (canonicalOut.isFile) {
+                            throw IllegalArgumentException("Directory entry collides with file in pack archive: $rawName")
+                        }
                         canonicalOut.mkdirs()
                     } else {
+                        if (!seenFileEntries.add(cleanEntryPath)) {
+                            throw IllegalArgumentException("Duplicate zip entry in pack archive: $rawName")
+                        }
                         fileCount++
                         if (fileCount > MAX_ENTRY_COUNT) {
                             throw IllegalArgumentException("Pack archive exceeds $MAX_ENTRY_COUNT files")
                         }
-                        val ext = canonicalOut.name.substringAfterLast('.', "").lowercase()
+                        val ext = canonicalOut.name.substringAfterLast('.', "").lowercase(Locale.US)
                         if (ext !in ALLOWED_EXTENSIONS) {
                             throw SecurityException("Disallowed file extension in pack archive: $rawName")
                         }
                         if (!canonicalOut.path.startsWith(canonicalStagePrefix)) {
                             throw SecurityException("Zip-Slip file path traversal rejected: $rawName")
                         }
+                        if (canonicalOut.exists()) {
+                            throw IllegalArgumentException("Duplicate or colliding zip entry in pack archive: $rawName")
+                        }
                         canonicalOut.parentFile?.mkdirs()
+                        val maxEntryBytes = if (ext == "json") MAX_MANIFEST_BYTES else MAX_SINGLE_FILE_BYTES
                         var entryBytes = 0L
                         FileOutputStream(canonicalOut).use { fos ->
                             while (true) {
@@ -207,8 +329,9 @@ class PackManager internal constructor(
                                 if (read < 0) break
                                 entryBytes += read
                                 totalBytes += read
-                                if (entryBytes > MAX_SINGLE_FILE_BYTES) {
-                                    throw IllegalArgumentException("File exceeds 16 MiB limit: $rawName")
+                                if (entryBytes > maxEntryBytes) {
+                                    val limitDesc = if (ext == "json") "1 MiB JSON" else "16 MiB"
+                                    throw IllegalArgumentException("File exceeds $limitDesc limit: $rawName")
                                 }
                                 if (totalBytes > MAX_PACK_UNCOMPRESSED_BYTES) {
                                     throw IllegalArgumentException("Pack uncompressed size exceeds 64 MiB limit")
@@ -251,6 +374,7 @@ class PackManager internal constructor(
             validateManifestPaths(packContentRoot, manifest)
 
             synchronized(lock) {
+                reconcileOrphanDirectoriesLocked()
                 packsRootDir.mkdirs()
                 val finalDir = File(packsRootDir, packId)
                 val canonicalPacksPrefix = packsRootDir.canonicalPath + File.separator
@@ -260,20 +384,15 @@ class PackManager internal constructor(
 
                 // Stage into a sibling directory inside packsRootDir first so final swap is atomic
                 // and a failed copy/rename never destroys an existing installed pack.
-                val siblingStage = File(
-                    packsRootDir,
-                    ".stage_" + UUID.randomUUID().toString().replace("-", ""),
-                )
+                val uuidHex = UUID.randomUUID().toString().replace("-", "")
+                val siblingStage = File(packsRootDir, "$STAGE_PREFIX${packId}_$uuidHex")
                 var backupDir: File? = null
                 try {
                     if (!packContentRoot.renameTo(siblingStage)) {
                         packContentRoot.copyRecursively(siblingStage, overwrite = true)
                     }
                     if (finalDir.exists()) {
-                        val bak = File(
-                            packsRootDir,
-                            ".bak_" + UUID.randomUUID().toString().replace("-", ""),
-                        )
+                        val bak = File(packsRootDir, "$BACKUP_PREFIX${packId}_$uuidHex")
                         if (!finalDir.renameTo(bak)) {
                             throw IllegalStateException("Failed to prepare atomic pack replacement")
                         }
@@ -301,11 +420,12 @@ class PackManager internal constructor(
             return buildPackSummary(packId, manifest)
         } finally {
             stagingDir.deleteRecursively()
+            activeImports.decrementAndGet()
         }
     }
 
-    private fun isIgnoredArchiveMetadata(rawName: String): Boolean {
-        val segments = rawName.split('/').filter { it.isNotEmpty() }
+    private fun isIgnoredArchiveMetadata(cleanName: String): Boolean {
+        val segments = cleanName.split('/').filter { it.isNotEmpty() }
         if (segments.isEmpty()) return false
         if (segments.any { it == "__MACOSX" }) return true
         val leaf = segments.last()
@@ -342,7 +462,7 @@ class PackManager internal constructor(
         return stagingDir
     }
 
-    private fun validateEntryPath(rawName: String) {
+    private fun validateEntryPath(rawName: String, isDirectory: Boolean): String {
         if (rawName.isEmpty()) {
             throw SecurityException("Empty zip entry name")
         }
@@ -352,37 +472,80 @@ class PackManager internal constructor(
         if (rawName.startsWith("/")) {
             throw SecurityException("Absolute zip entry path rejected: $rawName")
         }
-        val segments = rawName.split('/')
+        val trimmed = if (isDirectory && rawName.endsWith("/")) {
+            rawName.removeSuffix("/")
+        } else {
+            rawName
+        }
+        if (trimmed.isEmpty()) {
+            if (isDirectory) return ""
+            throw SecurityException("Empty zip entry path rejected: $rawName")
+        }
+        if (!isDirectory && trimmed.endsWith("/")) {
+            throw SecurityException("File zip entry cannot end with '/': $rawName")
+        }
+        val segments = trimmed.split('/')
         for (segment in segments) {
-            if (segment == ".." || segment == ".") {
-                throw SecurityException("Path traversal segment rejected: $rawName")
+            if (segment.isEmpty() || segment == ".." || segment == ".") {
+                throw SecurityException("Path traversal or empty segment rejected: $rawName")
             }
         }
+        return segments.joinToString("/")
     }
+
+    private data class ExpectedAssetRef(
+        val label: String,
+        val candidates: List<File>,
+    )
 
     private fun validateManifestPaths(packRoot: File, manifest: JSONObject) {
         val canonicalRootPrefix = packRoot.canonicalPath + File.separator
+        val requiredFiles = ArrayList<ExpectedAssetRef>()
+
         fun checkRelative(rel: String?, baseDir: File = packRoot): File? {
             val clean = rel?.trim()?.ifEmpty { null } ?: return null
-            if (clean.startsWith("/") || clean.contains('\\') || clean.contains(':') || clean.contains('\u0000')) {
+            if (clean.startsWith("/") || clean.endsWith("/") ||
+                clean.contains('\\') || clean.contains(':') || clean.contains('\u0000')
+            ) {
                 throw SecurityException("Unsafe manifest path: $clean")
             }
-            if (clean.split('/').any { it == ".." || it == "." }) {
+            if (clean.split('/').any { it.isEmpty() || it == ".." || it == "." }) {
                 throw SecurityException("Traversal in manifest path: $clean")
             }
             val resolved = File(baseDir, clean).canonicalFile
             if (!resolved.path.startsWith(canonicalRootPrefix)) {
                 throw SecurityException("Manifest path escapes pack root: $clean")
             }
-            val ext = resolved.name.substringAfterLast('.', "").lowercase()
+            val ext = resolved.name.substringAfterLast('.', "").lowercase(Locale.US)
             if (ext !in ALLOWED_EXTENSIONS) {
                 throw SecurityException("Disallowed extension in manifest path: $clean")
             }
             return resolved
         }
 
+        fun requireRootAsset(rel: String?, fieldLabel: String): File? {
+            val resolved = checkRelative(rel, packRoot) ?: return null
+            requiredFiles.add(ExpectedAssetRef("$fieldLabel ($rel)", listOf(resolved)))
+            return resolved
+        }
+
+        fun requireSubManifestAsset(rel: String?, subBaseDir: File, fieldLabel: String): File? {
+            val fromSub = checkRelative(rel, subBaseDir) ?: return null
+            val fromRoot = checkRelative(rel, packRoot) ?: fromSub
+            val candidates = if (fromSub.path == fromRoot.path) {
+                listOf(fromSub)
+            } else {
+                listOf(fromSub, fromRoot)
+            }
+            requiredFiles.add(ExpectedAssetRef("$fieldLabel ($rel)", candidates))
+            return candidates.firstOrNull { it.isFile } ?: fromSub
+        }
+
+        val visitedSubManifests = HashSet<String>()
+
         fun validateLive2dManifestFile(manifestFile: File?) {
             if (manifestFile == null || !manifestFile.isFile) return
+            if (!visitedSubManifests.add(manifestFile.canonicalPath)) return
             if (manifestFile.length() > MAX_MANIFEST_BYTES) {
                 throw IllegalArgumentException(
                     "Companion manifest exceeds 1 MiB limit: ${manifestFile.name}",
@@ -395,31 +558,38 @@ class PackManager internal constructor(
                 for (i in 0 until layers.length()) {
                     val layer = layers.optJSONObject(i) ?: continue
                     val rel = layer.optNullableString("file") ?: layer.optNullableString("src")
-                    checkRelative(rel, subBaseDir)
-                    checkRelative(rel, packRoot)
+                    requireSubManifestAsset(rel, subBaseDir, "${manifestFile.name} layers[$i]")
                 }
             }
             subManifest.optJSONArray("variants")?.let { variants ->
                 for (i in 0 until variants.length()) {
                     val variant = variants.optJSONObject(i) ?: continue
                     val rel = variant.optNullableString("manifest")
-                    checkRelative(rel, subBaseDir)
-                    checkRelative(rel, packRoot)
+                    val nestedManifest = requireSubManifestAsset(
+                        rel,
+                        subBaseDir,
+                        "${manifestFile.name} variants[$i].manifest",
+                    )
+                    validateLive2dManifestFile(nestedManifest)
                 }
             }
             subManifest.optJSONObject("variants")?.let { variantMap ->
                 val keys = variantMap.keys()
                 while (keys.hasNext()) {
-                    val vObj = variantMap.optJSONObject(keys.next()) ?: continue
+                    val vid = keys.next()
+                    val vObj = variantMap.optJSONObject(vid) ?: continue
                     val rel = vObj.optNullableString("manifest")
-                    checkRelative(rel, subBaseDir)
-                    checkRelative(rel, packRoot)
+                    val nestedManifest = requireSubManifestAsset(
+                        rel,
+                        subBaseDir,
+                        "${manifestFile.name} variants.$vid.manifest",
+                    )
+                    validateLive2dManifestFile(nestedManifest)
                     vObj.optJSONArray("layers")?.let { vLayers ->
                         for (i in 0 until vLayers.length()) {
                             val layer = vLayers.optJSONObject(i) ?: continue
                             val lRel = layer.optNullableString("file") ?: layer.optNullableString("src")
-                            checkRelative(lRel, subBaseDir)
-                            checkRelative(lRel, packRoot)
+                            requireSubManifestAsset(lRel, subBaseDir, "${manifestFile.name} variants.$vid.layers[$i]")
                         }
                     }
                     vObj.optJSONObject("overrides")?.let { overrides ->
@@ -434,41 +604,50 @@ class PackManager internal constructor(
                                 else -> null
                             }
                             if (ovRel != null) {
-                                checkRelative(ovRel, subBaseDir)
-                                checkRelative(ovRel, packRoot)
+                                requireSubManifestAsset(ovRel, subBaseDir, "${manifestFile.name} variants.$vid.overrides.$ovKey")
                             }
                         }
                     }
                 }
             }
-            checkRelative(subManifest.optNullableString("fallbackSprite"), subBaseDir)
-            checkRelative(subManifest.optNullableString("sprite"), subBaseDir)
+            requireSubManifestAsset(subManifest.optNullableString("fallbackSprite"), subBaseDir, "${manifestFile.name} fallbackSprite")
+            requireSubManifestAsset(subManifest.optNullableString("sprite"), subBaseDir, "${manifestFile.name} sprite")
         }
 
+        // Phase 1: Validate all paths, extensions, traversal confinement, and personaHints first
+        // so SecurityException is always raised on malicious paths before missing-file checks.
         manifest.optJSONObject("wallpapers")?.let { wp ->
             val keys = wp.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
-                checkRelative(wp.optNullableString(key))
+                requireRootAsset(wp.optNullableString(key), "wallpapers.$key")
             }
         }
         manifest.optJSONObject("companion")?.let { comp ->
             validatePersonaHint(comp.optNullableString("personaHint"), "pack.json companion.personaHint")
-            val primaryManifest = checkRelative(comp.optNullableString("live2dManifest"))
+            val primaryManifest = requireRootAsset(comp.optNullableString("live2dManifest"), "companion.live2dManifest")
             validateLive2dManifestFile(primaryManifest)
-            checkRelative(comp.optNullableString("fallbackSprite"))
+            requireRootAsset(comp.optNullableString("fallbackSprite"), "companion.fallbackSprite")
             comp.optJSONObject("moodSprites")?.let { sprites ->
                 val keys = sprites.keys()
                 while (keys.hasNext()) {
-                    checkRelative(sprites.optNullableString(keys.next()))
+                    val moodKey = keys.next()
+                    requireRootAsset(sprites.optNullableString(moodKey), "companion.moodSprites.$moodKey")
                 }
             }
             comp.optJSONArray("variants")?.let { variants ->
                 for (i in 0 until variants.length()) {
                     val vObj = variants.optJSONObject(i) ?: continue
-                    val variantFile = checkRelative(vObj.optNullableString("manifest"))
+                    val variantFile = requireRootAsset(vObj.optNullableString("manifest"), "companion.variants[$i].manifest")
                     validateLive2dManifestFile(variantFile)
                 }
+            }
+        }
+
+        // Phase 2: Verify every referenced asset file actually exists in the extracted pack root.
+        for (expected in requiredFiles) {
+            if (expected.candidates.none { it.isFile }) {
+                throw IllegalArgumentException("Referenced pack asset is missing from archive: ${expected.label}")
             }
         }
     }

@@ -30,7 +30,7 @@ import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { TailscalePanel } from '@/components/TailscalePanel'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type MessageKey } from '@/lib/i18n'
 import { notifyError } from '@/lib/notify'
 import type {
   ComposeOp,
@@ -55,7 +55,11 @@ import type {
 
 interface NetworkViewProps {
   isActive?: boolean
-  connections: ConnectionInfo[]
+  /**
+   * Optional legacy snapshot. The view subscribes to `connection.watch` itself while it is
+   * visible on the Flows sub-tab, so the shell no longer needs a global 1Hz subscription.
+   */
+  connections?: ConnectionInfo[]
   rules: RuleEntry[]
   modules: MitmModuleStatus[]
   composeReport: ComposeReport | null
@@ -83,34 +87,32 @@ type LabSubTab = 'tailscale' | 'connections' | 'rules' | 'modules' | 'compose' |
 
 const COMPOSE_RECIPES: Array<{
   id: string
-  label: string
-  description: string
+  labelKey: MessageKey
+  descKey: MessageKey
   source: { inbounds?: boolean; system?: boolean }
   hostEffects: boolean
   patch: ComposePatchEntry[]
 }> = [
   {
     id: 'mobile-tun',
-    label: 'Mobile Low-Memory TUN',
-    description:
-      'Suppresses desktop inbounds and enforces Android inherited TUN + Fake-IP DNS.',
+    labelKey: 'compose.recipe.mobileTun.label',
+    descKey: 'compose.recipe.mobileTun.desc',
     source: { inbounds: false, system: true },
     hostEffects: true,
     patch: [{ op: 'replace', path: '/dns/enhanced-mode', value: 'fake-ip' }],
   },
   {
     id: 'strict-dns',
-    label: 'Strict Fake-IP + Sniffing',
-    description:
-      'Enables protocol sniffing and routes all domain lookups through Concord Fake-IP pool.',
+    labelKey: 'compose.recipe.strictDns.label',
+    descKey: 'compose.recipe.strictDns.desc',
     source: { inbounds: true, system: true },
     hostEffects: true,
     patch: [{ op: 'replace', path: '/sniffer/enable', value: true }],
   },
   {
     id: 'lan-direct',
-    label: 'Direct LAN + Clean Rules',
-    description: 'Preserves local LAN direct routes while merging declarative profile layers.',
+    labelKey: 'compose.recipe.lanDirect.label',
+    descKey: 'compose.recipe.lanDirect.desc',
     source: { inbounds: true, system: false },
     hostEffects: true,
     patch: [],
@@ -119,9 +121,24 @@ const COMPOSE_RECIPES: Array<{
 
 const COMPOSE_OPS: ComposeOp[] = ['replace', 'merge', 'delete', 'fill', 'prepend', 'append']
 
+const EMPTY_CONNECTIONS: ConnectionInfo[] = []
+
+/** Strips internal RPC identifiers such as "(mitm.readModule)" from user-facing titles. */
+function stripRpcSuffix(label: string): string {
+  return label.replace(/\s*[(（][a-z]+\.[A-Za-z]+[)）]\s*$/, '').trim()
+}
+
+/** Splits "1. foo  2. bar  3. baz" into ["foo", "bar", "baz"] for an ordered list. */
+function splitNumberedSteps(raw: string): string[] {
+  return raw
+    .split(/\s*(?=\b\d+\.\s)/)
+    .map((step) => step.replace(/^\d+\.\s*/, '').trim())
+    .filter(Boolean)
+}
+
 export const NetworkView = memo(function NetworkView({
   isActive = true,
-  connections,
+  connections: connectionsProp,
   rules,
   modules,
   composeReport,
@@ -146,6 +163,31 @@ export const NetworkView = memo(function NetworkView({
 }: NetworkViewProps) {
   const { t } = useI18n()
   const [subTab, setSubTab] = useState<LabSubTab>('tailscale')
+
+  // Live connections: subscribed ONLY while this view is visible on the Flows sub-tab, so a hidden
+  // keep-alive tab never re-renders every second or keeps the `connection.watch` IPC stream open.
+  const [liveConnections, setLiveConnections] = useState<ConnectionInfo[] | null>(null)
+  useEffect(() => {
+    if (vpnState !== 'CONNECTED') {
+      setLiveConnections([])
+    }
+  }, [vpnState])
+  useEffect(() => {
+    if (!isActive || subTab !== 'connections') return
+    let active = true
+    const unsubscribe = concordRpc.subscribeConnections((conns) => {
+      if (active) setLiveConnections(conns)
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [isActive, subTab])
+  const connections = liveConnections ?? connectionsProp ?? EMPTY_CONNECTIONS
+  const flowsBadgeCount =
+    isActive && subTab === 'connections' && liveConnections !== null
+      ? liveConnections.length
+      : (stats?.connections?.open ?? 0)
 
   // Connections & Rules state
   const [connQuery, setConnQuery] = useState('')
@@ -211,6 +253,9 @@ export const NetworkView = memo(function NetworkView({
         if (seq === captureSeqRef.current) setMitmCapture(res)
       })
       .catch(() => {})
+    return () => {
+      captureSeqRef.current += 1
+    }
   }, [isActive, subTab, captureFilter, captureRefreshSeq])
 
   // Subscribe to log.watch & dns.watch ONLY while visible and Logs & DNS tab is active (saves :vpn RAM!)
@@ -283,8 +328,8 @@ export const NetworkView = memo(function NetworkView({
     if (!allowsRootPointer && !cleanPath.startsWith('/')) {
       setPatchError(
         newOp === 'merge'
-          ? 'RFC 6901 JSON Pointer must start with "/" or be empty "" for root merge.'
-          : 'RFC 6901 JSON Pointer must start with "/" (e.g. /dns/enhanced-mode).'
+          ? t('compose.err.pointerRootOrSlash')
+          : t('compose.err.pointerSlash')
       )
       return
     }
@@ -299,14 +344,14 @@ export const NetworkView = memo(function NetworkView({
       parsed = newValue.trim()
     }
     if ((newOp === 'prepend' || newOp === 'append') && !Array.isArray(parsed)) {
-      setPatchError(`"${newOp}" requires a JSON array value (e.g. ["DOMAIN,example.com,DIRECT"]).`)
+      setPatchError(t('compose.err.arrayRequired'))
       return
     }
     if (
       newOp === 'merge' &&
       (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
     ) {
-      setPatchError('"merge" requires a JSON object value (e.g. {"ipv6":false}).')
+      setPatchError(t('compose.err.objectRequired'))
       return
     }
     setCustomPatches((prev) => [...prev, { op: newOp, path: cleanPath, value: parsed }])
@@ -314,23 +359,39 @@ export const NetworkView = memo(function NetworkView({
 
   const subTabItems: Array<{ id: LabSubTab; label: string }> = [
     { id: 'tailscale', label: t('lab.tab.tailscale') },
-    { id: 'connections', label: `${t('lab.tab.flows')} (${connections.length})` },
-    { id: 'rules', label: `${t('lab.tab.rules')} (${rules.length})` },
+    {
+      id: 'connections',
+      label:
+        flowsBadgeCount > 0
+          ? `${t('lab.tab.flows')} (${flowsBadgeCount})`
+          : t('lab.tab.flows'),
+    },
+    {
+      id: 'rules',
+      label: rules.length > 0 ? `${t('lab.tab.rules')} (${rules.length})` : t('lab.tab.rules'),
+    },
     { id: 'modules', label: t('lab.tab.modules') },
     { id: 'compose', label: t('lab.tab.compose') },
     { id: 'logs', label: t('lab.tab.logs') },
   ]
 
+  const mitmInstallSteps = useMemo(
+    () => splitNumberedSteps(t('network.mitmInstallSteps')),
+    [t]
+  )
+
   return (
     <div className="flex flex-col gap-4">
-      <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">{t('lab.title')}</h1>
-          <p className="text-xs text-[var(--prisme-ink-muted)]">{t('lab.sub')}</p>
-        </div>
+      <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
+        <h1 className="text-lg font-semibold tracking-tight">{t('lab.title')}</h1>
 
-        {/* Horizontally safe sub-tab bar (zero page overflow at 360px) */}
-        <div className="flex flex-wrap gap-2">
+        {/* Single-row horizontally scrollable sub-tabs (no 2-3 row wrap on 390px) */}
+        <div
+          data-lab-tabs=""
+          role="group"
+          aria-label={t('lab.title')}
+          className="prisme-scroll-tabs -mx-5 gap-2 px-5 py-0.5"
+        >
           {subTabItems.map((item) => {
             const active = subTab === item.id
             return (
@@ -339,20 +400,11 @@ export const NetworkView = memo(function NetworkView({
                 type="button"
                 data-lab-tab={item.id}
                 aria-pressed={active}
-                onClick={() => setSubTab(item.id)}
-                className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border px-3.5 text-xs font-medium transition-colors"
-                style={
-                  active
-                    ? {
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
-                      }
-                    : {
-                        borderColor: 'var(--prisme-border)',
-                        color: 'var(--prisme-ink-muted)',
-                      }
-                }
+                onClick={(e) => {
+                  e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+                  setSubTab(item.id)
+                }}
+                className="prisme-chip !min-h-[44px] shrink-0 !px-3.5 tabular-nums"
               >
                 {item.label}
               </button>
@@ -364,7 +416,7 @@ export const NetworkView = memo(function NetworkView({
       {/* 0. Tailscale / Concord Mesh (`mesh.*`, RPC_CONTRACT §4.9) */}
       {subTab === 'tailscale' && (
         <TailscalePanel
-          isActive={isActive}
+          isActive={isActive && subTab === 'tailscale'}
           vpnState={vpnState}
           vpnSettings={vpnSettings}
           stats={stats}
@@ -380,7 +432,7 @@ export const NetworkView = memo(function NetworkView({
 
       {/* 1. Active Connections (`connection.watch` / `connection.close`) */}
       {subTab === 'connections' && (
-        <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+        <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
           <div className="flex flex-col gap-3 min-[720px]:flex-row min-[720px]:items-end">
             <div className="flex min-w-0 flex-1 flex-col gap-2">
               <label htmlFor="conn-search-input" className="text-sm font-medium text-[var(--prisme-ink)]">
@@ -427,7 +479,7 @@ export const NetworkView = memo(function NetworkView({
           </div>
 
           {filteredConnections.length === 0 ? (
-            <div className="bento-subpanel rounded-2xl p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
+            <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
               {t('flows.empty')}
             </div>
           ) : (
@@ -435,7 +487,7 @@ export const NetworkView = memo(function NetworkView({
               {filteredConnections.map((conn) => (
                 <div
                   key={conn.id}
-                  className="bento-subpanel flex flex-col justify-between gap-2.5 rounded-2xl p-3.5"
+                  className="bento-subpanel flex flex-col justify-between gap-2.5 rounded-[var(--r-tile)] p-3.5"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -459,9 +511,12 @@ export const NetworkView = memo(function NetworkView({
 
                     <button
                       type="button"
-                      aria-label={`Close connection ${conn.id}`}
+                      data-close-connection={conn.id}
+                      aria-label={`${t('a11y.closeConnection')}: ${
+                        conn.host || conn.sniffHost || conn.destinationIp || conn.id
+                      }`}
                       onClick={() => void onCloseConnection(conn.id)}
-                      className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-rose-500/12 hover:text-rose-600 dark:hover:text-rose-300"
+                      className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/12 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
                     >
                       <X className="size-4" />
                     </button>
@@ -484,7 +539,7 @@ export const NetworkView = memo(function NetworkView({
 
       {/* 2. Routing Rules (`rule.list`) */}
       {subTab === 'rules' && (
-        <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+        <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
           <div className="flex flex-col gap-3 min-[720px]:flex-row min-[720px]:items-end">
             <div className="flex min-w-0 flex-1 flex-col gap-2">
               <label htmlFor="rule-search-input" className="text-sm font-medium text-[var(--prisme-ink)]">
@@ -517,7 +572,7 @@ export const NetworkView = memo(function NetworkView({
           </div>
 
           {filteredRules.length === 0 ? (
-            <div className="bento-subpanel rounded-2xl p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
+            <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
               {t('rules.empty')}
             </div>
           ) : (
@@ -525,7 +580,7 @@ export const NetworkView = memo(function NetworkView({
               {filteredRules.map((rule, idx) => (
                 <div
                   key={`${rule.type}-${rule.payload}-${idx}`}
-                  className="bento-subpanel flex items-center justify-between gap-3 rounded-2xl px-3.5 py-3"
+                  className="bento-subpanel flex items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-3"
                 >
                   <div className="min-w-0">
                     <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-white/[0.08]">
@@ -553,7 +608,7 @@ export const NetworkView = memo(function NetworkView({
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-4">
             {/* Installed MITM Modules */}
-            <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+            <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
               <div className="flex flex-col gap-3">
                 <div className="min-w-0">
                   <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
@@ -579,13 +634,13 @@ export const NetworkView = memo(function NetworkView({
               </div>
 
               {modules.length === 0 ? (
-                <div className="bento-subpanel rounded-2xl p-6 text-center text-xs text-[var(--prisme-ink-muted)]">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-6 text-center text-xs text-[var(--prisme-ink-muted)]">
                   {t('mitm.emptyModules')}
                 </div>
               ) : (
                 <div className="flex flex-col gap-3">
                   {modules.map((mod) => (
-                    <div key={mod.name} className="bento-subpanel flex flex-col gap-2.5 rounded-2xl p-4">
+                    <div key={mod.name} className="bento-subpanel flex flex-col gap-2.5 rounded-[var(--r-tile)] p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="truncate text-sm font-semibold">{mod.name}</span>
                         <span
@@ -623,7 +678,7 @@ export const NetworkView = memo(function NetworkView({
                       )}
 
                       {mod.refusedRules.length > 0 && (
-                        <div className="flex items-start gap-1.5 rounded-xl bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                        <div className="flex items-start gap-1.5 rounded-[var(--r-inset)] bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                           <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
                           <span>
                             Line {mod.refusedRules[0].line}: {mod.refusedRules[0].detail}
@@ -637,20 +692,21 @@ export const NetworkView = memo(function NetworkView({
             </section>
 
             {/* Module Snippet Inspector (`mitm.readModule`) */}
-            <section className="bento-panel flex flex-col gap-3 rounded-[26px] p-5">
+            <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-sm font-semibold">
                   <FileCode2 className="size-4" style={{ color: accentHex }} />
-                  {t('mitm.readTitle')}
+                  {stripRpcSuffix(t('mitm.readTitle'))}
                 </h2>
                 <GlassPillButton
                   size="sm"
+                  className="shrink-0 whitespace-nowrap"
                   onClick={async () => {
                     try {
                       const view = await concordRpc.readMitmModule(moduleSnippet)
                       setModulePreview(view)
                     } catch (err) {
-                      notifyError('Module inspect failed', {
+                      notifyError(t('errors.moduleInspectFailed'), {
                         description: err instanceof Error ? err.message : String(err),
                       })
                     }
@@ -664,17 +720,17 @@ export const NetworkView = memo(function NetworkView({
                 value={moduleSnippet}
                 onChange={(e) => setModuleSnippet(e.target.value)}
                 placeholder={t('mitm.readPlaceholder')}
-                className="w-full rounded-2xl border border-[var(--prisme-border)] bg-black/[0.03] p-3 font-mono text-xs text-[var(--prisme-ink)] outline-none focus:border-[var(--prisme-accent)] dark:bg-white/[0.04]"
+                className="w-full rounded-[var(--r-tile)] border border-[var(--prisme-border)] bg-black/[0.03] p-3 font-mono text-xs text-[var(--prisme-ink)] outline-none focus:border-[var(--prisme-accent)] dark:bg-white/[0.04]"
               />
               {modulePreview && (
-                <div className="bento-subpanel flex flex-col gap-1.5 rounded-2xl p-3 text-xs">
+                <div className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] p-3 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold">
                       {modulePreview.meta.name || 'Module'} ({modulePreview.format})
                     </span>
                     <span className="font-mono text-[11px] text-[var(--prisme-ink-muted)]">
-                      {modulePreview.rules.length} rules · {Object.keys(modulePreview.issues).length}{' '}
-                      issues
+                      {modulePreview.rules.length} {t('mitm.rulesUnit')} ·{' '}
+                      {Object.keys(modulePreview.issues).length} {t('mitm.issuesUnit')}
                     </span>
                   </div>
                   {modulePreview.meta.desc && (
@@ -689,14 +745,16 @@ export const NetworkView = memo(function NetworkView({
 
           <div className="flex min-w-0 flex-col gap-4">
             {/* HTTPS MITM Root CA (`mitm.certificate` / `mitm.generateCertificate` + Export) */}
-            <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
+            <section className="bento-panel flex flex-col gap-3.5 rounded-[var(--r-panel)] p-5">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h2 className="flex items-center gap-2 text-base font-semibold">
                     <KeyRound className="size-4" style={{ color: accentHex }} />
                     {t('mitm.caTitle')}
                   </h2>
-                  <p className="text-xs text-[var(--prisme-ink-muted)]">{t('mitm.caSub')}</p>
+                  <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                    {t('mitm.caSub')}
+                  </p>
                 </div>
                 <span
                   className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
@@ -710,7 +768,7 @@ export const NetworkView = memo(function NetworkView({
               </div>
 
               {mitmCert && (
-                <div className="bento-subpanel flex flex-col gap-1 rounded-2xl p-3 text-xs">
+                <div className="bento-subpanel flex flex-col gap-1 rounded-[var(--r-tile)] p-3 text-xs">
                   <p className="truncate font-semibold">{mitmCert.subject}</p>
                   <p className="truncate font-mono text-[10px] text-[var(--prisme-ink-muted)]">
                     SHA-256: {mitmCert.fingerprint}
@@ -728,13 +786,13 @@ export const NetworkView = memo(function NetworkView({
                   resetAfter={1800}
                   pendingLabel="…"
                   successLabel={t('mitm.caReady')}
-                  className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
+                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
                   onAction={async () => {
                     const cert = await concordRpc.generateMitmCertificate()
                     setMitmCert(cert)
                   }}
                   onActionError={(err) => {
-                    notifyError('CA generation failed', {
+                    notifyError(t('errors.caGenerateFailed'), {
                       description: err instanceof Error ? err.message : String(err),
                     })
                   }}
@@ -762,12 +820,33 @@ export const NetworkView = memo(function NetworkView({
                   </GlassPillButton>
                 )}
               </div>
+
+              {/* Android system-settings walkthrough for trusting the exported user CA */}
+              {mitmInstallSteps.length > 0 && (
+                <ol
+                  data-mitm-install-steps=""
+                  className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] p-3.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]"
+                >
+                  {mitmInstallSteps.map((step, idx) => (
+                    <li key={step} className="flex items-start gap-2">
+                      <span
+                        aria-hidden="true"
+                        className="mt-px grid size-4 shrink-0 place-items-center rounded-full text-[10px] font-semibold tabular-nums"
+                        style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                      >
+                        {idx + 1}
+                      </span>
+                      <span className="min-w-0 text-[var(--prisme-ink)]">{step}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
             </section>
 
             {/* Live MITM Capture (`mitm.query`) */}
-            <section className="bento-panel flex flex-col gap-3 rounded-[26px] p-5">
+            <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">{t('mitm.captureTitle')}</h2>
+                <h2 className="text-sm font-semibold">{stripRpcSuffix(t('mitm.captureTitle'))}</h2>
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-[11px] text-[var(--prisme-ink-muted)]">
                     {mitmCapture ? `${mitmCapture.matched} / ${mitmCapture.held}` : '0'}
@@ -776,7 +855,7 @@ export const NetworkView = memo(function NetworkView({
                     type="button"
                     aria-label={t('mitm.refresh')}
                     onClick={() => setCaptureRefreshSeq((n) => n + 1)}
-                    className="inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                    className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                   >
                     <RefreshCw className="size-3.5" />
                   </button>
@@ -792,13 +871,13 @@ export const NetworkView = memo(function NetworkView({
                 clearable
               />
               {!mitmCapture || mitmCapture.exchanges.length === 0 ? (
-                <p className="bento-subpanel rounded-2xl p-4 text-center text-xs text-[var(--prisme-ink-muted)]">
+                <p className="bento-subpanel rounded-[var(--r-tile)] p-4 text-center text-xs text-[var(--prisme-ink-muted)]">
                   {t('mitm.captureEmpty')}
                 </p>
               ) : (
                 <div className="flex max-h-56 flex-col gap-2 overflow-y-auto">
                   {mitmCapture.exchanges.map((ex) => (
-                    <div key={ex.id} className="bento-subpanel flex flex-col gap-1 rounded-xl px-3 py-2 text-xs">
+                    <div key={ex.id} className="bento-subpanel flex flex-col gap-1 rounded-[var(--r-inset)] px-3 py-2 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="rounded bg-black/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-semibold dark:bg-white/[0.1]">
@@ -823,10 +902,10 @@ export const NetworkView = memo(function NetworkView({
             </section>
 
             {/* QuickJS Script Runner (`mitm.runScript`) */}
-            <section className="bento-panel flex flex-col gap-3 rounded-[26px] p-5">
+            <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
               <h2 className="flex items-center gap-2 text-sm font-semibold">
                 <Terminal className="size-4" style={{ color: accentHex }} />
-                {t('mitm.scriptTitle')}
+                {stripRpcSuffix(t('mitm.scriptTitle'))}
               </h2>
               <div className="flex flex-wrap items-center gap-2.5">
                 <GlassField
@@ -844,7 +923,7 @@ export const NetworkView = memo(function NetworkView({
                       const out = await concordRpc.runMitmScript(scriptName.trim())
                       setScriptOutput(out)
                     } catch (err) {
-                      notifyError('Script run failed', {
+                      notifyError(t('errors.scriptRunFailed'), {
                         description: err instanceof Error ? err.message : String(err),
                       })
                     }
@@ -854,7 +933,7 @@ export const NetworkView = memo(function NetworkView({
                 </GlassPillButton>
               </div>
               {scriptOutput && (
-                <pre className="max-h-36 overflow-auto rounded-2xl bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
+                <pre className="max-h-36 overflow-auto rounded-[var(--r-tile)] bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
                   {[
                     ...scriptOutput.logs,
                     scriptOutput.result ? `=> ${scriptOutput.result}` : '',
@@ -872,13 +951,15 @@ export const NetworkView = memo(function NetworkView({
       {/* 4. Declarative Compose Override (`config.compose` with RFC 6901 JSON Patch Editor) */}
       {subTab === 'compose' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <div>
               <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                 <Sparkles className="size-4" style={{ color: accentHex }} />
                 {t('compose.title')}
               </h2>
-              <p className="text-xs text-[var(--prisme-ink-muted)]">{t('compose.sub')}</p>
+              <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                {t('compose.sub')}
+              </p>
             </div>
 
             <GlassPopoverSelect
@@ -888,11 +969,11 @@ export const NetworkView = memo(function NetworkView({
               onValueChange={(v) => {
                 if (v) handleSelectRecipe(v)
               }}
-              options={COMPOSE_RECIPES.map((r) => ({ value: r.id, label: r.label }))}
+              options={COMPOSE_RECIPES.map((r) => ({ value: r.id, label: t(r.labelKey) }))}
             />
 
-            <p className="bento-subpanel rounded-2xl p-3.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
-              {activeRecipeObj.description}
+            <p className="bento-subpanel rounded-[var(--r-tile)] p-3.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+              {t(activeRecipeObj.descKey)}
             </p>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -902,7 +983,7 @@ export const NetworkView = memo(function NetworkView({
                 resetAfter={1800}
                 pendingLabel={t('compose.applying')}
                 successLabel={t('compose.applied')}
-                className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
+                className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
                 onAction={() =>
                   onApplyCompose(activeRecipeObj.id, {
                     source: activeRecipeObj.source,
@@ -923,7 +1004,7 @@ export const NetworkView = memo(function NetworkView({
             </div>
 
             {composeReport && (
-              <div className="bento-subpanel flex flex-col gap-2 rounded-2xl p-4 text-xs">
+              <div className="bento-subpanel flex flex-col gap-2 rounded-[var(--r-tile)] p-4 text-xs">
                 <div className="flex items-center justify-between font-medium">
                   <span className="flex items-center gap-1.5">
                     <Network className="size-3.5" style={{ color: accentHex }} />
@@ -956,7 +1037,7 @@ export const NetworkView = memo(function NetworkView({
             )}
           </section>
 
-          <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <h2 className="text-base font-semibold tracking-tight">{t('compose.customTitle')}</h2>
 
             <div className="flex flex-col gap-3">
@@ -1005,7 +1086,7 @@ export const NetworkView = memo(function NetworkView({
               {customPatches.map((entry, idx) => (
                 <div
                   key={`${entry.op}-${entry.path}-${idx}`}
-                  className="bento-subpanel flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs"
+                  className="bento-subpanel flex items-center justify-between gap-2 rounded-[var(--r-tile)] px-3.5 py-2.5 text-xs"
                 >
                   <div className="min-w-0 font-mono">
                     <span
@@ -1023,11 +1104,11 @@ export const NetworkView = memo(function NetworkView({
                   </div>
                   <button
                     type="button"
-                    aria-label={`Remove patch ${idx}`}
+                    aria-label={`${t('a11y.clear')}: ${entry.op} ${entry.path || '/'}`}
                     onClick={() =>
                       setCustomPatches((prev) => prev.filter((_, i) => i !== idx))
                     }
-                    className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] hover:bg-rose-500/12 hover:text-rose-500"
+                    className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/12 hover:text-rose-500 active:scale-[0.97]"
                   >
                     <Trash2 className="size-3.5" />
                   </button>
@@ -1041,7 +1122,7 @@ export const NetworkView = memo(function NetworkView({
       {/* 5. Live Core Logs (`log.watch`) & DNS Lab (`dns.query` + `dns.watch`) */}
       {subTab === 'logs' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-3.5 rounded-[var(--r-panel)] p-5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h2 className="text-base font-semibold tracking-tight">{t('logs.title')}</h2>
@@ -1078,7 +1159,7 @@ export const NetworkView = memo(function NetworkView({
               />
             </div>
 
-            <div className="bento-subpanel flex h-80 flex-col gap-1.5 overflow-y-auto rounded-2xl p-3 font-mono text-[11px]">
+            <div className="bento-subpanel flex h-80 flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px]">
               {logs.length === 0 ? (
                 <p className="py-10 text-center text-[var(--prisme-ink-muted)]">{t('logs.empty')}</p>
               ) : (
@@ -1105,7 +1186,7 @@ export const NetworkView = memo(function NetworkView({
             </div>
           </section>
 
-          <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <div>
               <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                 <Globe className="size-4" style={{ color: accentHex }} />
@@ -1149,13 +1230,13 @@ export const NetworkView = memo(function NetworkView({
                   disabled={!dnsDomain.trim()}
                   pendingLabel="…"
                   successLabel="OK"
-                  className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
+                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
                   onAction={async () => {
                     const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
                     setDnsResult(res)
                   }}
                   onActionError={(err) => {
-                    notifyError('DNS query failed', {
+                    notifyError(t('errors.dnsQueryFailed'), {
                       description: err instanceof Error ? err.message : String(err),
                     })
                   }}
@@ -1166,10 +1247,12 @@ export const NetworkView = memo(function NetworkView({
             </div>
 
             {dnsResult && (
-              <div className="bento-subpanel flex flex-col gap-1.5 rounded-2xl p-3 font-mono text-xs">
+              <div className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] p-3 font-mono text-xs">
                 <div className="flex justify-between text-[11px] text-[var(--prisme-ink-muted)]">
                   <span>RCODE: {dnsResult.rcode}</span>
-                  <span>{dnsResult.answers.length} answer(s)</span>
+                  <span>
+                    {dnsResult.answers.length} {t('dns.answersUnit')}
+                  </span>
                 </div>
                 {dnsResult.answers.map((ans, idx) => (
                   <p key={`${ans.data}-${idx}`} className="truncate">
@@ -1183,7 +1266,7 @@ export const NetworkView = memo(function NetworkView({
               <h3 className="text-xs font-semibold text-[var(--prisme-ink-muted)]">
                 {t('dns.streamTitle')}
               </h3>
-              <div className="bento-subpanel flex max-h-48 flex-col gap-1.5 overflow-y-auto rounded-2xl p-3 font-mono text-[11px]">
+              <div className="bento-subpanel flex max-h-48 flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px]">
                 {dnsEntries.length === 0 ? (
                   <p className="py-4 text-center text-[var(--prisme-ink-muted)]">
                     {t('dns.streamEmpty')}

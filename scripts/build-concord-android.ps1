@@ -90,11 +90,12 @@ if (-not $OnlyTsnet) {
   $Sysroot = (Join-Path $HostPrebuilt "sysroot") -replace '\\', '/'
   $NdkToolchainCmake = (Join-Path $Ndk "build\cmake\android.toolchain.cmake") -replace '\\', '/'
 
-  # Add CMake, Ninja, NDK LLVM, and Git Perl to PATH for BoringSSL + bindgen
+  # Prepare augmented PATH with CMake, Ninja, NDK LLVM, and Git Perl for BoringSSL + bindgen.
+  # All modified process environment variables are saved and restored in the finally block below.
   $GitPerlDir = "C:\Program Files\Git\usr\bin"
   $ExtraPaths = @($CmakeBin, $LlvmBin)
   if (Test-Path $GitPerlDir) { $ExtraPaths += $GitPerlDir }
-  $env:PATH = ($ExtraPaths -join ";") + ";" + $env:PATH
+  $AugmentedPath = ($ExtraPaths -join ";") + ";" + $env:PATH
 
   $NinjaExe = (Join-Path $CmakeBin 'ninja.exe') -replace '\\', '/'
   $ToolchainWrapper = Join-Path $env:TEMP "concord-android-$Abi.toolchain.cmake"
@@ -142,23 +143,32 @@ include("$NdkToolchainCmake")
     $BindgenArgs = "$BindgenArgs -isystem `"$ClangResourceInclude`""
   }
 
-  $env:ANDROID_NDK_HOME = $Ndk
-  $env:ANDROID_NDK_ROOT = $Ndk
-  $env:LIBCLANG_PATH = $LibclangDir
-  $env:CMAKE_GENERATOR = "Ninja"
-  $env:CMAKE_MAKE_PROGRAM = $NinjaExe
-  Set-Item -Path "Env:CC_$Under" -Value $ClangCmd
-  Set-Item -Path "Env:CXX_$Under" -Value $ClangxxCmd
-  Set-Item -Path "Env:AR_$Under" -Value $ArExe
-  Set-Item -Path "Env:CARGO_TARGET_${Upper}_LINKER" -Value $ClangCmd
-  Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$Under" -Value ($ToolchainWrapper -replace '\\', '/')
-  Set-Item -Path "Env:BINDGEN_EXTRA_CLANG_ARGS_$Under" -Value $BindgenArgs
-  $env:BORING_BSSL_RUST_CPPLIB = "c++_static"
-  $env:CFLAGS = "-DNDEBUG"
-  $env:CXXFLAGS = "-DNDEBUG"
+  $rustEnvVars = [ordered]@{
+    "PATH"                             = $AugmentedPath
+    "ANDROID_NDK_HOME"                 = $Ndk
+    "ANDROID_NDK_ROOT"                 = $Ndk
+    "LIBCLANG_PATH"                    = $LibclangDir
+    "CMAKE_GENERATOR"                  = "Ninja"
+    "CMAKE_MAKE_PROGRAM"               = $NinjaExe
+    "CC_$Under"                        = $ClangCmd
+    "CXX_$Under"                       = $ClangxxCmd
+    "AR_$Under"                        = $ArExe
+    "CARGO_TARGET_${Upper}_LINKER"     = $ClangCmd
+    "CMAKE_TOOLCHAIN_FILE_$Under"      = ($ToolchainWrapper -replace '\\', '/')
+    "BINDGEN_EXTRA_CLANG_ARGS_$Under"  = $BindgenArgs
+    "BORING_BSSL_RUST_CPPLIB"          = "c++_static"
+    "CFLAGS"                           = "-DNDEBUG"
+    "CXXFLAGS"                         = "-DNDEBUG"
+  }
 
+  $savedRustEnv = @{}
   $caTouched = $false
   try {
+    foreach ($kv in $rustEnvVars.GetEnumerator()) {
+      $savedRustEnv[$kv.Key] = [Environment]::GetEnvironmentVariable($kv.Key, "Process")
+      [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+    }
+
     $needCa = $true
     if (Test-Path $CaDest) {
       if (((Get-FileHash $CaDest -Algorithm SHA256).Hash.ToLower()) -eq $ExpectedSha) {
@@ -205,6 +215,9 @@ include("$NdkToolchainCmake")
     $SizeMb = [math]::Round((Get-Item $DestSo).Length / 1MB, 2)
     Write-Host "OK: $DestSo ($SizeMb MB)"
   } finally {
+    foreach ($kv in $savedRustEnv.GetEnumerator()) {
+      [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+    }
     if (Test-Path $ToolchainWrapper) {
       Remove-Item $ToolchainWrapper -Force -ErrorAction SilentlyContinue
     }

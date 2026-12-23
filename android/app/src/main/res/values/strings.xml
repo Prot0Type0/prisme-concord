@@ -2,6 +2,8 @@
 <resources>
     <string name="app_name">Prisme Concord</string>
     <string name="qs_tile_label">Prisme VPN</string>
+    <string name="qs_tile_status_off">Off</string>
+    <string name="qs_tile_status_error">Error</string>
     <string name="vpn_channel_name">VPN Service</string>
     <string name="vpn_channel_description">Persistent notification while the Concord VPN tunnel is active.</string>
     <string name="vpn_notif_starting">Starting tunnel…</string>

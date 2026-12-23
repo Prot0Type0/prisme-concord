@@ -1,5 +1,10 @@
-import { DEFAULT_VPN_SETTINGS, DemoConcordEngine, sanitizeVpnSettingsPatch } from './demo-engine'
-export { sanitizeVpnSettingsPatch }
+import {
+  DEFAULT_VPN_SETTINGS,
+  DemoConcordEngine,
+  sanitizeVpnSettingsPatch,
+  validateVpnSettingsPatch,
+} from './demo-engine'
+export { sanitizeVpnSettingsPatch, validateVpnSettingsPatch }
 import type {
   AiChatRequest,
   AiChatResponse,
@@ -11,6 +16,7 @@ import type {
   ConnectionInfo,
   CoreStats,
   CoreWarning,
+  DeepLinkPayload,
   DelayRecord,
   DelayResult,
   DelayRunEvent,
@@ -30,6 +36,7 @@ import type {
   MitmModuleView,
   MitmQueryAnswer,
   MitmScriptOutput,
+  NavTab,
   OutboundIpResult,
   ProcessMemoryInfo,
   ProfileRecord,
@@ -188,42 +195,238 @@ export function sanitizeVpnSettingsForExport(
   return clean as Omit<VpnSettings, 'tailscaleHasAuthKey' | 'aiHasApiKey'>
 }
 
-function isBlockedMetadataOrLinkLocalHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (!host) return true
-  if (
-    host === 'metadata' ||
-    host === 'metadata.google.internal' ||
-    host.endsWith('.metadata.google.internal') ||
-    host === 'fd00:ec2::254' ||
-    host === '0.0.0.0' ||
-    host === '::'
-  ) {
+const METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  'instance-data',
+  'fd00:ec2::254',
+])
+
+const INTERNAL_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.lan',
+  '.internal',
+  '.home.arpa',
+  '.ts.net',
+  '.metadata.google.internal',
+]
+
+const VALID_NAV_TABS: ReadonlySet<string> = new Set<NavTab>([
+  'overview',
+  'proxies',
+  'profiles',
+  'network',
+  'companion',
+  'settings',
+])
+
+function isNonStandardIpv4Literal(host: string): boolean {
+  if (!host || host.includes(':')) return false
+  const parts = host.split('.')
+  const allNumericParts = parts.every(
+    (part) =>
+      part.length > 0 &&
+      (/^\d+$/.test(part) || (/^0x[0-9a-f]+$/i.test(part) && part.length > 2))
+  )
+  if (!allNumericParts) return false
+  if (parts.length !== 4) return true
+  return parts.some(
+    (part) => /^0x/i.test(part) || (part.length > 1 && part.startsWith('0'))
+  )
+}
+
+function isBlockedIpv4Bytes(b0: number, b1: number, b2: number, _b3: number): boolean {
+  if (b0 === 0 || b0 === 10 || b0 === 127) return true
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true // CGNAT / Tailscale
+  if (b0 === 169 && b1 === 254) return true // Link-local / Cloud metadata
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true // RFC1918
+  if (b0 === 192 && b1 === 0 && (b2 === 0 || b2 === 2)) return true // IETF / TEST-NET-1
+  if (b0 === 192 && b1 === 168) return true // RFC1918
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true // Benchmark / Fake-IP
+  if (b0 === 198 && b1 === 51 && b2 === 100) return true // TEST-NET-2
+  if (b0 === 203 && b1 === 0 && b2 === 113) return true // TEST-NET-3
+  if (b0 >= 224) return true // Multicast / Reserved / Broadcast
+  return false
+}
+
+function parseIpv4Bytes(host: string): [number, number, number, number] | null {
+  const parts = host.split('.')
+  if (parts.length !== 4) return null
+  const nums: number[] = []
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p) || (p.length > 1 && p.startsWith('0'))) return null
+    const n = Number(p)
+    if (n < 0 || n > 255) return null
+    nums.push(n)
+  }
+  return [nums[0], nums[1], nums[2], nums[3]]
+}
+
+function parseIpv6Bytes(rawHost: string): Uint8Array | null {
+  const host = rawHost.toLowerCase()
+  if (!host.includes(':') || host.includes('%')) return null
+  let work = host
+  let ipv4Tail: [number, number, number, number] | null = null
+  if (work.includes('.')) {
+    const lastColon = work.lastIndexOf(':')
+    if (lastColon < 0) return null
+    ipv4Tail = parseIpv4Bytes(work.slice(lastColon + 1))
+    if (!ipv4Tail) return null
+    const hi = ((ipv4Tail[0] << 8) | ipv4Tail[1]).toString(16)
+    const lo = ((ipv4Tail[2] << 8) | ipv4Tail[3]).toString(16)
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`
+  }
+
+  const dblSplit = work.split('::')
+  if (dblSplit.length > 2) return null
+
+  const parseGroups = (seg: string): number[] | null => {
+    if (!seg) return []
+    const items = seg.split(':')
+    const out: number[] = []
+    for (const item of items) {
+      if (!/^[0-9a-f]{1,4}$/.test(item)) return null
+      out.push(parseInt(item, 16))
+    }
+    return out
+  }
+
+  const left = parseGroups(dblSplit[0])
+  if (!left) return null
+  let groups: number[]
+  if (dblSplit.length === 2) {
+    const right = parseGroups(dblSplit[1])
+    if (!right) return null
+    const missing = 8 - (left.length + right.length)
+    if (missing < 1) return null
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right]
+  } else {
+    if (left.length !== 8) return null
+    groups = left
+  }
+
+  const bytes = new Uint8Array(16)
+  for (let i = 0; i < 8; i++) {
+    bytes[i * 2] = (groups[i] >> 8) & 0xff
+    bytes[i * 2 + 1] = groups[i] & 0xff
+  }
+  return bytes
+}
+
+function isBlockedIpv6Bytes(bytes: Uint8Array): boolean {
+  const b0 = bytes[0]
+  const b1 = bytes[1]
+  const b2 = bytes[2]
+  const b3 = bytes[3]
+
+  const allZeroPrefix15 = bytes.slice(0, 15).every((b) => b === 0)
+  // Unspecified (::) and Loopback (::1)
+  if (allZeroPrefix15 && (bytes[15] === 0 || bytes[15] === 1)) return true
+  // Multicast (ff00::/8)
+  if (b0 === 0xff) return true
+  // Unique Local Addresses (fc00::/7)
+  if ((b0 & 0xfe) === 0xfc) return true
+  // Link-Local (fe80::/10)
+  if (b0 === 0xfe && (b1 & 0xc0) === 0x80) return true
+  // Deprecated Site-Local (fec0::/10)
+  if (b0 === 0xfe && (b1 & 0xc0) === 0xc0) return true
+  // Discard-Only (100::/64)
+  if (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((b) => b === 0)) return true
+  // Teredo / IP4P (2001:0::/32)
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true
+  // Benchmarking (2001:2::/48)
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && b3 === 0x02 && bytes[4] === 0 && bytes[5] === 0) {
     return true
   }
-  if (/^169\.254\./.test(host) || /^198\.1[89]\./.test(host)) {
+  // Documentation (2001:db8::/32)
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) return true
+  // Local-use NAT64 (64:ff9b:1::/48)
+  if (b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b && bytes[4] === 0 && bytes[5] === 1) {
     return true
   }
-  // WHATWG URL normalizes IPv4-mapped IPv6 to hex (e.g. [::ffff:169.254.169.254] -> ::ffff:a9fe:a9fe)
-  if (
-    /^::ffff:a9fe:[0-9a-f]{1,4}$/.test(host) ||
-    /^::ffff:0:a9fe:[0-9a-f]{1,4}$/.test(host) ||
-    /^::a9fe:[0-9a-f]{1,4}$/.test(host) ||
-    /^64:ff9b::a9fe:[0-9a-f]{1,4}$/.test(host) ||
-    /^::ffff:169\.254\./.test(host) ||
-    /^::ffff:c61[23]:[0-9a-f]{1,4}$/.test(host) ||
-    /^fe[89ab][0-9a-f]:/.test(host)
-  ) {
-    return true
+  // Well-known NAT64 (64:ff9b::/96)
+  const isNat64 =
+    b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b && bytes.slice(4, 12).every((b) => b === 0)
+  // IPv4-mapped (::ffff:0:0/96)
+  const isV4Mapped =
+    bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff
+  // IPv4-translated (::ffff:0:0:0/96)
+  const isV4Translated =
+    bytes.slice(0, 8).every((b) => b === 0) &&
+    bytes[8] === 0xff &&
+    bytes[9] === 0xff &&
+    bytes[10] === 0x00 &&
+    bytes[11] === 0x00
+  // IPv4-compatible (::/96)
+  const isV4Compat = bytes.slice(0, 12).every((b) => b === 0)
+  if (isNat64 || isV4Mapped || isV4Translated || isV4Compat) {
+    if (isBlockedIpv4Bytes(bytes[12], bytes[13], bytes[14], bytes[15])) return true
+  }
+  // 6to4 (2002::/16)
+  if (b0 === 0x20 && b1 === 0x02) {
+    if (isBlockedIpv4Bytes(bytes[2], bytes[3], bytes[4], bytes[5])) return true
   }
   return false
+}
+
+function isBlockedHostLiteral(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host || host.includes('%')) return true
+  if (METADATA_HOSTS.has(host)) return true
+  if (host === '0.0.0.0' || host === '::' || host === '::1') return true
+  if (INTERNAL_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true
+  if (isNonStandardIpv4Literal(host)) return true
+
+  if (/^[0-9.]+$/.test(host)) {
+    const v4 = parseIpv4Bytes(host)
+    return v4 === null || isBlockedIpv4Bytes(v4[0], v4[1], v4[2], v4[3])
+  }
+  if (host.includes(':')) {
+    const v6 = parseIpv6Bytes(host)
+    // Fail-closed if an IPv6-like literal cannot be cleanly parsed
+    return v6 === null || isBlockedIpv6Bytes(v6)
+  }
+  return false
+}
+
+function extractRawAuthorityHost(rawUrl: string): string {
+  const schemeSep = rawUrl.indexOf('://')
+  if (schemeSep < 0) return ''
+  const afterScheme = rawUrl.slice(schemeSep + 3)
+  const endIdx = afterScheme.search(/[/?#]/)
+  const authority = endIdx >= 0 ? afterScheme.slice(0, endIdx) : afterScheme
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']')
+    return close > 0 ? authority.slice(1, close) : authority
+  }
+  const colonIdx = authority.lastIndexOf(':')
+  return colonIdx > 0 ? authority.slice(0, colonIdx) : authority
 }
 
 export function validateAiBaseUrl(rawUrl: string): { ok: boolean; error?: string } {
   const trimmed = rawUrl.trim()
   if (!trimmed) return { ok: true }
+  if (trimmed.length > 1024) {
+    return { ok: false, error: 'AI Base URL exceeds maximum length.' }
+  }
+  if (/[\u0000-\u001f\u007f\s\\]/.test(trimmed)) {
+    return { ok: false, error: 'AI Base URL contains illegal characters.' }
+  }
   if (trimmed.includes('@')) {
     return { ok: false, error: 'AI Base URL must not contain credentials.' }
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { ok: false, error: 'AI Base URL must not contain query parameters or fragments.' }
+  }
+  const rawAuthHost = extractRawAuthorityHost(trimmed).toLowerCase().replace(/\.+$/, '')
+  if (rawAuthHost.includes('%')) {
+    return { ok: false, error: 'IPv6 Zone IDs are not permitted in AI Base URL.' }
+  }
+  if (isNonStandardIpv4Literal(rawAuthHost)) {
+    return { ok: false, error: 'Non-standard IPv4 host literals are blocked.' }
   }
   let parsed: URL
   try {
@@ -234,28 +437,155 @@ export function validateAiBaseUrl(rawUrl: string): { ok: boolean; error?: string
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'AI Base URL must not contain credentials.' }
   }
+  if (parsed.port === '0') {
+    return { ok: false, error: 'AI Base URL port must be between 1 and 65535.' }
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'AI Base URL must not contain query parameters or fragments.' }
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-  if (isBlockedMetadataOrLinkLocalHost(host)) {
-    return { ok: false, error: 'Metadata or link-local IP endpoints are blocked.' }
+  if (!host) {
+    return { ok: false, error: 'AI Base URL is missing a valid host.' }
   }
-  if (parsed.protocol === 'https:') {
-    return { ok: true }
+  const isLocal = host === '127.0.0.1' || host === 'localhost'
+  if (parsed.protocol === 'http:') {
+    if (isLocal) return { ok: true }
+    return {
+      ok: false,
+      error: 'AI Base URL must use https:// (only http://127.0.0.1 or http://localhost allowed locally).',
+    }
   }
-  if (parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost')) {
-    return { ok: true }
+  if (parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: 'AI Base URL must use https:// (only http://127.0.0.1 or http://localhost allowed locally).',
+    }
   }
-  return {
-    ok: false,
-    error: 'AI Base URL must use https:// (only http://127.0.0.1 or http://localhost allowed locally).',
+  if (!isLocal && isBlockedHostLiteral(host)) {
+    return { ok: false, error: 'Private, internal, metadata, or link-local endpoints are blocked.' }
+  }
+  return { ok: true }
+}
+
+/**
+ * Shared public HTTP(S) URL validator (Android VpnSettingsStore.isValidHttpUrl parity).
+ * Strictly rejects localhost, loopback (including shorthand like 127.1), RFC1918, CGNAT/Tailscale
+ * (100.64.0.0/10), cloud metadata, IPv6 private/link-local/zone IDs, `.local` / `.ts.net`,
+ * credentials (`@`), fragments (`#`), and illegal characters.
+ */
+export function isPublicHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.length > 512) return false
+  if (/[\u0000-\u001f\u007f\s\\]/.test(trimmed)) return false
+  if (trimmed.includes('@') || trimmed.includes('#')) return false
+  const rawAuthHost = extractRawAuthorityHost(trimmed).toLowerCase().replace(/\.+$/, '')
+  if (!rawAuthHost || rawAuthHost.includes('%') || isNonStandardIpv4Literal(rawAuthHost)) {
+    return false
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.username || parsed.password || parsed.hash) return false
+  if (parsed.port === '0') return false
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host || host === 'localhost' || isBlockedHostLiteral(host)) {
+    return false
+  }
+  return true
+}
+
+export interface ConcordCodedError extends Error {
+  code?: string
+}
+
+export function isIpcConnectingError(err: unknown): boolean {
+  if (!err) return false
+  if (typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ipc_connecting') {
+    return true
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  return /\bipc_connecting\b/i.test(msg)
+}
+
+function createAbortError(message = 'Request cancelled'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function isIpcConnectingPayload(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+  const obj = parsed as Record<string, unknown>
+  return (
+    obj.code === 'ipc_connecting' ||
+    obj.error === 'ipc_connecting' ||
+    obj.kind === 'ipc_connecting' ||
+    obj.state === 'ipc_connecting'
+  )
+}
+
+function parseBridgeError(raw: string): ConcordCodedError {
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: string
+      message?: string
+      code?: string
+      kind?: string
+      state?: string
+    }
+    const err: ConcordCodedError = new Error(parsed.message || parsed.error || raw)
+    if (
+      parsed.code === 'ipc_connecting' ||
+      parsed.error === 'ipc_connecting' ||
+      parsed.kind === 'ipc_connecting' ||
+      parsed.state === 'ipc_connecting'
+    ) {
+      err.code = 'ipc_connecting'
+    } else if (typeof parsed.code === 'string' && parsed.code) {
+      err.code = parsed.code
+    }
+    return err
+  } catch {
+    const err: ConcordCodedError = new Error(raw)
+    if (/\bipc_connecting\b/i.test(raw)) {
+      err.code = 'ipc_connecting'
+    }
+    return err
   }
 }
 
-function parseBridgeError(raw: string): Error {
+function parseDeepLinkPayload(raw: string | null | undefined): DeepLinkPayload | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
   try {
-    const parsed = JSON.parse(raw) as { error?: string; message?: string }
-    return new Error(parsed.error || parsed.message || raw)
+    const parsed = JSON.parse(trimmed) as { url?: unknown; name?: unknown }
+    if (parsed && typeof parsed === 'object' && typeof parsed.url === 'string' && parsed.url.trim()) {
+      const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : undefined
+      return { url: parsed.url.trim(), name }
+    }
   } catch {
-    return new Error(raw)
+    // ignore malformed payload
+  }
+  return null
+}
+
+function parseNavTab(raw: string | null | undefined): NavTab | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return VALID_NAV_TABS.has(trimmed) ? (trimmed as NavTab) : null
+}
+
+function applySafeAreaInset(prop: '--safe-top' | '--safe-bottom', px: number): void {
+  if (typeof document === 'undefined' || !Number.isFinite(px) || px < 0) return
+  const next = `${Math.round(px)}px`
+  const root = document.documentElement
+  if (root.style.getPropertyValue(prop) !== next) {
+    root.style.setProperty(prop, next)
   }
 }
 
@@ -269,7 +599,15 @@ export class ConcordRpcClient {
   private activeStreamRestarters = new Set<(sendCancel: boolean) => void>()
   private vpnListeners = new Set<(status: VpnStatus) => void>()
   private reconnectListeners = new Set<() => void>()
+  private deepLinkListeners = new Set<(payload: DeepLinkPayload) => void>()
+  private openTabListeners = new Set<(tab: NavTab) => void>()
+  private backHandler: (() => boolean) | null = null
+  private pendingDeepLink: DeepLinkPayload | null = null
+  private pendingOpenTab: NavTab | null = null
   private lastVpnStatus: VpnStatus | null = null
+  private lastVpnSettings: VpnSettings | null = null
+  private lastProfiles: { activeId: string | null; profiles: ProfileRecord[] } | null = null
+  private lastBypassPackages: string[] | null = null
   private hasPushedVpnState = false
   private lastHandledGeneration = 0
   private pendingReconnectBeforeListener = false
@@ -309,16 +647,20 @@ export class ConcordRpcClient {
           this.pendingRpc.delete(idKey)
           window.clearTimeout(pending.timer)
           if (msg.error && typeof msg.error === 'object') {
-            const errObj = msg.error as { message?: string; data?: { state?: string; kind?: string } }
+            const errObj = msg.error as {
+              code?: string | number
+              message?: string
+              data?: { state?: string; kind?: string }
+            }
             if (errObj.data?.state === 'hello_required' && !pending.retriedHello) {
               if (pending.isCancelled?.()) {
-                pending.reject(new Error('Request cancelled'))
+                pending.reject(createAbortError())
                 return
               }
               this.ensureHello()
                 .then(() => {
                   if (pending.isCancelled?.()) {
-                    throw new Error('Request cancelled')
+                    throw createAbortError()
                   }
                   return this.rpcRaw(
                     pending.method,
@@ -332,7 +674,16 @@ export class ConcordRpcClient {
                 .then(pending.resolve, pending.reject)
               return
             }
-            pending.reject(new Error(errObj.message || 'Concord RPC error'))
+            const err: ConcordCodedError = new Error(errObj.message || 'Concord RPC error')
+            if (
+              errObj.code === 'ipc_connecting' ||
+              errObj.data?.kind === 'ipc_connecting' ||
+              errObj.data?.state === 'ipc_connecting' ||
+              errObj.message === 'ipc_connecting'
+            ) {
+              err.code = 'ipc_connecting'
+            }
+            pending.reject(err)
             return
           }
           pending.resolve(msg.result)
@@ -379,13 +730,40 @@ export class ConcordRpcClient {
     }
 
     window.__prismeInsets = (topPx: number, bottomPx: number) => {
-      if (typeof document === 'undefined') return
-      const root = document.documentElement
-      if (Number.isFinite(topPx) && topPx >= 0) {
-        root.style.setProperty('--safe-top', `${Math.round(topPx)}px`)
+      applySafeAreaInset('--safe-top', topPx)
+      applySafeAreaInset('--safe-bottom', bottomPx)
+    }
+
+    window.__prismeDeepLink = (payloadJson: string) => {
+      const parsed = parseDeepLinkPayload(payloadJson)
+      if (!parsed) return
+      if (this.deepLinkListeners.size === 0) {
+        this.pendingDeepLink = parsed
+        return
       }
-      if (Number.isFinite(bottomPx) && bottomPx >= 0) {
-        root.style.setProperty('--safe-bottom', `${Math.round(bottomPx)}px`)
+      for (const fn of Array.from(this.deepLinkListeners)) {
+        fn(parsed)
+      }
+    }
+
+    window.__prismeOpenTab = (tabName: string) => {
+      const parsed = parseNavTab(tabName)
+      if (!parsed) return
+      if (this.openTabListeners.size === 0) {
+        this.pendingOpenTab = parsed
+        return
+      }
+      for (const fn of Array.from(this.openTabListeners)) {
+        fn(parsed)
+      }
+    }
+
+    window.__prismeHandleBack = (): boolean => {
+      if (!this.backHandler) return false
+      try {
+        return Boolean(this.backHandler())
+      } catch {
+        return false
       }
     }
 
@@ -466,6 +844,83 @@ export class ConcordRpcClient {
     return () => this.reconnectListeners.delete(listener)
   }
 
+  onDeepLink(cb: (payload: DeepLinkPayload) => void): () => void {
+    this.deepLinkListeners.add(cb)
+    if (this.pendingDeepLink) {
+      const queued = this.pendingDeepLink
+      this.pendingDeepLink = null
+      queueMicrotask(() => {
+        if (this.deepLinkListeners.has(cb)) {
+          cb(queued)
+        }
+      })
+    }
+    return () => this.deepLinkListeners.delete(cb)
+  }
+
+  onOpenTab(cb: (tab: NavTab) => void): () => void {
+    this.openTabListeners.add(cb)
+    if (this.pendingOpenTab) {
+      const queued = this.pendingOpenTab
+      this.pendingOpenTab = null
+      queueMicrotask(() => {
+        if (this.openTabListeners.has(cb)) {
+          cb(queued)
+        }
+      })
+    }
+    return () => this.openTabListeners.delete(cb)
+  }
+
+  consumePendingDeepLink(): DeepLinkPayload | null {
+    if (this.pendingDeepLink) {
+      const queued = this.pendingDeepLink
+      this.pendingDeepLink = null
+      return queued
+    }
+    const bridge = typeof window !== 'undefined' ? window.PrismeConcordBridge : undefined
+    if (!bridge?.consumePendingDeepLink) return null
+    try {
+      return parseDeepLinkPayload(bridge.consumePendingDeepLink())
+    } catch {
+      return null
+    }
+  }
+
+  consumePendingOpenTab(): NavTab | null {
+    if (this.pendingOpenTab) {
+      const queued = this.pendingOpenTab
+      this.pendingOpenTab = null
+      return queued
+    }
+    const bridge = typeof window !== 'undefined' ? window.PrismeConcordBridge : undefined
+    if (!bridge?.consumePendingOpenTab) return null
+    try {
+      return parseNavTab(bridge.consumePendingOpenTab())
+    } catch {
+      return null
+    }
+  }
+
+  setBackHandler(fn: (() => boolean) | null): () => void {
+    this.backHandler = fn
+    if (typeof window !== 'undefined') {
+      window.__prismeHandleBack = (): boolean => {
+        if (!this.backHandler) return false
+        try {
+          return Boolean(this.backHandler())
+        } catch {
+          return false
+        }
+      }
+    }
+    return () => {
+      if (this.backHandler === fn) {
+        this.backHandler = null
+      }
+    }
+  }
+
   private handleStreamEvent(params: Record<string, unknown> | undefined) {
     if (!params) return
     const subId = Number(params.sub)
@@ -507,7 +962,7 @@ export class ConcordRpcClient {
       'core.hello',
       {
         protocol: { min: 1, max: 1 },
-        client: { name: 'prisme-concord', version: '0.2.10' },
+        client: { name: 'prisme-concord', version: '0.3.0' },
       },
       true,
       10_000
@@ -528,7 +983,8 @@ export class ConcordRpcClient {
     retriedHello = false,
     timeoutMs = 20_000,
     onRetryId?: (newId: number) => void,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    signal?: AbortSignal
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const bridge = window.PrismeConcordBridge
@@ -536,42 +992,87 @@ export class ConcordRpcClient {
         reject(new Error('Native bridge unavailable'))
         return
       }
-      if (isCancelled?.()) {
-        reject(new Error('Request cancelled'))
+      if (signal?.aborted || isCancelled?.()) {
+        reject(createAbortError())
         return
       }
-      const id = this.nextRpcId++
-      onRetryId?.(id)
-      const idKey = String(id)
+      let activeId = this.nextRpcId++
+      let activeIdKey = String(activeId)
+      const notifyId = (nextId: number) => {
+        activeId = nextId
+        activeIdKey = String(nextId)
+        onRetryId?.(nextId)
+      }
+      onRetryId?.(activeId)
+
+      let settled = false
+      let onAbort: (() => void) | null = null
+      const cleanupAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+          onAbort = null
+        }
+      }
+      const finishResolve = (value: unknown) => {
+        if (settled) return
+        settled = true
+        cleanupAbort()
+        resolve(value as T)
+      }
+      const finishReject = (err: Error) => {
+        if (settled) return
+        settled = true
+        cleanupAbort()
+        reject(err)
+      }
+
       const timer = window.setTimeout(() => {
-        if (this.pendingRpc.delete(idKey)) {
-          this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id } })
-          reject(new Error(`RPC timeout: ${method}`))
+        if (this.pendingRpc.delete(activeIdKey)) {
+          this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: activeId } })
+          finishReject(new Error(`RPC timeout: ${method}`))
         }
       }, timeoutMs)
-      this.pendingRpc.set(idKey, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
+
+      if (signal) {
+        onAbort = () => {
+          const pending = this.pendingRpc.get(activeIdKey)
+          if (pending) {
+            this.pendingRpc.delete(activeIdKey)
+            window.clearTimeout(pending.timer)
+          } else {
+            window.clearTimeout(timer)
+          }
+          this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: activeId } })
+          finishReject(createAbortError())
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      const combinedIsCancelled = () => Boolean(signal?.aborted || isCancelled?.())
+
+      this.pendingRpc.set(activeIdKey, {
+        resolve: finishResolve,
+        reject: finishReject,
         timer,
         method,
         params,
         timeoutMs,
         retriedHello,
-        onRetryId,
-        isCancelled,
+        onRetryId: notifyId,
+        isCancelled: combinedIsCancelled,
       })
       const syncErr = bridge.sendRpc(
         JSON.stringify({
           jsonrpc: '2.0',
-          id,
+          id: activeId,
           method,
           params: params ?? {},
         })
       )
       if (syncErr && syncErr.trim().length > 0) {
-        this.pendingRpc.delete(idKey)
+        this.pendingRpc.delete(activeIdKey)
         window.clearTimeout(timer)
-        reject(parseBridgeError(syncErr))
+        finishReject(parseBridgeError(syncErr))
       }
     })
   }
@@ -737,7 +1238,9 @@ export class ConcordRpcClient {
           }
           if (closed || !stream.active || currentSub !== stream) return
           stream.active = false
-          console.warn(`[prisme-concord] stream ${method} error:`, err.message)
+          if (!isIpcConnectingError(err)) {
+            console.warn(`[prisme-concord] stream ${method} error:`, err.message)
+          }
           if (!autoRestart) {
             failNonRestarting(err, false)
           } else {
@@ -772,7 +1275,9 @@ export class ConcordRpcClient {
         if (currentPendingKey === idKey) currentPendingKey = null
         stream.active = false
         const err = parseBridgeError(syncErr)
-        console.warn(`[prisme-concord] stream ${method} sync send error:`, err.message)
+        if (!isIpcConnectingError(err)) {
+          console.warn(`[prisme-concord] stream ${method} sync send error:`, err.message)
+        }
         if (!autoRestart) {
           failNonRestarting(err, false)
         } else {
@@ -839,19 +1344,22 @@ export class ConcordRpcClient {
         if (
           typeof parsed.ipcGeneration === 'number' &&
           Number.isFinite(parsed.ipcGeneration) &&
-          parsed.ipcGeneration > this.lastHandledGeneration
+          parsed.ipcGeneration > 0
         ) {
-          this.lastHandledGeneration = parsed.ipcGeneration
+          if (parsed.ipcGeneration >= this.lastHandledGeneration) {
+            this.lastHandledGeneration = parsed.ipcGeneration
+            this.pendingReconnectBeforeListener = false
+          }
         }
         if (typeof parsed.safeTop === 'number') {
-          document.documentElement.style.setProperty('--safe-top', `${Math.round(parsed.safeTop)}px`)
+          applySafeAreaInset('--safe-top', parsed.safeTop)
         }
         if (typeof parsed.safeBottom === 'number') {
-          document.documentElement.style.setProperty('--safe-bottom', `${Math.round(parsed.safeBottom)}px`)
+          applySafeAreaInset('--safe-bottom', parsed.safeBottom)
         }
         return {
           platform: 'android',
-          version: parsed.version || '0.2.10',
+          version: parsed.version || '0.3.0',
           rpcReady: parsed.rpcReady ?? true,
           vpnState: parsed.vpnState ?? 'OFF',
           vpnError: parsed.vpnError ?? null,
@@ -867,7 +1375,7 @@ export class ConcordRpcClient {
     if (this.isNative) {
       return {
         platform: 'android',
-        version: '0.2.10',
+        version: '0.3.0',
         rpcReady: false,
         vpnState: this.lastVpnStatus?.state ?? 'OFF',
         vpnError: this.lastVpnStatus?.error ?? null,
@@ -877,7 +1385,7 @@ export class ConcordRpcClient {
     const vpn = this.demo.getVpnState()
     return {
       platform: 'demo',
-      version: '0.2.10-demo',
+      version: '0.3.0-demo',
       rpcReady: true,
       vpnState: vpn.state,
       vpnError: vpn.error,
@@ -970,21 +1478,67 @@ export class ConcordRpcClient {
     window.PrismeConcordBridge?.setSystemBarStyle?.(isDark)
   }
 
+  async readClipboardText(): Promise<string> {
+    const bridge = typeof window !== 'undefined' ? window.PrismeConcordBridge : undefined
+    if (typeof bridge?.readClipboardText === 'function') {
+      return String(bridge.readClipboardText() ?? '')
+    }
+    if (this.isNative) {
+      const err: ConcordCodedError = new Error('Clipboard bridge unavailable')
+      err.code = 'clipboard_unavailable'
+      throw err
+    }
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
+      const err: ConcordCodedError = new Error('Clipboard API unavailable')
+      err.code = 'clipboard_unavailable'
+      throw err
+    }
+    return await navigator.clipboard.readText()
+  }
+
   // ---- v2 Bridge Contract (#109 / #111) ----
+
+  private updateCachedVpnSettings(
+    settings?: VpnSettings,
+    fallbackPatch?: Partial<VpnSettings>
+  ): void {
+    if (settings) {
+      const raw = settings as VpnSettings & Record<string, unknown>
+      this.lastVpnSettings = {
+        ...DEFAULT_VPN_SETTINGS,
+        ...sanitizeVpnSettingsPatch(raw),
+        tailscaleHasAuthKey: Boolean(raw.tailscaleHasAuthKey),
+        aiHasApiKey: Boolean(raw.aiHasApiKey),
+      }
+      return
+    }
+    if (fallbackPatch && this.lastVpnSettings) {
+      this.lastVpnSettings = {
+        ...this.lastVpnSettings,
+        ...fallbackPatch,
+      }
+    }
+  }
 
   getVpnSettings(): VpnSettings {
     const bridge = window.PrismeConcordBridge
     if (bridge?.getVpnSettings) {
       try {
-        const parsed = JSON.parse(bridge.getVpnSettings()) as Partial<VpnSettings>
-        return {
+        const parsed = JSON.parse(bridge.getVpnSettings()) as Partial<VpnSettings> &
+          Record<string, unknown>
+        if (isIpcConnectingPayload(parsed)) {
+          return this.lastVpnSettings ? { ...this.lastVpnSettings } : { ...DEFAULT_VPN_SETTINGS }
+        }
+        const merged: VpnSettings = {
           ...DEFAULT_VPN_SETTINGS,
           ...sanitizeVpnSettingsPatch(parsed),
           tailscaleHasAuthKey: Boolean(parsed.tailscaleHasAuthKey),
           aiHasApiKey: Boolean(parsed.aiHasApiKey),
         }
+        this.lastVpnSettings = merged
+        return { ...merged }
       } catch {
-        return { ...DEFAULT_VPN_SETTINGS }
+        return this.lastVpnSettings ? { ...this.lastVpnSettings } : { ...DEFAULT_VPN_SETTINGS }
       }
     }
     return this.demo.getVpnSettings()
@@ -993,40 +1547,20 @@ export class ConcordRpcClient {
   private validateAndSanitizeVpnPatch(
     partial: Partial<VpnSettings>
   ): { ok: true; safePartial: Partial<VpnSettings> } | { ok: false; error: string } {
-    if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
-      return { ok: false, error: 'Invalid settings patch.' }
+    const baseCheck = validateVpnSettingsPatch(partial)
+    if (!baseCheck.ok) {
+      return { ok: false, error: baseCheck.error }
     }
-    if (
-      typeof partial.tailscaleDialerProxy === 'string' &&
-      partial.tailscaleDialerProxy.trim().toUpperCase() === 'TAILSCALE'
-    ) {
-      return { ok: false, error: 'TAILSCALE cannot be used as its own dialer proxy.' }
-    }
-    if (typeof partial.tailscaleHostname === 'string' && partial.tailscaleHostname.trim().length > 63) {
-      return { ok: false, error: 'Tailscale hostname must be 63 characters or fewer.' }
-    }
-    if (typeof partial.tailscaleControlUrl === 'string' && partial.tailscaleControlUrl.trim().length > 0) {
-      const ctrl = partial.tailscaleControlUrl.trim()
-      if (ctrl.includes('@')) {
-        return { ok: false, error: 'Control URL must not contain credentials.' }
+    if (typeof partial.testUrl === 'string' && partial.testUrl.trim().length > 0) {
+      if (!isPublicHttpUrl(partial.testUrl)) {
+        return { ok: false, error: 'Delay test URL must be a valid public http:// or https:// URL.' }
       }
-      try {
-        const u = new URL(ctrl)
-        if (u.protocol !== 'https:' || u.username || u.password) {
-          return { ok: false, error: 'Custom control URL must use https:// without userinfo.' }
-        }
-      } catch {
-        return { ok: false, error: 'Invalid custom control URL.' }
-      }
-    }
-    if (typeof partial.aiSystemPrompt === 'string' && partial.aiSystemPrompt.length > 800) {
-      return { ok: false, error: 'AI system prompt must be 800 characters or fewer.' }
     }
     if (typeof partial.aiBaseUrl === 'string' && partial.aiBaseUrl.trim().length > 0) {
       const check = validateAiBaseUrl(partial.aiBaseUrl)
       if (!check.ok) return { ok: false, error: check.error || 'Invalid AI Base URL.' }
     }
-    return { ok: true, safePartial: sanitizeVpnSettingsPatch(partial) }
+    return { ok: true, safePartial: baseCheck.patch }
   }
 
   updateVpnSettings(
@@ -1039,12 +1573,16 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.updateVpnSettings) {
       try {
-        return JSON.parse(bridge.updateVpnSettings(JSON.stringify(safePartial))) as {
+        const res = JSON.parse(bridge.updateVpnSettings(JSON.stringify(safePartial))) as {
           ok: boolean
           settings?: VpnSettings
           restartRequired?: boolean
           error?: string
         }
+        if (res.ok) {
+          this.updateCachedVpnSettings(res.settings, safePartial)
+        }
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Update failed' }
       }
@@ -1070,8 +1608,12 @@ export class ConcordRpcClient {
         }>((reqId) => {
           bridge.updateVpnSettingsAsync!(reqId, JSON.stringify(safePartial))
         }, 190_000)
+        const ok = res?.ok !== false
+        if (ok) {
+          this.updateCachedVpnSettings(res?.settings, safePartial)
+        }
         return {
-          ok: res?.ok !== false,
+          ok,
           settings: res?.settings,
           restartRequired: res?.restartRequired,
           error: res?.error,
@@ -1098,9 +1640,16 @@ export class ConcordRpcClient {
         }>((reqId) => {
           bridge.setTailscaleAuthKey!(reqId, cleanKey)
         }, 50_000)
+        const ok = res.ok !== false
+        const tailscaleHasAuthKey = Boolean(
+          res.tailscaleHasAuthKey ?? res.hasAuthKey ?? cleanKey.length > 0
+        )
+        if (ok && this.lastVpnSettings) {
+          this.lastVpnSettings = { ...this.lastVpnSettings, tailscaleHasAuthKey }
+        }
         return {
-          ok: res.ok !== false,
-          tailscaleHasAuthKey: Boolean(res.tailscaleHasAuthKey ?? res.hasAuthKey ?? cleanKey.length > 0),
+          ok,
+          tailscaleHasAuthKey,
           error: res.error,
         }
       } catch (err) {
@@ -1131,9 +1680,14 @@ export class ConcordRpcClient {
         }>((reqId) => {
           bridge.setAiApiKey!(reqId, cleanKey)
         }, 15_000)
+        const ok = res.ok !== false
+        const aiHasApiKey = Boolean(res.aiHasApiKey ?? res.hasApiKey ?? cleanKey.length > 0)
+        if (ok && this.lastVpnSettings) {
+          this.lastVpnSettings = { ...this.lastVpnSettings, aiHasApiKey }
+        }
         return {
-          ok: res.ok !== false,
-          aiHasApiKey: Boolean(res.aiHasApiKey ?? res.hasApiKey ?? cleanKey.length > 0),
+          ok,
+          aiHasApiKey,
           error: res.error,
         }
       } catch (err) {
@@ -1237,8 +1791,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.2.10',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 11,
+          versionName: parsed.versionName || '0.3.0',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 12,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -1249,8 +1803,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.2.10',
-      versionCode: 11,
+      versionName: '0.3.0',
+      versionCode: 12,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',
@@ -1543,21 +2097,50 @@ export class ConcordRpcClient {
     const cleanExpected = expected?.trim() || ''
     if (this.isNative) {
       let finished = false
+      let watchdogTimer: number | null = null
+      const watchdogMs = Math.max(timeoutMs * 2, 20_000)
       const params: Record<string, unknown> = { proxies }
       if (cleanUrl) params.url = cleanUrl
       if (timeoutMs > 0) params.timeout = timeoutMs
       if (concurrency > 0) params.concurrency = concurrency
       if (cleanExpected) params.expected = cleanExpected
-      const unsub = this.subscribeNativeStream<Record<string, never>, DelayRunEvent>(
+
+      const clearWatchdog = () => {
+        if (watchdogTimer !== null) {
+          window.clearTimeout(watchdogTimer)
+          watchdogTimer = null
+        }
+      }
+
+      let unsub = () => {}
+      const armWatchdog = () => {
+        clearWatchdog()
+        if (finished) return
+        watchdogTimer = window.setTimeout(() => {
+          watchdogTimer = null
+          if (finished) return
+          finished = true
+          unsub()
+          onError?.(new Error('Delay batch timed out waiting for results'))
+        }, watchdogMs)
+      }
+
+      unsub = this.subscribeNativeStream<Record<string, never>, DelayRunEvent>(
         'delay.run',
         params,
-        () => {},
+        () => {
+          armWatchdog()
+        },
         (events) => {
+          if (events.length > 0 && !finished) {
+            armWatchdog()
+          }
           for (const ev of events) {
             if (ev.type === 'result') {
               onResult({ name: ev.name, url: ev.url, value: ev.value })
             } else if (ev.type === 'done' && !finished) {
               finished = true
+              clearWatchdog()
               unsub()
               onDone()
             }
@@ -1569,12 +2152,15 @@ export class ConcordRpcClient {
           onError: (err) => {
             if (finished) return
             finished = true
+            clearWatchdog()
             onError?.(err)
           },
         }
       )
+      armWatchdog()
       return () => {
         finished = true
+        clearWatchdog()
         unsub()
       }
     }
@@ -1914,7 +2500,13 @@ export class ConcordRpcClient {
     return this.demo.composeOverride(recipeName)
   }
 
-  async probeOutboundIp(proxy: string, reuse?: string | null): Promise<OutboundIpResult> {
+  async probeOutboundIp(
+    proxy: string,
+    reuse?: string | null,
+    options?: { signal?: AbortSignal }
+  ): Promise<OutboundIpResult> {
+    const signal = options?.signal
+    if (signal?.aborted) throw createAbortError()
     if (this.isNative) {
       return this.rpcRaw<OutboundIpResult>(
         'probe.outboundIp',
@@ -1925,13 +2517,24 @@ export class ConcordRpcClient {
           reuse: reuse ?? null,
         },
         false,
-        42_000
+        42_000,
+        undefined,
+        undefined,
+        signal
       )
     }
-    return this.demo.probeOutboundIp(proxy)
+    const res = await this.demo.probeOutboundIp(proxy)
+    if (signal?.aborted) throw createAbortError()
+    return res
   }
 
-  async probeServices(proxy: string, names: string[] = []): Promise<ServiceProbeItem[]> {
+  async probeServices(
+    proxy: string,
+    names: string[] = [],
+    options?: { signal?: AbortSignal }
+  ): Promise<ServiceProbeItem[]> {
+    const signal = options?.signal
+    if (signal?.aborted) throw createAbortError()
     if (this.isNative) {
       const res = await this.rpcRaw<{ items?: ServiceProbeItem[] }>(
         'probe.services',
@@ -1941,11 +2544,16 @@ export class ConcordRpcClient {
           timeout: 10000,
         },
         false,
-        30_000
+        30_000,
+        undefined,
+        undefined,
+        signal
       )
       return res.items ?? []
     }
-    return this.demo.probeServices(proxy, names)
+    const items = await this.demo.probeServices(proxy, names)
+    if (signal?.aborted) throw createAbortError()
+    return items
   }
 
   // ---- Profiles, Apps & Packs ----
@@ -1956,17 +2564,21 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.listProfiles()) as
           | Array<ProfileRecord & { active?: boolean }>
-          | { activeId?: string | null; profiles?: ProfileRecord[] }
-        if (Array.isArray(parsed)) {
-          const active = parsed.find((p) => p.active)?.id ?? null
-          return { activeId: active, profiles: parsed }
+          | ({ activeId?: string | null; profiles?: ProfileRecord[] } & Record<string, unknown>)
+        if (isIpcConnectingPayload(parsed)) {
+          return this.lastProfiles
+            ? { activeId: this.lastProfiles.activeId, profiles: [...this.lastProfiles.profiles] }
+            : { activeId: null, profiles: [] }
         }
-        return {
-          activeId: parsed.activeId ?? null,
-          profiles: parsed.profiles ?? [],
-        }
+        const out = Array.isArray(parsed)
+          ? { activeId: parsed.find((p) => p.active)?.id ?? null, profiles: parsed }
+          : { activeId: parsed.activeId ?? null, profiles: parsed.profiles ?? [] }
+        this.lastProfiles = { activeId: out.activeId, profiles: [...out.profiles] }
+        return out
       } catch {
-        return { activeId: null, profiles: [] }
+        return this.lastProfiles
+          ? { activeId: this.lastProfiles.activeId, profiles: [...this.lastProfiles.profiles] }
+          : { activeId: null, profiles: [] }
       }
     }
     return this.demo.listProfiles()
@@ -1978,6 +2590,7 @@ export class ConcordRpcClient {
       const res = await this.callBridgeAsync<{ profile?: ProfileRecord } & ProfileRecord>((reqId) => {
         bridge.importProfileUrl!(reqId, name, url)
       }, 50_000)
+      this.lastProfiles = null
       return res.profile ?? res
     }
     return this.demo.importProfileUrl(name, url)
@@ -1990,12 +2603,14 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.importProfileYaml) {
       try {
-        return JSON.parse(bridge.importProfileYaml(name, yaml)) as {
+        const res = JSON.parse(bridge.importProfileYaml(name, yaml)) as {
           ok: boolean
           profile?: ProfileRecord
           warnings?: CoreWarning[]
           error?: string
         }
+        if (res.ok) this.lastProfiles = null
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Import failed' }
       }
@@ -2009,6 +2624,7 @@ export class ConcordRpcClient {
       const res = await this.callBridgeAsync<{ profile?: ProfileRecord } | null>((reqId) => {
         bridge.pickProfileFile!(reqId)
       }, 120_000)
+      if (res?.profile) this.lastProfiles = null
       return res?.profile ?? null
     }
     return null
@@ -2018,7 +2634,13 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.selectProfile) {
       try {
-        return JSON.parse(bridge.selectProfile(id)) as { ok: boolean; warnings?: CoreWarning[]; error?: string }
+        const res = JSON.parse(bridge.selectProfile(id)) as {
+          ok: boolean
+          warnings?: CoreWarning[]
+          error?: string
+        }
+        if (res.ok) this.lastProfiles = null
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Select failed' }
       }
@@ -2033,6 +2655,7 @@ export class ConcordRpcClient {
         const res = await this.callBridgeAsync<{ profile?: ProfileRecord }>((reqId) => {
           bridge.refreshProfile!(reqId, id)
         }, 50_000)
+        this.lastProfiles = null
         return { ok: true, profile: res.profile }
       } catch (err) {
         return {
@@ -2048,7 +2671,9 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.deleteProfile) {
       try {
-        return JSON.parse(bridge.deleteProfile(id)) as { ok: boolean; error?: string }
+        const res = JSON.parse(bridge.deleteProfile(id)) as { ok: boolean; error?: string }
+        if (res.ok) this.lastProfiles = null
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Delete failed' }
       }
@@ -2071,10 +2696,18 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.getBypassPackages) {
       try {
-        const parsed = JSON.parse(bridge.getBypassPackages()) as string[]
-        return Array.isArray(parsed) ? parsed : []
+        const parsed = JSON.parse(bridge.getBypassPackages()) as unknown
+        if (isIpcConnectingPayload(parsed)) {
+          return this.lastBypassPackages ? [...this.lastBypassPackages] : []
+        }
+        if (Array.isArray(parsed)) {
+          const list = parsed.filter((p): p is string => typeof p === 'string')
+          this.lastBypassPackages = [...list]
+          return list
+        }
+        return this.lastBypassPackages ? [...this.lastBypassPackages] : []
       } catch {
-        return []
+        return this.lastBypassPackages ? [...this.lastBypassPackages] : []
       }
     }
     return this.demo.getBypassPackages()
@@ -2084,11 +2717,15 @@ export class ConcordRpcClient {
     const bridge = window.PrismeConcordBridge
     if (bridge?.setBypassPackages) {
       try {
-        return JSON.parse(bridge.setBypassPackages(JSON.stringify(packages))) as {
+        const res = JSON.parse(bridge.setBypassPackages(JSON.stringify(packages))) as {
           ok: boolean
           restartRequired?: boolean
           error?: string
         }
+        if (res.ok) {
+          this.lastBypassPackages = [...packages]
+        }
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Save failed' }
       }

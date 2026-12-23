@@ -6,9 +6,32 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.function.BiFunction
+import java.util.zip.GZIPOutputStream
+import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 class AiCompanionClientTest {
 
@@ -28,6 +51,11 @@ class AiCompanionClientTest {
 
         val ollamaLocalhost = AiCompanionClient.validateAndNormalizeBaseUrl("http://localhost:11434/v1", "openai")
         assertTrue(ollamaLocalhost.isLocalhost)
+
+        val ollamaIpv6Loopback = AiCompanionClient.validateAndNormalizeBaseUrl("http://[::1]:11434/v1/", "openai")
+        assertEquals("http://[::1]:11434/v1", ollamaIpv6Loopback.baseUrl)
+        assertTrue(ollamaIpv6Loopback.isLocalhost)
+        assertEquals("::1", ollamaIpv6Loopback.host)
 
         val blockedUrls = listOf(
             "http://api.openai.com/v1",
@@ -138,7 +166,7 @@ class AiCompanionClientTest {
         assertEquals("https://openrouter.example.com/api/v1/chat/completions", spec.url)
         assertEquals("Bearer $dummyKey", spec.headers["Authorization"])
 
-        // Plaintext http://127.0.0.1 / localhost must NEVER receive the stored cloud API key!
+        // Plaintext http://127.0.0.1 / localhost / [::1] must NEVER receive the stored cloud API key!
         val localSettings = VpnSettings(
             aiEnabled = true,
             aiProvider = "openai",
@@ -151,6 +179,13 @@ class AiCompanionClientTest {
             JSONObject().put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "Hi"))),
         )
         assertFalse("Cleartext localhost must NOT receive Authorization header", localSpec.headers.containsKey("Authorization"))
+
+        val localIpv6Spec = AiCompanionClient.buildRequestSpec(
+            VpnSettings(aiEnabled = true, aiProvider = "openai", aiBaseUrl = "http://[::1]:11434/v1", aiModel = "llama3"),
+            dummyKey,
+            JSONObject().put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "Hi"))),
+        )
+        assertFalse("Cleartext [::1] must NOT receive Authorization header", localIpv6Spec.headers.containsKey("Authorization"))
 
         val localGeminiSettings = VpnSettings(
             aiEnabled = true,
@@ -165,7 +200,7 @@ class AiCompanionClientTest {
         )
         assertFalse("Cleartext localhost must NOT receive x-goog-api-key header", localGeminiSpec.headers.containsKey("x-goog-api-key"))
 
-        // Proxy selection: remote routes via 127.0.0.1:<mixedPort>; localhost or mixedPort=0 stays direct
+        // Proxy selection: remote routes via 127.0.0.1:<mixedPort>; localhost or mixedPort=0 (when failClosed=false) stays direct
         val remoteProxy = AiCompanionClient.selectProxy(spec.endpoint, 7890)
         assertEquals(Proxy.Type.HTTP, remoteProxy.type())
         assertEquals(InetSocketAddress("127.0.0.1", 7890), remoteProxy.address())
@@ -641,6 +676,7 @@ class AiCompanionClientTest {
                             .put("supportedGenerationMethods", JSONArray().put("generateContent")),
                     ),
             )
+            .put("nextPageToken", "tok_page_2")
             .toString()
         val page2 = JSONObject()
             .put(
@@ -663,6 +699,17 @@ class AiCompanionClientTest {
                     ),
             )
             .toString()
+
+        // Verify per-page streaming extractor as well as merged sorting
+        val streamedIds = LinkedHashSet<String>()
+        val (saw1, next1) = AiCompanionClient.extractGeminiPageInto(page1, streamedIds)
+        assertTrue(saw1)
+        assertEquals("tok_page_2", next1)
+        val (saw2, next2) = AiCompanionClient.extractGeminiPageInto(page2, streamedIds)
+        assertTrue(saw2)
+        assertEquals(null, next2)
+        assertEquals(5, streamedIds.size)
+
         val merged = AiCompanionClient.parseGeminiModelsPages(listOf(page1, page2))
         val list = (0 until merged.getJSONArray("models").length())
             .map { merged.getJSONArray("models").getString(it) }
@@ -718,5 +765,995 @@ class AiCompanionClientTest {
         assertEquals(2, coalesced.size)
         assertEquals("user" to "part1\n\npart2", coalesced[0])
         assertEquals("assistant" to "reply1\n\nreply2", coalesced[1])
+    }
+
+    @Test
+    fun blocksIpv6ZoneIdsMalformedIpLiteralsSpecialIpv6RangesAndEnforcesFailClosedProxy() {
+        // 1. IPv6 Zone ID (% / %25) and malformed IP literals MUST Fail-Closed (isBlockedHostLiteral == true)
+        for (badHost in listOf(
+            "[::1%250]",
+            "::1%250",
+            "::1%0",
+            "fe80::1%wlan0",
+            "fd00::1%25wlan0",
+            "[2001:4860:4860::8888%25eth0]",
+            "999.999.999.999",
+            "127.0.0.999",
+            "::1::1",
+            "2001:db8:::1",
+            "[::1",
+            "::1]",
+        )) {
+            assertTrue(
+                "isBlockedHostLiteral must Fail-Closed on $badHost",
+                AiCompanionClient.isBlockedHostLiteral(badHost),
+            )
+        }
+
+        for (zoneOrSpecialUrl in listOf(
+            "https://[::1%250]/v1",
+            "https://[fe80::1%25wlan0]/v1",
+            "https://[fd00::1%25eth0]:8443/v1",
+            "https://[2001:0::1]/v1",
+            "https://[2001:0000:4136:e378:8000:63bf:f7f7:f7f7]/v1",
+            "https://[2001:2::1]/v1",
+            "https://[2001:2:0:ffff::1]/v1",
+            "https://[2001:db8::1]/v1",
+            "https://[2001:db8:abcd::1]/v1",
+            "https://999.999.999.999/v1",
+        )) {
+            val rejected = runCatching {
+                AiCompanionClient.validateAndNormalizeBaseUrl(zoneOrSpecialUrl, "openai")
+            }.isFailure
+            assertTrue("Must reject scoped/special/malformed URL: $zoneOrSpecialUrl", rejected)
+        }
+
+        // Public global IPv6 addresses outside 2001:0::/32, 2001:2::/48, 2001:db8::/32 remain permitted
+        assertFalse(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2001:4860:4860::8888")))
+        assertFalse(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2606:4700:4700::1111")))
+        assertFalse(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2001:2:1::1")))
+        assertTrue(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2001:0::1")))
+        assertTrue(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2001:2::1")))
+        assertTrue(AiCompanionClient.isBlockedResolvedAddress(InetAddress.getByName("2001:db8::1")))
+
+        // 2. Fail-Closed proxy behavior: remote AI endpoints refuse NO_PROXY when VPN requires proxy,
+        // while loopback Ollama endpoints (127.0.0.1 / localhost / ::1) still permit direct connection.
+        val remoteEndpoint = AiCompanionClient.validateAndNormalizeBaseUrl("https://api.openai.com/v1", "openai")
+        val failClosedSelect = runCatching {
+            AiCompanionClient.selectProxy(
+                endpoint = remoteEndpoint,
+                localHttpProxyPort = 0,
+                failClosedWhenProxyUnavailable = true,
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected IOException when remote proxy unavailable", failClosedSelect is IOException)
+
+        for (loopbackUrl in listOf(
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        )) {
+            val localEp = AiCompanionClient.validateAndNormalizeBaseUrl(loopbackUrl, "openai")
+            assertEquals(
+                "Loopback LLM $loopbackUrl must stay direct even under failClosedWhenProxyUnavailable",
+                Proxy.NO_PROXY,
+                AiCompanionClient.selectProxy(localEp, localHttpProxyPort = 0, failClosedWhenProxyUnavailable = true),
+            )
+        }
+
+        val remoteSettings = VpnSettings(
+            aiEnabled = true,
+            aiProvider = "openai",
+            aiBaseUrl = "https://api.openai.com/v1",
+            aiModel = "gpt-4o-mini",
+        )
+        val dummyKey = "sk-" + "failclosed-unit-test-key-123456"
+        val userPayload = JSONObject().put(
+            "messages",
+            JSONArray().put(JSONObject().put("role", "user").put("content", "Ping")),
+        )
+
+        val chatNoProxyErr = runCatching {
+            AiCompanionClient.chat(
+                settings = remoteSettings,
+                apiKey = dummyKey,
+                payload = userPayload,
+                localHttpProxyPort = 0,
+                failClosedWhenProxyUnavailable = true,
+            )
+        }.exceptionOrNull()
+        assertTrue("chat() must fail-closed with IOException when proxy port is 0", chatNoProxyErr is IOException)
+        assertFalse(chatNoProxyErr!!.message.orEmpty().contains(dummyKey))
+
+        val listNoProxyErr = runCatching {
+            AiCompanionClient.listModels(
+                settings = remoteSettings,
+                apiKey = dummyKey,
+                localHttpProxyPort = 0,
+                failClosedWhenProxyUnavailable = true,
+            )
+        }.exceptionOrNull()
+        assertTrue("listModels() must fail-closed with IOException when proxy port is 0", listNoProxyErr is IOException)
+
+        // Dead local proxy port must ALSO fail-closed (never silently fall back to direct)
+        val closedPort = ServerSocket(0).use { it.localPort }
+        val chatDeadProxyErr = runCatching {
+            AiCompanionClient.chat(
+                settings = remoteSettings,
+                apiKey = dummyKey,
+                payload = userPayload,
+                localHttpProxyPort = closedPort,
+                failClosedWhenProxyUnavailable = true,
+            )
+        }.exceptionOrNull()
+        assertTrue("chat() must fail-closed when local proxy port refuses connection", chatDeadProxyErr is IOException)
+
+        // Loopback local LLM server succeeds directly even when failClosedWhenProxyUnavailable = true and proxyPort = 0!
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                runCatching {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val jsonBody = JSONObject()
+                            .put("data", JSONArray().put(JSONObject().put("id", "llama3.2")))
+                            .toString()
+                        val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
+                        val respHeader = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${bodyBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        sock.getOutputStream().apply {
+                            write(respHeader.toByteArray(Charsets.UTF_8))
+                            write(bodyBytes)
+                            flush()
+                        }
+                    }
+                }
+            }
+            worker.isDaemon = true
+            worker.start()
+
+            val ollamaSettings = VpnSettings(
+                aiEnabled = true,
+                aiProvider = "openai",
+                aiBaseUrl = "http://127.0.0.1:$port/v1",
+                aiModel = "llama3.2",
+            )
+            val modelsResp = AiCompanionClient.listModels(
+                settings = ollamaSettings,
+                apiKey = dummyKey,
+                localHttpProxyPort = 0,
+                failClosedWhenProxyUnavailable = true,
+            )
+            assertEquals("llama3.2", modelsResp.getJSONArray("models").getString(0))
+        }
+
+        // 3. Exception formatting supplements class simpleName when message is null or blank
+        val timeoutMsg = AiCompanionClient.formatSafeFailureMessage(SocketTimeoutException(), dummyKey)
+        assertTrue("Expected SocketTimeoutException in '$timeoutMsg'", timeoutMsg.contains("SocketTimeoutException"))
+
+        val blankEofMsg = AiCompanionClient.formatSafeFailureMessage(EOFException("   "), dummyKey)
+        assertTrue("Expected EOFException in '$blankEofMsg'", blankEofMsg.contains("EOFException"))
+
+        val secretErrMsg = AiCompanionClient.formatSafeFailureMessage(
+            IllegalStateException("Rejected Bearer $dummyKey"),
+            dummyKey,
+        )
+        assertFalse(secretErrMsg.contains(dummyKey))
+        assertTrue(secretErrMsg.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun malformedAndObfuscatedIpLiteralsFailClosedWithZeroOsDnsInvocations() {
+        val dnsCalls = AtomicInteger(0)
+        val originalResolver = AiCompanionClient.dnsResolver
+        AiCompanionClient.dnsResolver = { host ->
+            dnsCalls.incrementAndGet()
+            throw AssertionError("OS DNS must NEVER be invoked for literal check: $host")
+        }
+        try {
+            for (badLiteral in listOf(
+                "999.999.999.999",
+                "127.0.0.999",
+                "256.1.1.1",
+                "01.1.1.1",
+                "127.1",
+                "1.1",
+                "2852039166",
+                "0x7f000001",
+                "127.0.0.0x1",
+                "127.0.0.0x1g",
+                "127..0x1",
+                "1..1.1.1",
+                "::1::1",
+                "2001:db8:::1",
+                "1:2:3:4:5:6:7:8:9",
+                "1:2:3:4:5:6:7::8",
+                "[not-an-ipv6]",
+                "::ffff:999.999.999.999",
+                "::ffff:127.1",
+            )) {
+                assertTrue(
+                    "Malformed/non-standard literal $badLiteral must Fail-Closed",
+                    AiCompanionClient.isBlockedHostLiteral(badLiteral),
+                )
+                val directErr = runCatching {
+                    AiCompanionClient.resolveAndVerifySafeAddresses(badLiteral, usingProxy = false)
+                }.exceptionOrNull()
+                assertTrue(
+                    "resolveAndVerifySafeAddresses(usingProxy=false) must throw SecurityException for $badLiteral, got $directErr",
+                    directErr is SecurityException,
+                )
+                val proxiedErr = runCatching {
+                    AiCompanionClient.resolveAndVerifySafeAddresses(badLiteral, usingProxy = true)
+                }.exceptionOrNull()
+                assertTrue(
+                    "resolveAndVerifySafeAddresses(usingProxy=true) must throw SecurityException for $badLiteral, got $proxiedErr",
+                    proxiedErr is SecurityException,
+                )
+            }
+
+            // Valid public IPv4 and IPv6 literals must also resolve strictly in-memory without OS DNS!
+            assertFalse(AiCompanionClient.isBlockedHostLiteral("1.1.1.1"))
+            assertFalse(AiCompanionClient.isBlockedHostLiteral("[2001:4860:4860::8888]"))
+            val resolvedV4 = AiCompanionClient.resolveAndVerifySafeAddresses("1.1.1.1", usingProxy = false)
+            assertEquals(1, resolvedV4.size)
+            assertEquals("1.1.1.1", resolvedV4.single().hostAddress)
+
+            val resolvedV6 = AiCompanionClient.resolveAndVerifySafeAddresses("2001:4860:4860::8888", usingProxy = false)
+            assertEquals(1, resolvedV6.size)
+
+            // Domain name with usingProxy = true must also skip OS DNS!
+            val proxiedDomain = AiCompanionClient.resolveAndVerifySafeAddresses("api.openai.com", usingProxy = true)
+            assertTrue(proxiedDomain.isEmpty())
+
+            assertEquals("Zero OS DNS lookups may occur across literal and proxied checks", 0, dnsCalls.get())
+        } finally {
+            AiCompanionClient.dnsResolver = originalResolver
+        }
+    }
+
+    @Test
+    fun pinnedSslSocketFactoryAndPinnedConnectSslSocketFallbackAcrossAllDualStackAddresses() {
+        val ipv6Addr = InetAddress.getByAddress(
+            "api.openai.com",
+            AiCompanionClient.parseIpLiteralBytes("2001:4860:4860::8888")!!,
+        )
+        val ipv4Addr = InetAddress.getByAddress(
+            "api.openai.com",
+            AiCompanionClient.parseIpLiteralBytes("1.1.1.1")!!,
+        )
+        val altCdnIpv4 = InetAddress.getByAddress(
+            "api.openai.com",
+            AiCompanionClient.parseIpLiteralBytes("8.8.8.8")!!,
+        )
+
+        // 1. Test openPinnedRawSocket dual-stack fallback (IPv6 fails & closes -> fresh Socket connects to IPv4)
+        //    and autoClose preservation on createSocket(s, host, port, autoClose).
+        val rawAttempted = ArrayList<InetSocketAddress>()
+        val rawCreatedCount = AtomicInteger(0)
+        val wrappedAutoCloseFlags = ArrayList<Boolean>()
+
+        class FakeRawSocket(private val presetPeer: InetAddress? = null) : Socket() {
+            private var closedFlag = false
+            private var connectedEndpoint: InetSocketAddress? = null
+
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                if (closedFlag) {
+                    throw SocketException("Socket is already closed")
+                }
+                val isa = endpoint as InetSocketAddress
+                rawAttempted.add(isa)
+                if (isa.address == ipv6Addr) {
+                    closedFlag = true
+                    throw ConnectException("Simulated IPv6 ENETUNREACH")
+                }
+                connectedEndpoint = isa
+            }
+
+            override fun getInetAddress(): InetAddress? = presetPeer ?: connectedEndpoint?.address
+            override fun close() {
+                closedFlag = true
+            }
+            override fun isClosed(): Boolean = closedFlag
+        }
+
+        class FakeSslSocket : SSLSocket() {
+            var connectFailedOnce = false
+            var closedFlag = false
+            var connectedTarget: InetSocketAddress? = null
+            private var params = SSLParameters()
+            private var protocols = arrayOf("TLSv1.2", "TLSv1.3")
+            private var ciphers = arrayOf("TLS_AES_128_GCM_SHA256")
+            private var clientMode = true
+            private var needAuth = false
+            private var wantAuth = false
+            private var sessionCreation = true
+            private var alpnSelector: BiFunction<SSLSocket, MutableList<String>, String>? = null
+
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                if (closedFlag || connectFailedOnce) {
+                    throw SocketException("Cannot reuse SSLSocket after failed connect")
+                }
+                val isa = endpoint as InetSocketAddress
+                if (isa.address == ipv6Addr) {
+                    connectFailedOnce = true
+                    closedFlag = true
+                    throw ConnectException("Simulated IPv6 ENETUNREACH on SSLSocket")
+                }
+                connectedTarget = isa
+            }
+
+            override fun close() {
+                closedFlag = true
+            }
+            override fun isClosed(): Boolean = closedFlag
+            override fun getInetAddress(): InetAddress? = connectedTarget?.address
+            override fun getSupportedCipherSuites(): Array<String> = ciphers
+            override fun getEnabledCipherSuites(): Array<String> = ciphers
+            override fun setEnabledCipherSuites(suites: Array<String>) { ciphers = suites }
+            override fun getSupportedProtocols(): Array<String> = protocols
+            override fun getEnabledProtocols(): Array<String> = protocols
+            override fun setEnabledProtocols(p: Array<String>) { protocols = p }
+            override fun getSession(): SSLSession = throw UnsupportedOperationException()
+            override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun startHandshake() {}
+            override fun setUseClientMode(mode: Boolean) { clientMode = mode }
+            override fun getUseClientMode(): Boolean = clientMode
+            override fun setNeedClientAuth(need: Boolean) { needAuth = need }
+            override fun getNeedClientAuth(): Boolean = needAuth
+            override fun setWantClientAuth(want: Boolean) { wantAuth = want }
+            override fun getWantClientAuth(): Boolean = wantAuth
+            override fun setEnableSessionCreation(flag: Boolean) { sessionCreation = flag }
+            override fun getEnableSessionCreation(): Boolean = sessionCreation
+            override fun getSSLParameters(): SSLParameters = params
+            override fun setSSLParameters(p: SSLParameters?) { if (p != null) params = p }
+            override fun getApplicationProtocol(): String? = "h2"
+            override fun getHandshakeApplicationProtocol(): String? = null
+            override fun setHandshakeApplicationProtocolSelector(
+                selector: BiFunction<SSLSocket, MutableList<String>, String>?,
+            ) {
+                alpnSelector = selector
+            }
+            override fun getHandshakeApplicationProtocolSelector(): BiFunction<SSLSocket, MutableList<String>, String>? =
+                alpnSelector
+            override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+            override fun getOutputStream(): OutputStream = throw UnsupportedOperationException()
+        }
+
+        val createdSslSockets = ArrayList<FakeSslSocket>()
+        val fakeDelegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = FakeSslSocket().also { createdSslSockets.add(it) }
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+                wrappedAutoCloseFlags.add(autoClose)
+                return FakeSslSocket().also { createdSslSockets.add(it) }
+            }
+            override fun createSocket(host: String, port: Int): Socket = createSocket()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = createSocket()
+            override fun createSocket(host: InetAddress, port: Int): Socket = createSocket()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = createSocket()
+        }
+
+        val pinnedFactory = AiCompanionClient.PinnedHostSslSocketFactory(
+            delegate = fakeDelegate,
+            expectedHost = "api.openai.com",
+            verifiedAddresses = listOf(ipv6Addr, ipv4Addr),
+            connectTimeoutMs = 4_000,
+            rawSocketSupplier = {
+                rawCreatedCount.incrementAndGet()
+                FakeRawSocket()
+            },
+        )
+
+        // (a) createSocket(host, port) -> tries IPv6 first, fails over cleanly to IPv4 on a 2nd raw socket!
+        val sslFromHostPort = pinnedFactory.createSocket("api.openai.com", 443) as SSLSocket
+        assertEquals(listOf(ipv6Addr, ipv4Addr), rawAttempted.map { it.address })
+        assertEquals(2, rawCreatedCount.get())
+        val sniNames = sslFromHostPort.sslParameters.serverNames
+        assertEquals("api.openai.com", (sniNames.single() as SNIHostName).asciiName)
+
+        // (b) createSocket(existingSocket, host, port, autoClose = false) preserves autoClose = false when peer matches
+        val matchingExisting = FakeRawSocket(presetPeer = ipv4Addr)
+        wrappedAutoCloseFlags.clear()
+        pinnedFactory.createSocket(matchingExisting, "api.openai.com", 443, false)
+        assertEquals(listOf(false), wrappedAutoCloseFlags)
+        assertFalse("Existing matching socket must not be closed when autoClose=false", matchingExisting.isClosed)
+
+        // (c) createSocket(unverifiedPeerSocket, host, port, autoClose = false) opens pinned replacement with autoClose=true
+        val rotatedCdnSocket = FakeRawSocket(presetPeer = altCdnIpv4)
+        wrappedAutoCloseFlags.clear()
+        rawAttempted.clear()
+        pinnedFactory.createSocket(rotatedCdnSocket, "api.openai.com", 443, false)
+        assertEquals(listOf(true), wrappedAutoCloseFlags)
+        assertFalse("Caller-owned socket s must remain open when autoClose=false", rotatedCdnSocket.isClosed)
+        assertEquals(listOf(ipv6Addr, ipv4Addr), rawAttempted.map { it.address })
+
+        // 2. Test PinnedConnectSslSocket.connect dual-stack fallback + option/ALPN replay onto fresh SSLSocket!
+        createdSslSockets.clear()
+        val unconnectedPinned = pinnedFactory.createSocket() as SSLSocket
+        val selector = BiFunction<SSLSocket, MutableList<String>, String> { _, protos -> protos.firstOrNull() ?: "http/1.1" }
+        unconnectedPinned.tcpNoDelay = true
+        unconnectedPinned.soTimeout = 3210
+        unconnectedPinned.enabledProtocols = arrayOf("TLSv1.3")
+        unconnectedPinned.handshakeApplicationProtocolSelector = selector
+
+        unconnectedPinned.connect(InetSocketAddress.createUnresolved("api.openai.com", 443), 4_000)
+        assertEquals("Must allocate a 2nd inner SSLSocket after 1st connect fails", 2, createdSslSockets.size)
+        assertTrue(createdSslSockets[0].isClosed)
+        assertEquals(ipv4Addr, unconnectedPinned.inetAddress)
+        assertEquals(listOf("TLSv1.3"), unconnectedPinned.enabledProtocols.toList())
+        assertEquals("h2", unconnectedPinned.applicationProtocol)
+        assertEquals(selector, unconnectedPinned.handshakeApplicationProtocolSelector)
+        assertEquals(
+            "api.openai.com",
+            (unconnectedPinned.sslParameters.serverNames.single() as SNIHostName).asciiName,
+        )
+    }
+
+    @Test
+    fun allowsValidDomainsStartingWithFe9FeaFebWhileBlockingLinkLocalIpv6() {
+        for (allowedUrl in listOf(
+            "https://featherless.ai/v1",
+            "https://feature.example.com/sub.yaml",
+            "https://feb.example.com/",
+            "https://fe9.example.com/v1",
+            "https://fea.example.com/v1",
+        )) {
+            val ep = AiCompanionClient.validateAndNormalizeBaseUrl(allowedUrl, "openai")
+            assertFalse("Valid domain must not be blocked: $allowedUrl", AiCompanionClient.isBlockedHostLiteral(ep.host))
+        }
+
+        for (blockedIpv6Url in listOf(
+            "https://[fe80::1]/v1",
+            "https://[fe8a::1]/v1",
+            "https://[fe90::1]/v1",
+            "https://[fea0::1]/v1",
+            "https://[febf::1]/v1",
+        )) {
+            val rejected = runCatching {
+                AiCompanionClient.validateAndNormalizeBaseUrl(blockedIpv6Url, "openai")
+            }.isFailure
+            assertTrue("Link-local IPv6 fe80::/10 must remain blocked: $blockedIpv6Url", rejected)
+        }
+    }
+
+    @Test
+    fun pinnedConnectSslSocketPreventsCloseRevivalAndClosesLeakedSocketsOnErrors() {
+        val ipv6Addr = InetAddress.getByAddress(
+            "api.openai.com",
+            AiCompanionClient.parseIpLiteralBytes("2001:4860:4860::8888")!!,
+        )
+        val ipv4Addr = InetAddress.getByAddress(
+            "api.openai.com",
+            AiCompanionClient.parseIpLiteralBytes("1.1.1.1")!!,
+        )
+
+        class TrackingSslSocket(
+            private val onConnect: (TrackingSslSocket, InetSocketAddress) -> Unit,
+            private val failOnSetProtocols: Boolean = false,
+        ) : SSLSocket() {
+            var closedFlag = false
+            var handshakeStarted = false
+            private var params = SSLParameters()
+            private var protocols = arrayOf("TLSv1.2", "TLSv1.3")
+            private var ciphers = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                onConnect(this, endpoint as InetSocketAddress)
+            }
+            override fun close() { closedFlag = true }
+            override fun isClosed(): Boolean = closedFlag
+            override fun getSupportedCipherSuites(): Array<String> = ciphers
+            override fun getEnabledCipherSuites(): Array<String> = ciphers
+            override fun setEnabledCipherSuites(suites: Array<String>) { ciphers = suites }
+            override fun getSupportedProtocols(): Array<String> = protocols
+            override fun getEnabledProtocols(): Array<String> = protocols
+            override fun setEnabledProtocols(p: Array<String>) {
+                if (failOnSetProtocols) throw IllegalArgumentException("Simulated replay failure")
+                protocols = p
+            }
+            override fun getSession(): SSLSession = throw UnsupportedOperationException()
+            override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun startHandshake() { handshakeStarted = true }
+            override fun setUseClientMode(mode: Boolean) {}
+            override fun getUseClientMode(): Boolean = true
+            override fun setNeedClientAuth(need: Boolean) {}
+            override fun getNeedClientAuth(): Boolean = false
+            override fun setWantClientAuth(want: Boolean) {}
+            override fun getWantClientAuth(): Boolean = false
+            override fun setEnableSessionCreation(flag: Boolean) {}
+            override fun getEnableSessionCreation(): Boolean = true
+            override fun getSSLParameters(): SSLParameters = params
+            override fun setSSLParameters(p: SSLParameters?) { if (p != null) params = p }
+            override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+            override fun getOutputStream(): OutputStream = throw UnsupportedOperationException()
+        }
+
+        // 1. Concurrent close() during candidates[0] connect must NOT revive a 2nd socket for candidates[1].
+        val allocatedForCloseTest = ArrayList<TrackingSslSocket>()
+        lateinit var pinnedCloseTest: AiCompanionClient.PinnedConnectSslSocket
+        val closeDelegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = TrackingSslSocket(
+                onConnect = { sock, isa ->
+                    assertEquals(ipv6Addr, isa.address)
+                    // Simulate another thread calling conn.disconnect() -> close() mid-connect.
+                    pinnedCloseTest.close()
+                    sock.close()
+                    throw SocketException("Socket closed")
+                },
+            ).also { allocatedForCloseTest.add(it) }
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket = createSocket()
+            override fun createSocket(host: String, port: Int): Socket = createSocket()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = createSocket()
+            override fun createSocket(host: InetAddress, port: Int): Socket = createSocket()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = createSocket()
+        }
+        pinnedCloseTest = AiCompanionClient.PinnedConnectSslSocket(
+            delegateFactory = closeDelegate,
+            expectedHost = "api.openai.com",
+            pinnedAddresses = listOf(ipv6Addr, ipv4Addr),
+            defaultConnectTimeoutMs = 2_000,
+        )
+        val closeErr = runCatching {
+            pinnedCloseTest.connect(InetSocketAddress.createUnresolved("api.openai.com", 443), 2_000)
+        }.exceptionOrNull()
+        assertTrue("Expected SocketException after concurrent close(), got $closeErr", closeErr is SocketException)
+        assertEquals("Must NOT allocate 2nd inner socket after close()", 1, allocatedForCloseTest.size)
+        assertTrue(allocatedForCloseTest[0].isClosed)
+        assertTrue(pinnedCloseTest.isClosed)
+
+        // 2. Settings replay failure on 2nd candidate closes the newly created inner socket (no leak).
+        val allocatedForReplayFail = ArrayList<TrackingSslSocket>()
+        val replayFailDelegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket {
+                val idx = allocatedForReplayFail.size
+                return TrackingSslSocket(
+                    onConnect = { _, _ -> throw ConnectException("Simulated IPv6 fail") },
+                    failOnSetProtocols = idx == 1,
+                ).also { allocatedForReplayFail.add(it) }
+            }
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket = createSocket()
+            override fun createSocket(host: String, port: Int): Socket = createSocket()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = createSocket()
+            override fun createSocket(host: InetAddress, port: Int): Socket = createSocket()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = createSocket()
+        }
+        val pinnedReplayFail = AiCompanionClient.PinnedConnectSslSocket(
+            delegateFactory = replayFailDelegate,
+            expectedHost = "api.openai.com",
+            pinnedAddresses = listOf(ipv6Addr, ipv4Addr),
+        )
+        pinnedReplayFail.enabledProtocols = arrayOf("TLSv1.3")
+        val replayErr = runCatching {
+            pinnedReplayFail.connect(InetSocketAddress.createUnresolved("api.openai.com", 443), 2_000)
+        }.exceptionOrNull()
+        assertTrue("Expected replay failure to surface, got $replayErr", replayErr is IllegalArgumentException)
+        assertEquals(2, allocatedForReplayFail.size)
+        assertTrue("1st failed inner socket must be closed", allocatedForReplayFail[0].isClosed)
+        assertTrue("2nd inner socket failing replay must be closed (no FD leak)", allocatedForReplayFail[1].isClosed)
+
+        // 3. PinnedHostSslSocketFactory closes opened raw socket if delegate.createSocket throws.
+        val rawClosed = AtomicBoolean(false)
+        val rawStub = object : Socket() {
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {}
+            override fun close() { rawClosed.set(true) }
+            override fun isClosed(): Boolean = rawClosed.get()
+        }
+        val failingWrapDelegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(): Socket = throw IOException("wrap fail")
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+                throw IOException("Simulated TLS wrap failure")
+            override fun createSocket(host: String, port: Int): Socket = throw IOException("wrap fail")
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw IOException("wrap fail")
+            override fun createSocket(host: InetAddress, port: Int): Socket = throw IOException("wrap fail")
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw IOException("wrap fail")
+        }
+        val leakCheckFactory = AiCompanionClient.PinnedHostSslSocketFactory(
+            delegate = failingWrapDelegate,
+            expectedHost = "api.openai.com",
+            verifiedAddresses = listOf(ipv4Addr),
+            connectTimeoutMs = 2_000,
+            rawSocketSupplier = { rawStub },
+        )
+        assertTrue(runCatching { leakCheckFactory.createSocket("api.openai.com", 443) }.isFailure)
+        assertTrue("Opened raw socket must be closed when delegate.createSocket fails", rawClosed.get())
+
+        // 4. startHandshake() re-applies default SNI even if caller cleared SSLParameters.serverNames.
+        val sniSocketHolder = ArrayList<TrackingSslSocket>()
+        val sniDelegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = TrackingSslSocket(onConnect = { _, _ -> }).also { sniSocketHolder.add(it) }
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket = createSocket()
+            override fun createSocket(host: String, port: Int): Socket = createSocket()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = createSocket()
+            override fun createSocket(host: InetAddress, port: Int): Socket = createSocket()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = createSocket()
+        }
+        val pinnedSni = AiCompanionClient.PinnedConnectSslSocket(
+            delegateFactory = sniDelegate,
+            expectedHost = "api.openai.com",
+            pinnedAddresses = listOf(ipv4Addr),
+        )
+        pinnedSni.sslParameters = SSLParameters()
+        assertTrue(sniSocketHolder.single().sslParameters.serverNames.isNullOrEmpty())
+        pinnedSni.startHandshake()
+        assertTrue(sniSocketHolder.single().handshakeStarted)
+        assertEquals(
+            "api.openai.com",
+            (sniSocketHolder.single().sslParameters.serverNames.single() as SNIHostName).asciiName,
+        )
+    }
+
+    @Test
+    fun loopbackConnectProxyAuthenticatesWithout407LeakOrOsDns() {
+        val expectedAuth = VpnIpcServer.formatBasicProxyAuthHeader("prisme_host", "unit_secret_98765")
+        val wrongAuth = VpnIpcServer.formatBasicProxyAuthHeader("prisme_host", "wrong_pass")
+        val dummyKey = "sk-" + "proxy-auth-unit-test-key-123456"
+
+        val recordedConnectHeads = CopyOnWriteArrayList<String>()
+        val recordedInnerHeads = CopyOnWriteArrayList<String>()
+        val recordedSniHosts = CopyOnWriteArrayList<String>()
+        val verifiedHosts = CopyOnWriteArrayList<String>()
+        val dnsCalls = AtomicInteger(0)
+
+        class PassthroughTlsSocket(private val raw: Socket) : SSLSocket() {
+            private var params = SSLParameters()
+            override fun getInputStream(): InputStream = raw.getInputStream()
+            override fun getOutputStream(): OutputStream = raw.getOutputStream()
+            override fun close() = raw.close()
+            override fun isClosed(): Boolean = raw.isClosed
+            override fun isConnected(): Boolean = raw.isConnected
+            override fun getInetAddress(): InetAddress? = raw.inetAddress
+            override fun getPort(): Int = raw.port
+            override fun setSoTimeout(timeout: Int) { raw.soTimeout = timeout }
+            override fun getSoTimeout(): Int = raw.soTimeout
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getEnabledCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun setEnabledCipherSuites(suites: Array<String>) {}
+            override fun getSupportedProtocols(): Array<String> = arrayOf("TLSv1.3")
+            override fun getEnabledProtocols(): Array<String> = arrayOf("TLSv1.3")
+            override fun setEnabledProtocols(protocols: Array<String>) {}
+            override fun getSession(): SSLSession = java.lang.reflect.Proxy.newProxyInstance(
+                SSLSession::class.java.classLoader,
+                arrayOf(SSLSession::class.java),
+            ) { _, method, _ ->
+                when (method.name) {
+                    "getProtocol" -> "TLSv1.3"
+                    "getCipherSuite" -> "TLS_AES_128_GCM_SHA256"
+                    "isValid" -> true
+                    else -> null
+                }
+            } as SSLSession
+            override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+            override fun startHandshake() {
+                val sni = params.serverNames?.firstOrNull() as? SNIHostName
+                if (sni != null) {
+                    recordedSniHosts.add(sni.asciiName)
+                }
+            }
+            override fun setUseClientMode(mode: Boolean) {}
+            override fun getUseClientMode(): Boolean = true
+            override fun setNeedClientAuth(need: Boolean) {}
+            override fun getNeedClientAuth(): Boolean = false
+            override fun setWantClientAuth(want: Boolean) {}
+            override fun getWantClientAuth(): Boolean = false
+            override fun setEnableSessionCreation(flag: Boolean) {}
+            override fun getEnableSessionCreation(): Boolean = true
+            override fun getSSLParameters(): SSLParameters = params
+            override fun setSSLParameters(p: SSLParameters?) { if (p != null) params = p }
+            override fun getApplicationProtocol(): String? = "http/1.1"
+            override fun getHandshakeApplicationProtocol(): String? = null
+            override fun setHandshakeApplicationProtocolSelector(
+                selector: BiFunction<SSLSocket, MutableList<String>, String>?,
+            ) {}
+            override fun getHandshakeApplicationProtocolSelector(): BiFunction<SSLSocket, MutableList<String>, String>? = null
+        }
+
+        val passthroughSslFactory = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = throw UnsupportedOperationException()
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+                PassthroughTlsSocket(s)
+            override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+        }
+
+        fun readHeadersUntilCrLfCrLf(input: InputStream): String {
+            val out = ByteArrayOutputStream()
+            var state = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                out.write(b)
+                state = when (state) {
+                    0 -> if (b == '\r'.code) 1 else 0
+                    1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                    2 -> if (b == '\r'.code) 3 else 0
+                    3 -> if (b == '\n'.code) return String(out.toByteArray(), Charsets.ISO_8859_1) else if (b == '\r'.code) 1 else 0
+                    else -> 0
+                }
+            }
+            return String(out.toByteArray(), Charsets.ISO_8859_1)
+        }
+
+        val prevDns = AiCompanionClient.dnsResolver
+        val prevSslProvider = AiCompanionClient.tunneledSslSocketFactoryProvider
+        val prevVerifier = AiCompanionClient.tunneledHostnameVerifier
+        AiCompanionClient.dnsResolver = { host ->
+            dnsCalls.incrementAndGet()
+            throw AssertionError("OS DNS must NEVER be invoked for loopback CONNECT tunnel: $host")
+        }
+        AiCompanionClient.tunneledSslSocketFactoryProvider = { passthroughSslFactory }
+        AiCompanionClient.tunneledHostnameVerifier = HostnameVerifier { host, _ ->
+            verifiedHosts.add(host)
+            true
+        }
+
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val proxyPort = server.localPort
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val client = try {
+                    server.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                Thread {
+                    client.use { sock ->
+                        runCatching {
+                            val input = sock.getInputStream()
+                            val output = sock.getOutputStream()
+                            val connectHead = readHeadersUntilCrLfCrLf(input)
+                            recordedConnectHeads.add(connectHead)
+                            val authLine = connectHead.split("\r\n")
+                                .firstOrNull { it.startsWith("Proxy-Authorization:", ignoreCase = true) }
+                                ?.substringAfter(':')
+                                ?.trim()
+                            if (authLine != expectedAuth) {
+                                // Exact Concord 407 wire response without realm="..."
+                                val reject = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                    "Proxy-Authenticate: Basic\r\n" +
+                                    "Content-Length: 0\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                output.write(reject.toByteArray(Charsets.ISO_8859_1))
+                                output.flush()
+                                return@runCatching
+                            }
+                            if (connectHead.startsWith("CONNECT raw-boundary.invalid:443 ") ||
+                                connectHead.startsWith("CONNECT [2001:4860:4860::8888]:443 ")
+                            ) {
+                                // Write immediate sentinel bytes right after \r\n\r\n to verify zero over-read!
+                                output.write("HTTP/1.1 200 Connection Established\r\n\r\nTLS-SENTINEL".toByteArray(Charsets.ISO_8859_1))
+                                output.flush()
+                                return@runCatching
+                            }
+                            output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            output.flush()
+
+                            val innerHead = readHeadersUntilCrLfCrLf(input)
+                            recordedInnerHeads.add(innerHead)
+                            val contentLen = innerHead.split("\r\n")
+                                .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                                ?.substringAfter(':')
+                                ?.trim()
+                                ?.toIntOrNull() ?: 0
+                            if (contentLen > 0) {
+                                val reqBody = ByteArray(contentLen)
+                                var off = 0
+                                while (off < contentLen) {
+                                    val r = input.read(reqBody, off, contentLen - off)
+                                    if (r < 0) break
+                                    off += r
+                                }
+                            }
+
+                            if (innerHead.startsWith("POST /v1/chat/completions ")) {
+                                val respJson = JSONObject()
+                                    .put("model", "gpt-4o-mini")
+                                    .put(
+                                        "choices",
+                                        JSONArray().put(
+                                            JSONObject().put(
+                                                "message",
+                                                JSONObject().put("role", "assistant").put("content", "Authed via CONNECT!"),
+                                            ),
+                                        ),
+                                    )
+                                    .toString()
+                                val bodyBytes = respJson.toByteArray(Charsets.UTF_8)
+                                val resp = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/json\r\n" +
+                                    "Content-Length: ${bodyBytes.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                output.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                output.write(bodyBytes)
+                                output.flush()
+                            } else if (innerHead.startsWith("GET /v1/models ")) {
+                                val modelsJson = JSONObject()
+                                    .put("data", JSONArray().put(JSONObject().put("id", "gpt-4o-mini")))
+                                    .toString()
+                                val gzBuf = ByteArrayOutputStream()
+                                GZIPOutputStream(gzBuf).use { it.write(modelsJson.toByteArray(Charsets.UTF_8)) }
+                                val gzBytes = gzBuf.toByteArray()
+                                val hexLen = Integer.toHexString(gzBytes.size)
+                                val respHead = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/json\r\n" +
+                                    "Content-Encoding: gzip\r\n" +
+                                    "Transfer-Encoding: chunked\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                output.write(respHead.toByteArray(Charsets.ISO_8859_1))
+                                output.write("$hexLen\r\n".toByteArray(Charsets.ISO_8859_1))
+                                output.write(gzBytes)
+                                output.write("\r\n0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                                output.flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            // 1. Direct factory test: missing auth -> 407 IOException
+            val noAuthErr = runCatching {
+                AiCompanionClient.LoopbackConnectProxySslSocketFactory(
+                    proxyPort = proxyPort,
+                    targetHost = "api.openai.invalid",
+                    targetPort = 443,
+                    proxyBasicAuthHeader = null,
+                    connectTimeoutMs = 3_000,
+                    delegate = passthroughSslFactory,
+                ).openTunneledSslSocket()
+            }.exceptionOrNull()
+            assertTrue("Expected 407 IOException without Proxy-Authorization, got $noAuthErr", noAuthErr is IOException)
+            assertTrue(
+                "Error message must mention Local VPN proxy CONNECT failed: HTTP 407, got ${noAuthErr?.message}",
+                noAuthErr!!.message.orEmpty().contains("Local VPN proxy CONNECT failed: HTTP 407"),
+            )
+
+            // 2. Wrong auth -> 407 IOException
+            val wrongAuthErr = runCatching {
+                AiCompanionClient.LoopbackConnectProxySslSocketFactory(
+                    proxyPort = proxyPort,
+                    targetHost = "api.openai.invalid",
+                    targetPort = 443,
+                    proxyBasicAuthHeader = wrongAuth,
+                    connectTimeoutMs = 3_000,
+                    delegate = passthroughSslFactory,
+                ).openTunneledSslSocket()
+            }.exceptionOrNull()
+            assertTrue("Expected 407 IOException with wrong auth, got $wrongAuthErr", wrongAuthErr is IOException)
+
+            // 3. Exact \r\n\r\n boundary test: zero over-read into TLS stream
+            val boundarySock = AiCompanionClient.LoopbackConnectProxySslSocketFactory(
+                proxyPort = proxyPort,
+                targetHost = "raw-boundary.invalid",
+                targetPort = 443,
+                proxyBasicAuthHeader = expectedAuth,
+                connectTimeoutMs = 3_000,
+                delegate = passthroughSslFactory,
+            ).openTunneledSslSocket(readTimeoutMs = 3_000)
+            boundarySock.use { sock ->
+                val sentinel = ByteArray(12)
+                var read = 0
+                while (read < sentinel.size) {
+                    val n = sock.inputStream.read(sentinel, read, sentinel.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                assertEquals("TLS-SENTINEL", String(sentinel, 0, read, Charsets.ISO_8859_1))
+            }
+
+            // 3b. 0-arg createSocket() + IPv6 authority bracketing + ALPN getter safety
+            val ipv6Factory = AiCompanionClient.LoopbackConnectProxySslSocketFactory(
+                proxyPort = proxyPort,
+                targetHost = "2001:4860:4860::8888",
+                targetPort = 443,
+                proxyBasicAuthHeader = expectedAuth,
+                connectTimeoutMs = 3_000,
+                delegate = passthroughSslFactory,
+            )
+            (ipv6Factory.createSocket() as SSLSocket).use { v6Sock ->
+                v6Sock.soTimeout = 3_000
+                v6Sock.connect(InetSocketAddress.createUnresolved("2001:4860:4860::8888", 443), 3_000)
+                v6Sock.startHandshake()
+                assertEquals(null, v6Sock.handshakeApplicationProtocol)
+                val sentinel = ByteArray(12)
+                var read = 0
+                while (read < sentinel.size) {
+                    val n = v6Sock.inputStream.read(sentinel, read, sentinel.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                assertEquals("TLS-SENTINEL", String(sentinel, 0, read, Charsets.ISO_8859_1))
+            }
+            assertTrue(
+                "IPv6 target must be bracketed in CONNECT request",
+                recordedConnectHeads.any { it.startsWith("CONNECT [2001:4860:4860::8888]:443 HTTP/1.1") },
+            )
+
+            // 4. Full AiCompanionClient.chat() over authenticated loopback CONNECT proxy
+            val settings = VpnSettings(
+                aiEnabled = true,
+                aiProvider = "openai",
+                aiBaseUrl = "https://api.openai.invalid/v1",
+                aiModel = "gpt-4o-mini",
+            )
+            val payload = JSONObject().put(
+                "messages",
+                JSONArray().put(JSONObject().put("role", "user").put("content", "Hello")),
+            )
+            val chatResp = AiCompanionClient.chat(
+                settings = settings,
+                apiKey = dummyKey,
+                payload = payload,
+                localHttpProxyPort = proxyPort,
+                failClosedWhenProxyUnavailable = true,
+                localProxyBasicAuth = expectedAuth,
+            )
+            assertEquals("Authed via CONNECT!", chatResp.getString("reply"))
+
+            // 5. Full AiCompanionClient.listModels() with gzip + chunked transfer encoding
+            val modelsResp = AiCompanionClient.listModels(
+                settings = settings,
+                apiKey = dummyKey,
+                localHttpProxyPort = proxyPort,
+                failClosedWhenProxyUnavailable = true,
+                localProxyBasicAuth = expectedAuth,
+            )
+            assertEquals("gpt-4o-mini", modelsResp.getJSONArray("models").getString(0))
+
+            // 6. Verify strict credential isolation:
+            //    - Outer CONNECT has Proxy-Authorization and NEVER contains origin API key / Authorization: Bearer
+            //    - Inner origin requests have Authorization: Bearer and NEVER contain Proxy-Authorization
+            val chatConnectHead = recordedConnectHeads.firstOrNull {
+                it.startsWith("CONNECT api.openai.invalid:443 HTTP/1.1") && it.contains(expectedAuth)
+            }
+            assertTrue("Expected authenticated CONNECT api.openai.invalid:443", chatConnectHead != null)
+            assertFalse("Outer CONNECT must NEVER leak origin API key", chatConnectHead!!.contains(dummyKey))
+            assertFalse("Outer CONNECT must NEVER send Authorization: Bearer", chatConnectHead.contains("Bearer "))
+
+            assertEquals(2, recordedInnerHeads.size)
+            for (innerHead in recordedInnerHeads) {
+                assertFalse(
+                    "Inner origin HTTP request must NEVER contain Proxy-Authorization: $innerHead",
+                    innerHead.contains("Proxy-Authorization", ignoreCase = true),
+                )
+                assertFalse(
+                    "Inner origin HTTP request must NEVER contain proxy credential",
+                    innerHead.contains(expectedAuth),
+                )
+                assertTrue("Inner origin HTTP request must carry Bearer auth", innerHead.contains("Authorization: Bearer $dummyKey"))
+                assertTrue("Inner origin HTTP request must carry origin Host header", innerHead.contains("Host: api.openai.invalid"))
+            }
+            assertTrue("SNI must carry api.openai.invalid", recordedSniHosts.contains("api.openai.invalid"))
+            assertTrue("HostnameVerifier must verify api.openai.invalid", verifiedHosts.contains("api.openai.invalid"))
+            assertEquals("Zero OS DNS lookups allowed during proxied CONNECT calls", 0, dnsCalls.get())
+        } finally {
+            AiCompanionClient.dnsResolver = prevDns
+            AiCompanionClient.tunneledSslSocketFactoryProvider = prevSslProvider
+            AiCompanionClient.tunneledHostnameVerifier = prevVerifier
+            runCatching { server.close() }
+            serverThread.interrupt()
+        }
     }
 }

@@ -4,17 +4,21 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
+  Download,
   EyeOff,
   FileUp,
   Link2,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
   Smartphone,
   Trash2,
+  XCircle,
 } from 'lucide-react'
-import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -23,10 +27,10 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassToggle } from '@/components/GlassToggle'
+import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes, formatRelativeTime } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { notifyError } from '@/lib/notify'
@@ -38,6 +42,8 @@ interface ProfilesBypassViewProps {
   activeProfileId: string | null
   warnings: CoreWarning[]
   apps: InstalledAppInfo[]
+  /** True while the installed-app list is still being fetched (shows a spinner instead of "no match"). */
+  appsLoading?: boolean
   bypassPackages: string[]
   bypassMode: BypassMode
   vpnState: VpnState
@@ -50,7 +56,10 @@ interface ProfilesBypassViewProps {
   onSelectProfile: (id: string) => void
   onRefreshProfile: (id: string) => Promise<void>
   onDeleteProfile: (id: string) => void
-  onToggleBypass: (pkg: string) => void
+  /** May return `false` when the native write failed. */
+  onToggleBypass: (pkg: string) => boolean | void
+  /** Single atomic IPC clear for all selected bypass packages. */
+  onClearBypass?: () => boolean | void
   onChangeBypassMode: (mode: BypassMode) => void
   onRestartVpn: () => Promise<void>
 }
@@ -91,6 +100,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   activeProfileId,
   warnings,
   apps,
+  appsLoading = false,
   bypassPackages,
   bypassMode,
   vpnState,
@@ -104,12 +114,17 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   onRefreshProfile,
   onDeleteProfile,
   onToggleBypass,
+  onClearBypass,
   onChangeBypassMode,
   onRestartVpn,
 }: ProfilesBypassViewProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
+  const [importingUrl, setImportingUrl] = useState(false)
+  const [confirmClearSelected, setConfirmClearSelected] = useState(false)
+  const importingUrlRef = useRef(false)
+  const mountedRef = useRef(true)
   const [appQuery, setAppQuery] = useState('')
   const [appFilter, setAppFilter] = useState<AppFilter>('all')
   const [showSystemApps, setShowSystemApps] = useState(false)
@@ -123,6 +138,13 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const appListRef = useRef<HTMLDivElement | null>(null)
   const loadMoreRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const profileKey = activeProfileId || '__default__'
   const warningFingerprint = useMemo(() => computeWarningFingerprint(warnings), [warnings])
@@ -149,6 +171,10 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const prevActiveRef = useRef(isActive)
 
   useEffect(() => {
+    if (!isActive) {
+      setPendingDelete(null)
+      setConfirmClearSelected(false)
+    }
     if (!prevActiveRef.current && isActive) {
       setSortSnapshot(new Set(bypassPackagesRef.current))
     }
@@ -227,15 +253,133 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     fileInputRef.current?.click()
   }
 
+  const handlePasteUrl = async () => {
+    try {
+      const text = (await concordRpc.readClipboardText()).trim()
+      if (!text) {
+        notifyError(t('errors.clipboardEmpty'))
+        return
+      }
+      if (mountedRef.current) setSubUrl(text)
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? (err as { code?: unknown }).code
+          : undefined
+      if (code === 'clipboard_unavailable') {
+        notifyError(t('errors.clipboardUnavailable'))
+        return
+      }
+      notifyError(t('errors.clipboardReadFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
+    }
+  }
+
+  const handleImportUrl = async () => {
+    const url = subUrl.trim()
+    if (!url || importingUrlRef.current) return
+    importingUrlRef.current = true
+    setImportingUrl(true)
+    try {
+      await onImportUrl(subName, url)
+      if (!mountedRef.current) return
+      setSubName('')
+      setSubUrl('')
+    } catch (err) {
+      notifyError(t('errors.urlImportFailed'), {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      importingUrlRef.current = false
+      if (mountedRef.current) setImportingUrl(false)
+    }
+  }
+
+  const handleRefreshProfile = async (id: string) => {
+    setRefreshingIds((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      return next
+    })
+    try {
+      await onRefreshProfile(id)
+    } finally {
+      if (mountedRef.current) {
+        setRefreshingIds((prev) => {
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+      }
+    }
+  }
+
+  const handleClearSelected = () => {
+    if (onClearBypass) {
+      if (onClearBypass() !== false) {
+        setSortSnapshot(new Set())
+      }
+      return
+    }
+    let ok = true
+    for (const pkg of [...bypassPackages]) {
+      if (onToggleBypass(pkg) === false) {
+        ok = false
+        break
+      }
+    }
+    if (ok) {
+      setSortSnapshot(new Set())
+    }
+  }
+
+  const resetAppListScroll = () => {
+    setVisibleAppCount(APP_PAGE_SIZE)
+    if (appListRef.current) appListRef.current.scrollTop = 0
+  }
+
+  const tunnelLive = vpnState === 'CONNECTED' || vpnState === 'STARTING'
+  const pendingDeleteIsLive = Boolean(
+    pendingDelete && pendingDelete.id === activeProfileId && tunnelLive
+  )
+  const canImportUrl = subUrl.trim().length > 0
+  const showAppsLoading = appsLoading && apps.length === 0
+
   return (
     <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
       {/* Left column: Profiles & Syntax Warnings */}
       <div className="flex min-w-0 flex-col gap-4">
-        <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+        <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
           <div>
             <h1 className="text-lg font-semibold tracking-tight">{t('profiles.title')}</h1>
-            <p className="text-xs text-[var(--prisme-ink-muted)]">{t('profiles.sub')}</p>
+            <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+              {t('profiles.sub')}
+            </p>
           </div>
+
+          {profiles.length === 0 && (
+            <div
+              data-profiles-empty=""
+              className="flex items-start gap-3 rounded-[var(--r-tile)] border border-dashed border-[var(--prisme-border-strong)] bg-[var(--prisme-accent-soft)] px-4 py-3.5"
+            >
+              <span
+                aria-hidden="true"
+                className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--prisme-bg-elevated)]"
+                style={{ color: accentHex }}
+              >
+                <Download className="size-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[var(--prisme-ink)]">
+                  {t('profiles.emptyTitle')}
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                  {t('profiles.emptyDesc')}
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-col gap-2.5">
             <GlassField
@@ -246,43 +390,63 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               onValueChange={setSubName}
               clearable
             />
-            <GlassField
-              size="lg"
-              className="w-full"
-              type="url"
-              placeholder={t('profiles.urlPlaceholder')}
-              start={<Link2 className="size-4 opacity-60" />}
-              value={subUrl}
-              onValueChange={setSubUrl}
-              clearable
-            />
+            <div className="flex items-center gap-2">
+              <GlassField
+                size="lg"
+                className="min-w-0 flex-1"
+                type="url"
+                placeholder={t('profiles.urlPlaceholder')}
+                start={<Link2 className="size-4 opacity-60" />}
+                value={subUrl}
+                onValueChange={setSubUrl}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleImportUrl()
+                  }
+                }}
+                clearable
+              />
+              <GlassPillButton
+                size="md"
+                data-profiles-paste=""
+                className="shrink-0"
+                icon={<ClipboardPaste className="size-4" />}
+                onClick={() => void handlePasteUrl()}
+              >
+                {t('profiles.pasteUrl')}
+              </GlassPillButton>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <GlassActionButton
+          <div className="flex flex-wrap items-center gap-2.5">
+            <GlassButton
               size="lg"
-              material="tinted"
-              resetAfter={1800}
-              disabled={!subUrl.trim()}
-              pendingLabel={t('profiles.fetching')}
-              successLabel={t('profiles.imported')}
-              className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
-              onAction={async () => {
-                await onImportUrl(subName, subUrl)
-                setSubName('')
-                setSubUrl('')
-              }}
-              onActionError={(err) => {
-                notifyError('URL import failed', {
-                  description: err instanceof Error ? err.message : String(err),
-                })
-              }}
+              material={canImportUrl ? 'tinted' : 'clear'}
+              data-profiles-import-url=""
+              aria-busy={importingUrl}
+              disabled={!canImportUrl}
+              icon={
+                importingUrl ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Download />
+                )
+              }
+              iconPosition="start"
+              className={`min-w-[140px] flex-1 !px-4 transition-transform duration-150 active:scale-[0.97] ${
+                canImportUrl
+                  ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                  : '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
+              }`}
+              onClick={() => void handleImportUrl()}
             >
-              {t('profiles.importUrl')}
-            </GlassActionButton>
+              {importingUrl ? t('profiles.fetching') : t('profiles.importUrl')}
+            </GlassButton>
 
             <GlassPillButton
               size="lg"
+              className="!min-h-12 min-w-[140px] flex-1 whitespace-nowrap !px-3.5"
               icon={<FileUp className="size-4" />}
               onClick={handleLocalYamlPick}
             >
@@ -311,7 +475,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           {!warningsDismissed && (
             <div
               data-warnings-banner=""
-              className="rounded-2xl border border-amber-500/28 bg-amber-500/10 text-xs"
+              className="rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 text-xs"
             >
               <button
                 type="button"
@@ -374,7 +538,8 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               return (
                 <div
                   key={prof.id}
-                  className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5"
+                  data-profile-card={prof.id}
+                  className="bento-subpanel flex items-start gap-2 rounded-[var(--r-tile)] py-2 pr-2 pl-3.5"
                   style={
                     active
                       ? {
@@ -384,68 +549,59 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                       : undefined
                   }
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      disabled={isRefreshing}
-                      onClick={() => onSelectProfile(prof.id)}
-                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start text-left disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <div className="flex w-full items-center gap-2">
-                        <span className="truncate text-sm font-semibold">{prof.name}</span>
-                        {active && (
-                          <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
-                            style={{ backgroundColor: accentHex }}
-                          >
-                            <Check className="size-3" />
-                            {t('profiles.active')}
-                          </span>
-                        )}
-                      </div>
-                      <span className="mt-1 text-[11px] text-[var(--prisme-ink-muted)]">
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    disabled={isRefreshing}
+                    onClick={() => onSelectProfile(prof.id)}
+                    className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center py-1 text-left transition-transform duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <div className="flex w-full items-center gap-2">
+                      <span className="truncate text-sm font-semibold">{prof.name}</span>
+                    </div>
+                    <div className="mt-0.5 flex w-full items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
+                      {active && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
+                          style={{ backgroundColor: accentHex }}
+                        >
+                          <Check className="size-2.5" />
+                          {t('profiles.active')}
+                        </span>
+                      )}
+                      <span className="min-w-0 truncate">
                         {formatBytes(prof.sizeBytes)} · {t('profiles.updated')}{' '}
-                        {formatRelativeTime(prof.updatedAt)} ·{' '}
+                        {formatRelativeTime(prof.updatedAt, locale)} ·{' '}
                         {prof.sourceUrl ? t('profiles.subscription') : t('profiles.localFile')}
                       </span>
-                    </button>
-                  </div>
+                    </div>
+                  </button>
 
-                  <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--prisme-border)] pt-2.5">
+                  <div className="flex shrink-0 items-center gap-0.5">
                     {prof.sourceUrl && (
-                      <GlassPillButton
-                        size="sm"
-                        icon={<RefreshCw className={isRefreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                      <button
+                        type="button"
+                        data-profile-refresh={prof.id}
+                        aria-label={`${t('profiles.refresh')} (${prof.name})`}
+                        title={t('profiles.refresh')}
                         disabled={isRefreshing}
-                        onClick={async () => {
-                          setRefreshingIds((prev) => {
-                            const next = new Set(prev)
-                            next.add(prof.id)
-                            return next
-                          })
-                          try {
-                            await onRefreshProfile(prof.id)
-                          } finally {
-                            setRefreshingIds((prev) => {
-                              const next = new Set(prev)
-                              next.delete(prof.id)
-                              return next
-                            })
-                          }
-                        }}
+                        onClick={() => void handleRefreshProfile(prof.id)}
+                        className="grid size-11 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.05] hover:text-[var(--prisme-ink)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-white/[0.08]"
                       >
-                        {t('profiles.refresh')}
-                      </GlassPillButton>
+                        <RefreshCw className={`size-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                      </button>
                     )}
-
-                    <GlassPillButton
-                      size="sm"
-                      icon={<Trash2 className="size-3.5" />}
-                      disabled={profiles.length <= 1 || isRefreshing}
+                    <button
+                      type="button"
+                      data-profile-delete={prof.id}
+                      aria-label={`${t('profiles.delete')} (${prof.name})`}
+                      title={t('profiles.delete')}
+                      disabled={isRefreshing}
                       onClick={() => setPendingDelete(prof)}
+                      className="grid size-11 cursor-pointer place-items-center rounded-full text-rose-600/80 transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-300/80 dark:hover:text-rose-300"
                     >
-                      {t('profiles.delete')}
-                    </GlassPillButton>
+                      <Trash2 className="size-4" />
+                    </button>
                   </div>
                 </div>
               )
@@ -456,39 +612,74 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
 
       {/* Right column: Android Native Per-App VPN Control (Blacklist / Whitelist) */}
       <div className="flex min-w-0 flex-col gap-4">
-        <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+        <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <h2 className="text-lg font-semibold tracking-tight">{t('bypass.title')}</h2>
-              <p className="text-xs text-[var(--prisme-ink-muted)]">
-                {bypassMode === 'blacklist' ? t('bypass.modeBlacklist') : t('bypass.modeWhitelist')} ·{' '}
+              <p className="text-xs tabular-nums text-[var(--prisme-ink-muted)]">
                 {bypassPackages.length} {t('bypass.selectedCount')}
               </p>
             </div>
             <Smartphone className="mt-1 size-5 shrink-0 text-[var(--prisme-ink-muted)]" />
           </div>
 
-          <div className="w-fit max-w-full">
-            <GlassTabs<BypassMode>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="group"
               aria-label={t('settings.vpn.routingTitle')}
-              size="md"
-              value={bypassMode}
-              onValueChange={(v) => {
-                if (v) {
-                  setVisibleAppCount(APP_PAGE_SIZE)
-                  if (appListRef.current) appListRef.current.scrollTop = 0
-                  onChangeBypassMode(v)
-                }
-              }}
-              options={[
-                { value: 'blacklist', label: 'Blacklist' },
-                { value: 'whitelist', label: 'Whitelist' },
-              ]}
-            />
+              data-bypass-mode-chips=""
+              className="inline-flex flex-wrap items-center gap-1.5"
+            >
+              {(
+                [
+                  { value: 'blacklist' as BypassMode, label: t('profiles.blacklistAction') },
+                  { value: 'whitelist' as BypassMode, label: t('profiles.whitelistAction') },
+                ]
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-bypass-mode={opt.value}
+                  aria-pressed={bypassMode === opt.value}
+                  onClick={() => {
+                    if (bypassMode === opt.value) return
+                    resetAppListScroll()
+                    onChangeBypassMode(opt.value)
+                  }}
+                  className="prisme-chip !min-h-[44px] !px-3.5"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {bypassPackages.length > 0 && (
+              <button
+                type="button"
+                data-bypass-clear-selected=""
+                aria-haspopup="dialog"
+                onClick={() => setConfirmClearSelected(true)}
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-rose-500/10 hover:text-rose-600 active:scale-[0.97] dark:hover:text-rose-300"
+              >
+                <XCircle className="size-3.5 shrink-0" />
+                <span>{t('profiles.clearSelected')}</span>
+              </button>
+            )}
           </div>
 
+          {bypassMode === 'whitelist' && bypassPackages.length === 0 && (
+            <p
+              role="status"
+              data-bypass-whitelist-zero=""
+              className="flex items-start gap-2 rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-amber-800 [word-break:auto-phrase] dark:text-amber-300"
+            >
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{t('profiles.whitelistZeroWarning')}</span>
+            </p>
+          )}
+
           {bypassDirty && vpnState === 'CONNECTED' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 px-3.5 py-2.5 text-xs">
               <span className="flex min-w-[200px] flex-1 items-center gap-2 text-amber-800 dark:text-amber-300">
                 <ShieldAlert className="size-4 shrink-0" />
                 {t('bypass.reconnectBanner')}
@@ -511,8 +702,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             start={<Search className="size-4 opacity-60" />}
             value={appQuery}
             onValueChange={(nextQuery) => {
-              setVisibleAppCount(APP_PAGE_SIZE)
-              if (appListRef.current) appListRef.current.scrollTop = 0
+              resetAppListScroll()
               setAppQuery(nextQuery)
             }}
             clearable
@@ -533,23 +723,10 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
-                      setVisibleAppCount(APP_PAGE_SIZE)
-                      if (appListRef.current) appListRef.current.scrollTop = 0
+                      resetAppListScroll()
                       setAppFilter(tab.value)
                     }}
-                    className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border px-3.5 text-xs font-medium transition-colors"
-                    style={
-                      active
-                        ? {
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            color: accentHex,
-                          }
-                        : {
-                            borderColor: 'var(--prisme-border)',
-                            color: 'var(--prisme-ink-muted)',
-                          }
-                    }
+                    className="prisme-chip !min-h-[44px] !px-3.5 tabular-nums"
                   >
                     {tab.label}
                   </button>
@@ -563,8 +740,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                 color={accentHex}
                 checked={showSystemApps}
                 onChange={(nextShow) => {
-                  setVisibleAppCount(APP_PAGE_SIZE)
-                  if (appListRef.current) appListRef.current.scrollTop = 0
+                  resetAppListScroll()
                   setShowSystemApps(nextShow)
                 }}
               />
@@ -576,9 +752,19 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             data-bypass-app-list=""
             data-total-filtered={filteredApps.length}
             data-rendered-apps={visibleApps.length}
+            aria-busy={showAppsLoading}
             className="flex max-h-[460px] flex-col gap-2 overflow-y-auto pr-0.5"
           >
-            {visibleApps.length === 0 ? (
+            {showAppsLoading ? (
+              <p
+                role="status"
+                data-bypass-apps-loading=""
+                className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--prisme-ink-muted)]"
+              >
+                <Loader2 className="size-4 shrink-0 animate-spin" style={{ color: accentHex }} />
+                <span>{t('profiles.loadingApps')}</span>
+              </p>
+            ) : visibleApps.length === 0 ? (
               <p className="py-6 text-center text-xs text-[var(--prisme-ink-muted)]">
                 {t('bypass.empty')}
               </p>
@@ -591,7 +777,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                     <div
                       key={app.packageName}
                       data-bypass-app-row={app.packageName}
-                      className="bento-subpanel prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 rounded-2xl px-3.5 py-2"
+                      className="bento-tile prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 px-3.5 py-2"
                     >
                       <div className="flex min-w-0 items-center gap-3">
                         {app.iconUrl ? (
@@ -599,11 +785,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                             src={app.iconUrl}
                             alt=""
                             loading="lazy"
-                            className="size-9 shrink-0 rounded-xl object-cover"
+                            className="size-9 shrink-0 rounded-[var(--r-inset)] object-cover"
                           />
                         ) : (
                           <div
-                            className="grid size-9 shrink-0 place-items-center rounded-xl border border-[var(--prisme-border)] text-xs font-semibold"
+                            className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] text-xs font-semibold"
                             style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                           >
                             {initials}
@@ -656,20 +842,51 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
         }}
       >
         <GlassDialogContent>
+          {/* Deleting the profile that currently carries a live tunnel gets the stronger wording */}
           <GlassDialogTitle>
-            {t('profiles.deleteTitle')} ({pendingDelete?.name ?? ''})
+            {pendingDeleteIsLive ? t('profiles.confirmDeleteConnected') : t('profiles.deleteTitle')} (
+            {pendingDelete?.name ?? ''})
           </GlassDialogTitle>
-          <GlassDialogDescription>{t('profiles.deleteDesc')}</GlassDialogDescription>
+          <GlassDialogDescription>
+            {pendingDeleteIsLive ? t('profiles.confirmDeleteConnectedDesc') : t('profiles.deleteDesc')}
+          </GlassDialogDescription>
           <GlassDialogFooter>
             <GlassDialogClose>{t('profiles.cancel')}</GlassDialogClose>
             <GlassDialogClose
-              variant="solid"
+              variant="destructive"
+              data-profile-delete-confirm=""
               onClick={() => {
                 if (pendingDelete) onDeleteProfile(pendingDelete.id)
                 setPendingDelete(null)
               }}
             >
               {t('profiles.deleteConfirm')}
+            </GlassDialogClose>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
+
+      <GlassDialog
+        alert
+        open={confirmClearSelected}
+        onOpenChange={(open) => {
+          if (!open) setConfirmClearSelected(false)
+        }}
+      >
+        <GlassDialogContent>
+          <GlassDialogTitle>{t('profiles.clearSelected')}</GlassDialogTitle>
+          <GlassDialogDescription>{t('profiles.clearSelectedConfirm')}</GlassDialogDescription>
+          <GlassDialogFooter>
+            <GlassDialogClose>{t('profiles.cancel')}</GlassDialogClose>
+            <GlassDialogClose
+              variant="destructive"
+              data-bypass-clear-confirm=""
+              onClick={() => {
+                handleClearSelected()
+                setConfirmClearSelected(false)
+              }}
+            >
+              {t('profiles.clearSelected')}
             </GlassDialogClose>
           </GlassDialogFooter>
         </GlassDialogContent>

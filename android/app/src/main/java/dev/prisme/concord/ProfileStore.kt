@@ -5,9 +5,17 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
+import java.util.Locale
 import java.util.UUID
 
 data class ProfileMeta(
@@ -29,13 +37,31 @@ data class ProfileMeta(
         .put("active", active)
 }
 
+data class DeleteProfileResult(
+    val removed: Boolean,
+    val wasActive: Boolean,
+    val nextActiveId: String?,
+)
+
 /**
  * App-private storage (`filesDir`) for YAML profiles and per-app VPN bypass packages.
  * Profiles are stored exclusively inside private app storage and never logged.
  */
-class ProfileStore(context: Context) {
-    private val appContext = context.applicationContext
-    private val rootDir = File(appContext.filesDir, "profiles").apply { mkdirs() }
+class ProfileStore internal constructor(
+    private val rootDir: File,
+    private val selfPackageName: String = "dev.prisme.concord",
+    private val openContentInput: ((Uri) -> InputStream?)? = null,
+) {
+    constructor(context: Context) : this(
+        rootDir = File(context.applicationContext.filesDir, "profiles"),
+        selfPackageName = context.applicationContext.packageName,
+        openContentInput = { uri -> context.applicationContext.contentResolver.openInputStream(uri) },
+    )
+
+    init {
+        rootDir.mkdirs()
+    }
+
     private val indexFile = File(rootDir, "index.json")
     private val bypassFile = File(rootDir, "bypass.json")
     private val lock = Any()
@@ -62,13 +88,27 @@ class ProfileStore(context: Context) {
         }
     }
 
-    private fun writeIndexLocked(index: JSONObject) {
-        val tmp = File(rootDir, "index.json.tmp")
-        tmp.writeText(index.toString(2), Charsets.UTF_8)
-        if (!tmp.renameTo(indexFile)) {
-            indexFile.writeText(index.toString(2), Charsets.UTF_8)
-            tmp.delete()
+    private fun writeBytesAtomicLocked(targetFile: File, labelPrefix: String, bytes: ByteArray) {
+        rootDir.mkdirs()
+        val tmp = File(rootDir, ".$labelPrefix.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(targetFile)) {
+                tmp.copyTo(targetFile, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
+    }
+
+    private fun writeIndexLocked(index: JSONObject) {
+        writeBytesAtomicLocked(
+            targetFile = indexFile,
+            labelPrefix = "index.json",
+            bytes = index.toString(2).toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun profileFileFor(id: String): File {
@@ -159,12 +199,11 @@ class ProfileStore(context: Context) {
                 }
             }
             val file = profileFileFor(id)
-            val tmp = File(rootDir, "$id.yaml.tmp")
-            tmp.writeBytes(yamlContent)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(yamlContent)
-                tmp.delete()
-            }
+            writeBytesAtomicLocked(
+                targetFile = file,
+                labelPrefix = "$id.yaml",
+                bytes = yamlContent,
+            )
 
             val now = System.currentTimeMillis()
             var replaced = false
@@ -225,38 +264,54 @@ class ProfileStore(context: Context) {
         }
     }
 
-    fun deleteProfile(id: String): Boolean {
-        if (!SAFE_ID_REGEX.matches(id)) return false
+    fun deleteProfileDetailed(id: String): DeleteProfileResult {
+        if (!SAFE_ID_REGEX.matches(id)) {
+            return DeleteProfileResult(removed = false, wasActive = false, nextActiveId = null)
+        }
         return synchronized(lock) {
             val index = readIndexLocked()
+            val prevActiveId = index.optNullableString("activeId")
             val arr = index.optJSONArray("profiles") ?: JSONArray()
             val updated = JSONArray()
-            var removed = false
+            var removedFromIndex = false
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optNullableString("id") == id) {
-                    removed = true
+                    removedFromIndex = true
                 } else {
                     updated.put(obj)
                 }
             }
-            profileFileFor(id).delete()
+            val fileDeleted = profileFileFor(id).delete()
+            val removed = removedFromIndex || fileDeleted
+            val wasActive = (prevActiveId == id) && removed
             index.put("profiles", updated)
-            if (index.optNullableString("activeId") == id) {
-                var nextId: String? = null
+            val nextActiveId: String? = if (prevActiveId == id) {
+                var candidateId: String? = null
                 for (i in 0 until updated.length()) {
                     val candidate = updated.optJSONObject(i)?.optNullableString("id")
                     if (candidate != null && SAFE_ID_REGEX.matches(candidate) && profileFileFor(candidate).isFile) {
-                        nextId = candidate
+                        candidateId = candidate
                         break
                     }
                 }
-                index.put("activeId", nextId ?: JSONObject.NULL)
+                index.put("activeId", candidateId ?: JSONObject.NULL)
+                candidateId
+            } else {
+                prevActiveId?.takeIf { SAFE_ID_REGEX.matches(it) && profileFileFor(it).isFile }
             }
-            writeIndexLocked(index)
-            removed
+            if (removed || prevActiveId == id) {
+                writeIndexLocked(index)
+            }
+            DeleteProfileResult(
+                removed = removed,
+                wasActive = wasActive,
+                nextActiveId = nextActiveId,
+            )
         }
     }
+
+    fun deleteProfile(id: String): Boolean = deleteProfileDetailed(id).removed
 
     fun importFromUrl(
         name: String,
@@ -264,9 +319,16 @@ class ProfileStore(context: Context) {
         existingId: String? = null,
         requireExisting: Boolean = false,
         localHttpProxyPort: Int = 0,
+        failClosedWhenProxyUnavailable: Boolean = false,
+        localProxyBasicAuth: String? = null,
     ): ProfileMeta {
         val parsed = validateRemoteSubscriptionUrl(rawUrl)
-        val bytes = downloadProfileBytes(parsed, localHttpProxyPort)
+        val bytes = downloadProfileBytes(
+            url = parsed,
+            localHttpProxyPort = localHttpProxyPort,
+            failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
+            localProxyBasicAuth = localProxyBasicAuth,
+        )
         val derivedName = name.trim().ifEmpty {
             parsed.host?.ifEmpty { "Subscription" } ?: "Subscription"
         }
@@ -280,7 +342,12 @@ class ProfileStore(context: Context) {
         )
     }
 
-    fun refreshProfile(id: String, localHttpProxyPort: Int = 0): ProfileMeta {
+    fun refreshProfile(
+        id: String,
+        localHttpProxyPort: Int = 0,
+        failClosedWhenProxyUnavailable: Boolean = false,
+        localProxyBasicAuth: String? = null,
+    ): ProfileMeta {
         val existing = listProfiles().firstOrNull { it.id == id }
             ?: throw IllegalArgumentException("Profile not found")
         val url = existing.sourceUrl
@@ -291,6 +358,8 @@ class ProfileStore(context: Context) {
             existingId = existing.id,
             requireExisting = true,
             localHttpProxyPort = localHttpProxyPort,
+            failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
+            localProxyBasicAuth = localProxyBasicAuth,
         )
     }
 
@@ -330,7 +399,7 @@ class ProfileStore(context: Context) {
     }
 
     fun importFromContentUri(uri: Uri, displayName: String?): ProfileMeta {
-        val input = appContext.contentResolver.openInputStream(uri)
+        val input = openContentInput?.invoke(uri)
             ?: throw IllegalArgumentException("Unable to read selected file")
         val bytes = input.use { stream ->
             val out = ByteArrayOutputStream()
@@ -360,25 +429,55 @@ class ProfileStore(context: Context) {
         )
     }
 
-    private fun downloadProfileBytes(url: URL, localHttpProxyPort: Int = 0): ByteArray {
-        val preferredProxy = if (localHttpProxyPort in 1..65535) {
-            java.net.Proxy(
-                java.net.Proxy.Type.HTTP,
-                java.net.InetSocketAddress("127.0.0.1", localHttpProxyPort),
+    private class SubscriptionHttpResponse(
+        val statusCode: Int,
+        val location: String?,
+        private val streamProvider: () -> InputStream,
+        private val closeAction: () -> Unit,
+    ) : Closeable {
+        fun openInputStream(): InputStream = streamProvider()
+        override fun close() = closeAction()
+    }
+
+    internal fun downloadProfileBytes(
+        url: URL,
+        localHttpProxyPort: Int = 0,
+        failClosedWhenProxyUnavailable: Boolean = false,
+        localProxyBasicAuth: String? = null,
+    ): ByteArray {
+        if (failClosedWhenProxyUnavailable && localHttpProxyPort !in 1..65535) {
+            throw IOException(
+                "Local VPN proxy is unavailable while tunnel is active (refusing direct subscription fetch to prevent IP leak)",
             )
-        } else {
-            java.net.Proxy.NO_PROXY
         }
-        val usingProxy = preferredProxy !== java.net.Proxy.NO_PROXY
+        val preferredProxy = if (localHttpProxyPort in 1..65535) {
+            Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localHttpProxyPort))
+        } else {
+            Proxy.NO_PROXY
+        }
+        val usingProxy = preferredProxy !== Proxy.NO_PROXY
         var current = url
         var redirects = 0
         while (redirects <= 5) {
-            val host = current.host?.trim()?.lowercase(java.util.Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.').orEmpty()
-            verifySubscriptionHostSafe(host, usingProxy)
-            val (conn, status) = openSubscriptionConnection(current, preferredProxy)
+            val rawHost = current.host?.trim().orEmpty()
+            if (rawHost.contains('%') || (rawHost.startsWith("[") != rawHost.endsWith("]"))) {
+                throw SecurityException("Blocked malformed or scoped host for subscription URL")
+            }
+            val host = rawHost.lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+            val verifiedAddresses = verifySubscriptionHostSafe(host, usingProxy)
+            val resp = openSubscriptionResponse(
+                target = current,
+                host = host,
+                preferredProxy = preferredProxy,
+                localHttpProxyPort = localHttpProxyPort,
+                localProxyBasicAuth = localProxyBasicAuth,
+                initialVerifiedAddresses = verifiedAddresses,
+                failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
+            )
             try {
+                val status = resp.statusCode
                 if (status in 301..308) {
-                    val loc = conn.getHeaderField("Location")
+                    val loc = resp.location
                         ?: throw IllegalStateException("Redirect without Location header")
                     val nextUrl = URL(current, loc)
                     validateRemoteSubscriptionUrl(nextUrl.toExternalForm(), isRedirect = true)
@@ -389,7 +488,7 @@ class ProfileStore(context: Context) {
                 if (status !in 200..299) {
                     throw IllegalStateException("HTTP $status while downloading profile")
                 }
-                return conn.inputStream.use { stream ->
+                return resp.openInputStream().use { stream ->
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
                     var total = 0L
@@ -405,42 +504,115 @@ class ProfileStore(context: Context) {
                     out.toByteArray()
                 }
             } finally {
-                conn.disconnect()
+                resp.close()
             }
         }
         throw IllegalStateException("Too many redirects while downloading profile")
     }
 
-    private fun openSubscriptionConnection(
+    private fun openSubscriptionResponse(
         target: URL,
-        preferredProxy: java.net.Proxy,
-    ): Pair<HttpURLConnection, Int> {
-        fun configure(proxy: java.net.Proxy): HttpURLConnection {
-            return (target.openConnection(proxy) as HttpURLConnection).apply {
+        host: String,
+        preferredProxy: Proxy,
+        localHttpProxyPort: Int,
+        localProxyBasicAuth: String?,
+        initialVerifiedAddresses: List<InetAddress>,
+        failClosedWhenProxyUnavailable: Boolean = false,
+    ): SubscriptionHttpResponse {
+        fun configure(proxy: Proxy, pinnedAddresses: List<InetAddress>): HttpURLConnection {
+            val conn = (target.openConnection(proxy) as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "PrismeConcord/${BuildConfig.VERSION_NAME} clash-verge")
                 setRequestProperty("Accept", "application/yaml, text/yaml, text/plain, */*")
             }
-        }
-        val firstConn = configure(preferredProxy)
-        try {
-            return firstConn to firstConn.responseCode
-        } catch (ce: java.net.ConnectException) {
-            firstConn.disconnect()
-            // Only fall back to direct when the local loopback proxy listener refused connection;
-            // never fail-open on upstream node timeouts, TLS resets, or EOF while VPN is active.
-            if (preferredProxy === java.net.Proxy.NO_PROXY) {
-                throw ce
+            if (proxy === Proxy.NO_PROXY) {
+                AiCompanionClient.pinDirectHttpsConnection(
+                    conn = conn,
+                    expectedHost = host,
+                    verifiedAddresses = pinnedAddresses,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                )
             }
-            val directConn = configure(java.net.Proxy.NO_PROXY)
+            return conn
+        }
+
+        fun openDirectFallback(ce: ConnectException): SubscriptionHttpResponse {
+            if (failClosedWhenProxyUnavailable) {
+                throw IOException(
+                    "Local VPN proxy refused connection while tunnel is active (refusing direct subscription fallback)",
+                    ce,
+                )
+            }
+            // VPN is inactive: strictly re-verify DNS with usingProxy = false before direct fallback!
+            val directVerified = verifySubscriptionHostSafe(host, usingProxy = false)
+            val directConn = configure(Proxy.NO_PROXY, directVerified)
             try {
-                return directConn to directConn.responseCode
+                val code = directConn.responseCode
+                return SubscriptionHttpResponse(
+                    statusCode = code,
+                    location = directConn.getHeaderField("Location"),
+                    streamProvider = { directConn.inputStream },
+                    closeAction = { directConn.disconnect() },
+                )
             } catch (t: Throwable) {
                 directConn.disconnect()
                 throw t
             }
+        }
+
+        val useAuthenticatedTunnel = preferredProxy !== Proxy.NO_PROXY &&
+            localHttpProxyPort in 1..65535 &&
+            !localProxyBasicAuth.isNullOrEmpty() &&
+            target.protocol.equals("https", ignoreCase = true)
+
+        if (useAuthenticatedTunnel) {
+            val headers = linkedMapOf(
+                "User-Agent" to "PrismeConcord/${BuildConfig.VERSION_NAME} clash-verge",
+                "Accept" to "application/yaml, text/yaml, text/plain, */*",
+            )
+            return try {
+                val resp = AiCompanionClient.openTunneledHttpsResponse(
+                    url = target,
+                    method = "GET",
+                    headers = headers,
+                    bodyBytes = null,
+                    localHttpProxyPort = localHttpProxyPort,
+                    localProxyBasicAuth = localProxyBasicAuth,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = READ_TIMEOUT_MS,
+                    allowGzip = true,
+                )
+                SubscriptionHttpResponse(
+                    statusCode = resp.statusCode,
+                    location = resp.header("Location"),
+                    streamProvider = { resp.bodyStream },
+                    closeAction = { resp.close() },
+                )
+            } catch (ce: ConnectException) {
+                openDirectFallback(ce)
+            }
+        }
+
+        val firstConn = configure(preferredProxy, initialVerifiedAddresses)
+        try {
+            val code = firstConn.responseCode
+            return SubscriptionHttpResponse(
+                statusCode = code,
+                location = firstConn.getHeaderField("Location"),
+                streamProvider = { firstConn.inputStream },
+                closeAction = { firstConn.disconnect() },
+            )
+        } catch (ce: ConnectException) {
+            firstConn.disconnect()
+            if (preferredProxy === Proxy.NO_PROXY) {
+                throw ce
+            }
+            return openDirectFallback(ce)
+        } catch (ioe: IOException) {
+            firstConn.disconnect()
+            throw ioe
         } catch (t: Throwable) {
             firstConn.disconnect()
             throw t
@@ -453,7 +625,7 @@ class ProfileStore(context: Context) {
             throw IllegalArgumentException("Malformed subscription URL")
         }
         val parsed = URL(trimmed)
-        val protocol = parsed.protocol.lowercase(java.util.Locale.US)
+        val protocol = parsed.protocol.lowercase(Locale.US)
         if (protocol == "http") {
             throw IllegalArgumentException(
                 if (isRedirect) {
@@ -472,10 +644,14 @@ class ProfileStore(context: Context) {
                 },
             )
         }
-        if (!parsed.userInfo.isNullOrEmpty()) {
+        if (!parsed.userInfo.isNullOrEmpty() || parsed.authority?.contains('@') == true) {
             throw SecurityException("Embedded credentials in subscription URL are forbidden")
         }
-        val host = parsed.host?.trim()?.lowercase(java.util.Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.').orEmpty()
+        val rawHost = parsed.host?.trim().orEmpty()
+        if (rawHost.contains('%') || (rawHost.startsWith("[") != rawHost.endsWith("]"))) {
+            throw SecurityException("Blocked SSRF / IPv6 Zone ID target host for subscription URL")
+        }
+        val host = rawHost.lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
         if (host.isEmpty()) {
             throw IllegalArgumentException("Subscription URL is missing a valid host")
         }
@@ -485,23 +661,39 @@ class ProfileStore(context: Context) {
         return parsed
     }
 
-    private fun verifySubscriptionHostSafe(host: String, usingProxy: Boolean) {
-        if (host.isEmpty() || host == "localhost" || host.endsWith(".localhost") || AiCompanionClient.isBlockedHostLiteral(host)) {
+    internal fun verifySubscriptionHostSafe(host: String, usingProxy: Boolean): List<InetAddress> {
+        val clean = host.trim().lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+        if (clean.isEmpty() || clean == "localhost" || clean.endsWith(".localhost") || AiCompanionClient.isBlockedHostLiteral(host)) {
             throw SecurityException("Blocked SSRF / private target host for subscription URL: $host")
         }
-        val addresses = try {
-            java.net.InetAddress.getAllByName(host)
-        } catch (t: Throwable) {
-            if (!usingProxy) {
-                throw IllegalStateException("Unable to resolve subscription host $host: ${t.message}")
+        if (usingProxy) {
+            // Avoid leaking subscription domain queries to raw ISP DNS from the TUN-excluded :vpn
+            // process while routing through the local VPN HTTP proxy.
+            return emptyList()
+        }
+        if (AiCompanionClient.looksLikeIpLiteral(clean)) {
+            val ipBytes = AiCompanionClient.parseIpLiteralBytes(clean)
+                ?: throw SecurityException("Blocked malformed IP literal for subscription URL: $host")
+            val literalAddr = InetAddress.getByAddress(clean, ipBytes)
+            if (AiCompanionClient.isBlockedResolvedAddress(literalAddr)) {
+                throw SecurityException("Blocked SSRF address resolution for subscription host: $host")
             }
-            return
+            return listOf(literalAddr)
+        }
+        val addresses = try {
+            AiCompanionClient.dnsResolver(clean)
+        } catch (t: Throwable) {
+            throw IllegalStateException("Unable to resolve subscription host $host: ${t.message}")
+        }
+        if (addresses.isEmpty()) {
+            throw IllegalStateException("Unable to resolve subscription host $host")
         }
         for (addr in addresses) {
             if (AiCompanionClient.isBlockedResolvedAddress(addr)) {
                 throw SecurityException("Blocked SSRF address resolution for subscription host: $host")
             }
         }
+        return addresses.toList()
     }
 
     fun getBypassPackages(): List<String> = synchronized(lock) {
@@ -512,7 +704,7 @@ class ProfileStore(context: Context) {
             for (i in 0 until arr.length()) {
                 if (arr.isNull(i)) continue
                 val pkg = arr.optString(i).trim()
-                if (pkg.isNotEmpty() && pkg != appContext.packageName) {
+                if (pkg.isNotEmpty() && pkg != selfPackageName) {
                     result.add(pkg)
                 }
             }
@@ -525,16 +717,15 @@ class ProfileStore(context: Context) {
     fun setBypassPackages(packages: List<String>): List<String> = synchronized(lock) {
         val cleaned = packages
             .map { it.trim() }
-            .filter { it.isNotEmpty() && it != appContext.packageName }
+            .filter { it.isNotEmpty() && it != selfPackageName }
             .distinct()
             .sorted()
         val arr = JSONArray(cleaned)
-        val tmp = File(rootDir, "bypass.json.tmp")
-        tmp.writeText(arr.toString(), Charsets.UTF_8)
-        if (!tmp.renameTo(bypassFile)) {
-            bypassFile.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.delete()
-        }
+        writeBytesAtomicLocked(
+            targetFile = bypassFile,
+            labelPrefix = "bypass.json",
+            bytes = arr.toString().toByteArray(Charsets.UTF_8),
+        )
         cleaned
     }
 }

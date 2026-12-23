@@ -42,6 +42,43 @@ class LanComplementRoutesTest {
         }
     }
 
+    private fun parseIpv6(ip: String): BigInteger = BigInteger(1, InetAddress.getByName(ip).address)
+
+    private fun ipv6CidrToRange(ip: String, prefix: Int): Pair<BigInteger, BigInteger> {
+        require(prefix in 0..128) { "Invalid IPv6 prefix: $prefix" }
+        val base = parseIpv6(ip)
+        val size = BigInteger.ONE.shiftLeft(128 - prefix)
+        val mask = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE)
+            .xor(size.subtract(BigInteger.ONE))
+        assertEquals("IPv6 CIDR $ip/$prefix must be aligned to network boundary", base.and(mask), base)
+        return base to base.add(size).subtract(BigInteger.ONE)
+    }
+
+    private fun containsIpv6(cidrs: List<Pair<String, Int>>, ip: String): Boolean {
+        val target = parseIpv6(ip)
+        return cidrs.any { (net, p) ->
+            val (s, e) = ipv6CidrToRange(net, p)
+            target >= s && target <= e
+        }
+    }
+
+    private fun assertExactIpv6Partition(
+        excluded: List<Pair<String, Int>>,
+        included: List<Pair<String, Int>>,
+    ) {
+        val allRanges = (excluded + included)
+            .map { (ip, p) -> ipv6CidrToRange(ip, p) }
+            .sortedBy { it.first }
+        val maxIpv6 = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE)
+        assertEquals(BigInteger.ZERO, allRanges.first().first)
+        var cursor = BigInteger.valueOf(-1L)
+        for ((s, e) in allRanges) {
+            assertEquals("Gap or overlap detected in 128-bit IPv6 partition", cursor.add(BigInteger.ONE), s)
+            cursor = e
+        }
+        assertEquals(maxIpv6, cursor)
+    }
+
     @Test
     fun api26To32ComplementRoutesAreExactPartitionOfIpv4Space() {
         val excluded = PrismeVpnService.LAN_EXCLUDE_CIDRS_V4
@@ -81,11 +118,38 @@ class LanComplementRoutesTest {
             assertFalse("$mustBypass must not be in complement routes", containsIp(included, mustBypass))
         }
 
-        // IPv6 exclusion list (Tailscale disabled) includes ULA fc00::/7, link-local fe80::/10, multicast ff00::/8.
-        val v6Off = PrismeVpnService.lanExcludeCidrsV6(tailscaleEnabled = false)
-        assertTrue(v6Off.contains("fc00::" to 7))
-        assertTrue(v6Off.contains("fe80::" to 10))
-        assertTrue(v6Off.contains("ff00::" to 8))
+        // IPv6 (Tailscale disabled): exact 128-bit partition keeping Mihomo/Concord Fake-IP
+        // (fc00::/18, fdfe:dcba:9876::/64) and public IPv6 in TUN while excluding generic ULA,
+        // link-local fe80::/10, multicast ff00::/8, and Tailscale ULA.
+        val v6Excluded = PrismeVpnService.lanExcludeCidrsV6(tailscaleEnabled = false)
+        val v6Included = PrismeVpnService.lanComplementRoutesV6(tailscaleEnabled = false)
+        assertEquals(10, v6Included.size)
+        assertTrue(v6Excluded.contains("fe80::" to 10))
+        assertTrue(v6Excluded.contains("ff00::" to 8))
+        assertExactIpv6Partition(v6Excluded, v6Included)
+
+        for (mustRouteV6 in listOf(
+            "fc00::1",
+            "fc00:3fff:ffff::1",
+            "fdfe:dcba:9876::1",
+            "fdfe:dcba:9876::2",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        )) {
+            assertTrue("$mustRouteV6 must be routed through TUN", containsIpv6(v6Included, mustRouteV6))
+            assertFalse("$mustRouteV6 must not be excluded", containsIpv6(v6Excluded, mustRouteV6))
+        }
+
+        for (mustBypassV6 in listOf(
+            "fc00:4000::1",
+            "fd12:3456:789a::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "ff02::1",
+        )) {
+            assertTrue("$mustBypassV6 must be excluded", containsIpv6(v6Excluded, mustBypassV6))
+            assertFalse("$mustBypassV6 must not be in complement routes", containsIpv6(v6Included, mustBypassV6))
+        }
     }
 
     @Test
@@ -120,46 +184,37 @@ class LanComplementRoutesTest {
             assertFalse("$lanIp must not be in complement routes", containsIp(includedTs, lanIp))
         }
 
-        // 2) IPv6 exact 128-bit partition: (fc00::/7 \ fd7a:115c:a1e0::/48) + fd7a:115c:a1e0::/48 == fc00::/7
+        // 2) IPv6 exact 128-bit partition with Tailscale enabled:
+        // Keeps Mihomo Fake-IP (fc00::/18), TUN/Fake-IP6 (fdfe:dcba:9876::/64),
+        // Tailscale (fd7a:115c:a1e0::/48), and all public IPv6 in TUN.
         val v6ExcludedTs = PrismeVpnService.lanExcludeCidrsV6(tailscaleEnabled = true)
+        val v6IncludedTs = PrismeVpnService.lanComplementRoutesV6(tailscaleEnabled = true)
+        assertEquals(11, v6IncludedTs.size)
         assertTrue(v6ExcludedTs.contains("fe80::" to 10))
         assertTrue(v6ExcludedTs.contains("ff00::" to 8))
+        assertExactIpv6Partition(v6ExcludedTs, v6IncludedTs)
 
-        val ulaExcludedParts = v6ExcludedTs.filterNot { it == ("fe80::" to 10) || it == ("ff00::" to 8) }
-        assertEquals(41, ulaExcludedParts.size) // 48 - 7 = 41 disjoint prefixes
-
-        fun parseV6(ip: String): BigInteger = BigInteger(1, InetAddress.getByName(ip).address)
-        fun v6Range(ip: String, prefix: Int): Pair<BigInteger, BigInteger> {
-            val base = parseV6(ip)
-            val size = BigInteger.ONE.shiftLeft(128 - prefix)
-            return base to base.add(size).subtract(BigInteger.ONE)
-        }
-        fun v6Contains(cidrs: List<Pair<String, Int>>, ip: String): Boolean {
-            val target = parseV6(ip)
-            return cidrs.any { (net, p) ->
-                val (s, e) = v6Range(net, p)
-                target >= s && target <= e
-            }
+        for (mustRouteV6 in listOf(
+            "fc00::1",
+            "fc00:3fff:ffff::ff",
+            "fdfe:dcba:9876::1",
+            "fdfe:dcba:9876::abcd",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0::abcd:1234",
+            "2001:4860:4860::8888",
+        )) {
+            assertTrue("$mustRouteV6 must be routed through TUN when Tailscale is enabled", containsIpv6(v6IncludedTs, mustRouteV6))
+            assertFalse("$mustRouteV6 must not be excluded when Tailscale is enabled", containsIpv6(v6ExcludedTs, mustRouteV6))
         }
 
-        val fullUlaRanges = (ulaExcludedParts + ("fd7a:115c:a1e0::" to 48))
-            .map { (ip, p) -> v6Range(ip, p) }
-            .sortedBy { it.first }
-
-        val (ulaStart, ulaEnd) = v6Range("fc00::", 7)
-        assertEquals(ulaStart, fullUlaRanges.first().first)
-        var v6Cursor = ulaStart.subtract(BigInteger.ONE)
-        for ((s, e) in fullUlaRanges) {
-            assertEquals("Gap or overlap in IPv6 ULA subtraction", v6Cursor.add(BigInteger.ONE), s)
-            v6Cursor = e
+        for (mustBypassV6 in listOf(
+            "fc00:4000::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "ff02::1",
+        )) {
+            assertTrue("$mustBypassV6 must remain excluded", containsIpv6(v6ExcludedTs, mustBypassV6))
+            assertFalse("$mustBypassV6 must not be in complement routes", containsIpv6(v6IncludedTs, mustBypassV6))
         }
-        assertEquals(ulaEnd, v6Cursor)
-
-        // Tailscale IPv6 peers must NOT be excluded, while generic ULA addresses ARE excluded
-        assertFalse(v6Contains(v6ExcludedTs, "fd7a:115c:a1e0::1"))
-        assertFalse(v6Contains(v6ExcludedTs, "fd7a:115c:a1e0::abcd:1234"))
-        assertTrue(v6Contains(v6ExcludedTs, "fc00::1"))
-        assertTrue(v6Contains(v6ExcludedTs, "fd12:3456:789a::1"))
-        assertTrue(v6Contains(v6ExcludedTs, "fe80::1"))
     }
 }

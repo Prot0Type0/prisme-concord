@@ -10,43 +10,54 @@
   color-scheme: light;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
-  --prisme-bg: #f4efe6;
-  --prisme-bg-elevated: rgba(248, 244, 236, 0.76);
-  --prisme-bg-panel: rgba(255, 251, 244, 0.62);
-  --prisme-bg-subpanel: rgba(255, 255, 255, 0.38);
+  --r-panel: 24px;
+  --r-tile: 16px;
+  --r-inset: 12px;
+  --prisme-bg: #efe8dc;
+  --prisme-bg-elevated: rgba(248, 244, 236, 0.78);
+  --prisme-bg-panel: rgba(255, 251, 244, 0.66);
+  --prisme-bg-panel-wallpaper: rgba(255, 251, 244, 0.66);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.42);
   --prisme-panel-blur: 6px;
-  --prisme-border: rgba(45, 36, 26, 0.1);
-  --prisme-border-strong: rgba(45, 36, 26, 0.16);
+  --prisme-border: rgba(45, 36, 26, 0.12);
+  --prisme-border-strong: rgba(45, 36, 26, 0.18);
   --prisme-ink: #1e1914;
   --prisme-ink-muted: #655b50;
   --prisme-ink-subtle: #8b7f71;
+  --prisme-primary-fill: #2a231c;
+  --prisme-on-primary: #fffbf4;
   --prisme-accent: #a67c46;
   --prisme-accent-soft: rgba(166, 124, 70, 0.14);
   --prisme-backdrop-strength: 0.82;
   --prisme-wallpaper-opacity: 0.82;
   --prisme-scrim-top: 0.08;
+  --prisme-scrim-top-wallpaper: 0.18;
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
-  --glass-surface: #f4efe6;
+  --glass-surface: #efe8dc;
 }
 
 :root.dark {
   color-scheme: dark;
   --prisme-bg: #0b0e14;
-  --prisme-bg-elevated: rgba(14, 18, 27, 0.76);
-  --prisme-bg-panel: rgba(18, 23, 33, 0.62);
-  --prisme-bg-subpanel: rgba(255, 255, 255, 0.12);
+  --prisme-bg-elevated: rgba(14, 18, 27, 0.78);
+  --prisme-bg-panel: rgba(18, 23, 33, 0.64);
+  --prisme-bg-panel-wallpaper: rgba(18, 23, 33, 0.64);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.065);
   --prisme-panel-blur: 6px;
   --prisme-border: rgba(240, 234, 224, 0.1);
   --prisme-border-strong: rgba(240, 234, 224, 0.18);
   --prisme-ink: #f3eee6;
   --prisme-ink-muted: #a6a096;
-  --prisme-ink-subtle: #78736b;
+  --prisme-ink-subtle: #8a847a;
+  --prisme-primary-fill: #efe7da;
+  --prisme-on-primary: #141210;
   --prisme-accent: #d8b47e;
   --prisme-accent-soft: rgba(216, 180, 126, 0.18);
   --prisme-backdrop-strength: 0.82;
   --prisme-wallpaper-opacity: 0.82;
   --prisme-scrim-top: 0.08;
+  --prisme-scrim-top-wallpaper: 0.18;
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
   --glass-surface: #0b0e14;
@@ -63,11 +74,29 @@ body,
   overflow-x: clip;
   color: var(--prisme-ink);
   font-family:
-    'Inter', 'SF Pro Display', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
-    'Hiragino Sans', 'Noto Sans JP', sans-serif;
+    'SF Pro Display', 'Inter', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont,
+    sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+:lang(zh-CN) {
+  font-family:
+    'SF Pro Display', 'Inter', 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans SC',
+    'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+}
+
+:lang(ja) {
+  font-family:
+    'SF Pro Display', 'Inter', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP',
+    'Yu Gothic UI', system-ui, -apple-system, sans-serif;
+}
+
+:lang(ja) h1,
+:lang(ja) h2,
+:lang(ja) h3 {
+  font-feature-settings: 'palt';
 }
 
 html,
@@ -96,11 +125,105 @@ body {
   contain: layout style;
 }
 
+body[data-wallpaper='on'] {
+  --prisme-scrim-top: var(--prisme-scrim-top-wallpaper, 0.18);
+}
+
+body[data-wallpaper='on'] .bento-panel {
+  background: var(--prisme-bg-panel-wallpaper, rgba(255, 251, 244, 0.62));
+}
+
+:root.dark body[data-wallpaper='on'] .bento-panel {
+  background: var(--prisme-bg-panel-wallpaper, rgba(18, 23, 33, 0.62));
+}
+
 body[data-blur-zero='true'] .bento-panel,
 body[data-lite-mode='true'] .bento-panel,
 body[data-lite-mode='true'] [data-blur-chrome] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+/* 120Hz zero-blur tile surface for high-density proxy/item grids */
+.bento-tile {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--prisme-bg-subpanel);
+  border: 1px solid var(--prisme-border);
+  border-radius: var(--r-tile);
+  contain: layout style;
+}
+
+/* Shared selectable filter / sort / mode chip */
+.prisme-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: 36px;
+  padding: 0 0.75rem;
+  border-radius: 9999px;
+  border: 1px solid var(--prisme-border);
+  background: transparent;
+  color: var(--prisme-ink-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.prisme-chip:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+:root.dark .prisme-chip:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.prisme-chip:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.prisme-chip[aria-pressed='true'],
+.prisme-chip[aria-selected='true'] {
+  border-color: var(--prisme-accent);
+  background: var(--prisme-accent-soft);
+  color: var(--prisme-accent);
+  font-weight: 600;
+}
+
+.prisme-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Single-row horizontally scrollable tab strip with right-edge fade mask */
+.prisme-scroll-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scroll-padding-inline: 20px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent 100%);
+}
+
+.prisme-scroll-tabs > * {
+  scroll-snap-align: start;
+}
+
+.prisme-scroll-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .prisme-cv-proxy {

@@ -12,7 +12,8 @@ import java.util.Locale
  * - Built-in allowlist hosts: `github.com`, `objects.githubusercontent.com`, `login.tailscale.com`.
  * - Optional custom Headscale `controlUrl` origin is permitted ONLY when `https`, no userinfo, and
  *   exact `host + effectivePort` match with the user's persisted `tailscaleControlUrl`.
- * - Rejects embedded credentials (`user@host`), control characters, backslashes, and whitespace.
+ * - Rejects embedded credentials (`user@host`), IPv6 Zone IDs (`%` / `%25`), malformed IP literals,
+ *   control characters, backslashes, and whitespace.
  */
 object ExternalUrlValidator {
 
@@ -107,8 +108,16 @@ object ExternalUrlValidator {
     }
 
     private fun canonicalHost(rawHost: String?): String? {
-        return rawHost?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.')
-            ?.takeIf { it.isNotEmpty() }
+        val trimmed = rawHost?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        if (trimmed.contains('%') || (trimmed.startsWith("[") != trimmed.endsWith("]"))) {
+            return null
+        }
+        val clean = trimmed.lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+        if (clean.isEmpty() || clean.contains('%') || clean.contains('[') || clean.contains(']')) {
+            return null
+        }
+        return clean
     }
 
     private fun parseStrictHttpsUri(rawUrl: String?): URI? {
@@ -125,6 +134,9 @@ object ExternalUrlValidator {
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
         if (scheme != "https") return null
         if (uri.rawUserInfo != null || uri.userInfo != null) return null
+        if (uri.rawAuthority?.contains('%') == true || uri.rawAuthority?.contains('@') == true) {
+            return null
+        }
         if (uri.host.isNullOrBlank()) return null
         if (uri.port != -1 && uri.port !in 1..65535) return null
         return uri

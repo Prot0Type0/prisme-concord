@@ -1,15 +1,19 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
+  ChevronRight,
   Cpu,
   Database,
   Download,
+  Eraser,
   ExternalLink,
   FolderArchive,
   Globe,
   KeyRound,
   Languages,
   Layers,
+  Loader2,
   Palette,
   RefreshCw,
   Shield,
@@ -29,16 +33,15 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
-import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { GlassToggle } from '@/components/GlassToggle'
 import { ScrollSafeSlider } from '@/components/ScrollSafeSlider'
-import { concordRpc, validateAiBaseUrl } from '@/lib/concord-rpc'
+import { concordRpc, isPublicHttpUrl, validateAiBaseUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
-import { useI18n, type LanguagePreference } from '@/lib/i18n'
+import { useI18n, type LanguagePreference, type ResolvedLocale } from '@/lib/i18n'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { ACCENT_PRESETS, applyLiteMode, applyOpticalSurfaceVars } from '@/lib/theme'
 import type {
@@ -57,38 +60,59 @@ import type {
 
 export type SettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
+type MaintenanceKey = 'dns' | 'fakeIp' | 'geo'
+type MaintenanceState = 'idle' | 'busy' | 'done'
+
+/**
+ * View-local plain-language helper copy for expert maintenance actions. Kept here (not in the
+ * shared dictionary) because it only explains controls rendered by this view.
+ */
+const SETTINGS_HELP_COPY: Record<
+  ResolvedLocale,
+  { dns: string; fakeIp: string; geo: string; pressure: string; ipv6: string }
+> = {
+  en: {
+    dns: 'Drops cached DNS answers so the next lookup resolves fresh.',
+    fakeIp: 'Resets the Fake-IP pool when apps keep reaching stale addresses.',
+    geo: 'Downloads the latest GeoIP / GeoSite data used by routing rules.',
+    pressure: 'Asks the core to shed caches as if Android reported low memory.',
+    ipv6: 'Also routes IPv6 traffic through the Concord tunnel.',
+  },
+  'zh-CN': {
+    dns: '清除已缓存的 DNS 结果，下次解析将重新查询。',
+    fakeIp: '当应用持续连到过期地址时，重置 Fake-IP 地址池。',
+    geo: '下载分流规则所用的最新 GeoIP / GeoSite 数据。',
+    pressure: '模拟 Android 低内存通知，让核心主动收缩缓存。',
+    ipv6: '让 IPv6 流量同样经由 Concord 隧道路由。',
+  },
+  ja: {
+    dns: 'キャッシュ済みの DNS 応答を破棄し、次回の名前解決を最新化します。',
+    fakeIp: 'アプリが古いアドレスへ接続し続ける場合に Fake-IP プールをリセットします。',
+    geo: 'ルーティングルールが参照する GeoIP / GeoSite データを最新版に更新します。',
+    pressure: 'Android の低メモリ通知と同様に、コアへキャッシュ縮小を指示します。',
+    ipv6: 'IPv6 通信も Concord トンネル経由でルーティングします。',
+  },
+}
+
+/** Strips internal RPC identifiers such as "(core.setPressure)" from user-facing labels. */
+function stripRpcSuffix(label: string): string {
+  return label.replace(/\s*[(（][a-z]+\.[A-Za-z]+[)）]\s*$/, '').trim()
+}
+
+/** Mixed port contract shared with the core: 0 inherits the YAML port, otherwise 1024..65535. */
+function isValidMixedPort(value: number): boolean {
+  return Number.isInteger(value) && (value === 0 || (value >= 1024 && value <= 65535))
+}
+
 function isValidDelayTestUrl(raw: string): boolean {
   const trimmed = raw.trim()
   if (!trimmed) return true
-  if (trimmed.length > 512 || /[\s\\]/.test(trimmed) || trimmed.includes('@')) return false
-  try {
-    const u = new URL(trimmed)
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-    if (u.username || u.password || u.hash) return false
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
-    if (!host || host === 'localhost' || host.endsWith('.localhost')) return false
-    if (
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^198\.1[89]\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host === '0.0.0.0' ||
-      host === '::' ||
-      host === '::1' ||
-      /^fe[89ab][0-9a-f]:/.test(host) ||
-      /^f[cd][0-9a-f]{2}:/.test(host)
-    ) {
-      return false
-    }
-    return true
-  } catch {
-    return false
-  }
+  return isPublicHttpUrl(trimmed)
 }
 
 interface SettingsViewProps {
+  /** Keep-alive visibility; leaving the tab auto-commits validated AI text drafts. */
+  isActive?: boolean
   initialCategory?: SettingsCategory
   categorySignal?: { category: SettingsCategory; seq: number }
   coreResetKey?: number
@@ -99,12 +123,14 @@ interface SettingsViewProps {
   accentHex: string
   packs: InstalledPack[]
   activePackId: string | null
+  bypassCount?: number
   isNative: boolean
   savedAt: number
   onUpdatePrefs: (patch: Partial<OpticalPreferences>) => void
   onUpdateVpnSettings: (patch: Partial<VpnSettings>) => boolean | Promise<boolean> | void
   onRefreshVpnSettings: () => void
   onOpenAiChat?: () => void
+  onOpenProfiles?: () => void
   onClearDnsCache: () => Promise<void>
   onFlushFakeIp: () => Promise<void>
   onUpdateGeoDb: () => Promise<void>
@@ -129,6 +155,7 @@ const DELAY_URL_PRESETS = [
 ]
 
 export const SettingsView = memo(function SettingsView({
+  isActive = true,
   initialCategory = 'general',
   categorySignal,
   coreResetKey = 0,
@@ -139,12 +166,14 @@ export const SettingsView = memo(function SettingsView({
   accentHex,
   packs,
   activePackId,
+  bypassCount = 0,
   isNative,
   savedAt,
   onUpdatePrefs,
   onUpdateVpnSettings,
   onRefreshVpnSettings,
   onOpenAiChat,
+  onOpenProfiles,
   onClearDnsCache,
   onFlushFakeIp,
   onUpdateGeoDb,
@@ -158,7 +187,8 @@ export const SettingsView = memo(function SettingsView({
   onActivatePack,
   onDeletePack,
 }: SettingsViewProps) {
-  const { t, langPref, setLangPref } = useI18n()
+  const { t, locale, langPref, setLangPref } = useI18n()
+  const helpCopy = SETTINGS_HELP_COPY[locale] ?? SETTINGS_HELP_COPY.en
   const renderCountRef = useRef(0)
   renderCountRef.current += 1
   const [category, setCategory] = useState<SettingsCategory>(
@@ -170,7 +200,16 @@ export const SettingsView = memo(function SettingsView({
     }
   }, [categorySignal])
   const [pressureLevel, setPressureLevel] = useState<'0' | '1' | '2' | '3'>('0')
+  const pressureSeqRef = useRef(0)
+  const pressureResetSeqRef = useRef(0)
+  const committedPressureRef = useRef<{ seq: number; level: '0' | '1' | '2' | '3' }>({
+    seq: 0,
+    level: '0',
+  })
   useEffect(() => {
+    const resetSeq = ++pressureSeqRef.current
+    pressureResetSeqRef.current = resetSeq
+    committedPressureRef.current = { seq: resetSeq, level: '0' }
     setPressureLevel('0')
   }, [coreResetKey])
   const [pendingDeletePack, setPendingDeletePack] = useState<InstalledPack | null>(null)
@@ -179,6 +218,12 @@ export const SettingsView = memo(function SettingsView({
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
   const [importingPack, setImportingPack] = useState(false)
+  const [maintenance, setMaintenance] = useState<Record<MaintenanceKey, MaintenanceState>>({
+    dns: 'idle',
+    fakeIp: 'idle',
+    geo: 'idle',
+  })
+  const maintenanceTimersRef = useRef<Partial<Record<MaintenanceKey, number>>>({})
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const jsonInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -221,6 +266,56 @@ export const SettingsView = memo(function SettingsView({
   onUpdateVpnRef.current = onUpdateVpnSettings
   const onUpdatePrefsRef = useRef(onUpdatePrefs)
   onUpdatePrefsRef.current = onUpdatePrefs
+  // Latest AI text & key drafts for blur / tab-leave auto-commit (read from effects without stale closures)
+  const aiCardRef = useRef<HTMLElement | null>(null)
+  const aiDraftsRef = useRef({
+    baseUrl: draftAiBaseUrl,
+    model: draftAiModel,
+    prompt: draftAiPrompt,
+    apiKey: draftAiKey,
+  })
+  aiDraftsRef.current = {
+    baseUrl: draftAiBaseUrl,
+    model: draftAiModel,
+    prompt: draftAiPrompt,
+    apiKey: draftAiKey,
+  }
+  const aiQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const aiProviderEpochRef = useRef(0)
+  const onRefreshVpnRef = useRef(onRefreshVpnSettings)
+  onRefreshVpnRef.current = onRefreshVpnSettings
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const enqueueAiOp = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = aiQueueRef.current.then(task, task)
+    aiQueueRef.current = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }, [])
+
+  const isAiDirty =
+    draftAiBaseUrl.trim() !== vpnSettings.aiBaseUrl ||
+    draftAiModel.trim() !== vpnSettings.aiModel ||
+    draftAiPrompt.trim() !== vpnSettings.aiSystemPrompt ||
+    draftAiKey.trim().length > 0
+
+  const shouldSkipAiBlurCommit = (e: React.FocusEvent): boolean => {
+    const next = e.relatedTarget as HTMLElement | null
+    if (!next || !aiCardRef.current?.contains(next)) return false
+    return Boolean(
+      next.closest(
+        '[data-ai-provider-tabs], [data-ai-save-config], [data-ai-open-chat], [data-ai-fetch-models], [data-ai-key-actions]'
+      )
+    )
+  }
 
   const resyncVpnDrafts = (failedPatch: Partial<VpnSettings>) => {
     const cur = vpnSettingsRef.current
@@ -242,6 +337,124 @@ export const SettingsView = memo(function SettingsView({
     return true
   }
 
+  const saveAiKeyCore = useCallback(
+    async (keyToSave: string, autoFetchModels: boolean, silent: boolean): Promise<boolean> => {
+      if (mountedRef.current) setSavingAiKey(true)
+      try {
+        const res = await concordRpc.setAiApiKey(keyToSave)
+        if (!res.ok) {
+          if (!silent) notifyError(res.error || t('errors.aiKeySaveFailed'))
+          return false
+        }
+        if (mountedRef.current) {
+          setDraftAiKey((prev) => (prev === keyToSave ? '' : prev))
+          if (!res.aiHasApiKey) setFetchedModels([])
+        }
+        if (aiDraftsRef.current.apiKey === keyToSave) {
+          aiDraftsRef.current.apiKey = ''
+        }
+        onRefreshVpnRef.current()
+        if (!silent) {
+          notifySuccess(
+            res.aiHasApiKey ? t('settings.ai.apiKeySaved') : t('settings.ai.apiKeyUnset')
+          )
+        }
+        if (res.aiHasApiKey && autoFetchModels) {
+          void handleFetchAiModels(true)
+        }
+        return true
+      } finally {
+        if (mountedRef.current) setSavingAiKey(false)
+      }
+    },
+    [t]
+  )
+
+  /**
+   * Serialized silent auto-commit for validated AI text & API-key drafts on blur / tab leave.
+   * Re-reads latest drafts inside the serial queue so rapid edits or provider switches never race.
+   */
+  const commitValidAiTextDrafts = useCallback((): Promise<void> => {
+    const capturedEpoch = aiProviderEpochRef.current
+    return enqueueAiOp(async () => {
+      if (capturedEpoch !== aiProviderEpochRef.current) return
+      const drafts = aiDraftsRef.current
+      const pendingKey = drafts.apiKey.trim()
+      if (pendingKey.length > 0) {
+        await saveAiKeyCore(drafts.apiKey, false, true)
+      }
+      if (capturedEpoch !== aiProviderEpochRef.current) return
+      const latestCur = vpnSettingsRef.current
+      const latestDrafts = aiDraftsRef.current
+      const patch: Partial<VpnSettings> = {}
+      const cleanBase = latestDrafts.baseUrl.trim()
+      if (cleanBase !== latestCur.aiBaseUrl && validateAiBaseUrl(cleanBase).ok) {
+        patch.aiBaseUrl = cleanBase
+      }
+      const cleanModel = latestDrafts.model.trim()
+      if (cleanModel !== latestCur.aiModel) patch.aiModel = cleanModel
+      const cleanPrompt = latestDrafts.prompt.trim()
+      if (cleanPrompt !== latestCur.aiSystemPrompt && cleanPrompt.length <= 800) {
+        patch.aiSystemPrompt = cleanPrompt
+      }
+      if (Object.keys(patch).length === 0) return
+      await onUpdateVpnRef.current(patch)
+    })
+  }, [enqueueAiOp, saveAiKeyCore])
+
+  // Keep-alive hides this tab instead of unmounting it: flush validated AI drafts & close dialogs when hidden
+  const prevIsActiveRef = useRef(isActive)
+  useEffect(() => {
+    if (prevIsActiveRef.current && !isActive) {
+      setPendingDeletePack(null)
+      void commitValidAiTextDrafts()
+    }
+    prevIsActiveRef.current = isActive
+  }, [isActive, commitValidAiTextDrafts])
+
+  const handleSelectCategory = (next: SettingsCategory) => {
+    if (next === category) return
+    if (category === 'general') void commitValidAiTextDrafts()
+    setCategory(next)
+  }
+
+  const runMaintenance = async (key: MaintenanceKey, action: () => Promise<void>) => {
+    if (maintenance[key] === 'busy') return
+    const pendingTimer = maintenanceTimersRef.current[key]
+    if (pendingTimer !== undefined) window.clearTimeout(pendingTimer)
+    setMaintenance((prev) => ({ ...prev, [key]: 'busy' }))
+    try {
+      await action()
+      setMaintenance((prev) => ({ ...prev, [key]: 'done' }))
+      maintenanceTimersRef.current[key] = window.setTimeout(() => {
+        delete maintenanceTimersRef.current[key]
+        setMaintenance((prev) => ({ ...prev, [key]: 'idle' }))
+      }, 1800)
+    } catch {
+      // The shell handler already surfaces a localized error toast.
+      setMaintenance((prev) => ({ ...prev, [key]: 'idle' }))
+    }
+  }
+
+  const commitMixedPortDraft = () => {
+    if (pendingVpnPatchRef.current.mixedPort !== undefined) {
+      delete pendingVpnPatchRef.current.mixedPort
+      if (vpnDebounceRef.current !== null && Object.keys(pendingVpnPatchRef.current).length === 0) {
+        window.clearTimeout(vpnDebounceRef.current)
+        vpnDebounceRef.current = null
+      }
+    }
+    const current = vpnSettingsRef.current.mixedPort
+    const parsed = draftMixedPort === '' ? Number.NaN : Number.parseInt(draftMixedPort, 10)
+    if (!isValidMixedPort(parsed)) {
+      notifyError(t('errors.invalidMixedPort'))
+      setDraftMixedPort(String(current))
+      return
+    }
+    setDraftMixedPort(String(parsed))
+    if (parsed !== current) void commitVpnSettings({ mixedPort: parsed })
+  }
+
   useEffect(() => setDraftTimeoutMs(vpnSettings.testTimeoutMs), [vpnSettings.testTimeoutMs])
   useEffect(() => setDraftConcurrency(vpnSettings.testConcurrency), [vpnSettings.testConcurrency])
   useEffect(() => setDraftTestUrl(vpnSettings.testUrl), [vpnSettings.testUrl])
@@ -259,43 +472,29 @@ export const SettingsView = memo(function SettingsView({
     setCustomModelMode(false)
   }, [vpnSettings.aiProvider])
 
-  const handleSaveAiKey = async (keyToSave: string, autoFetchModels = true): Promise<boolean> => {
-    setSavingAiKey(true)
-    try {
-      const res = await concordRpc.setAiApiKey(keyToSave)
-      if (!res.ok) {
-        notifyError(res.error || 'Failed to save AI API key')
-        return false
-      }
-      setDraftAiKey('')
-      onRefreshVpnSettings()
-      notifySuccess(res.aiHasApiKey ? t('settings.ai.apiKeySaved') : t('settings.ai.apiKeyUnset'))
-      if (res.aiHasApiKey && autoFetchModels) {
-        void handleFetchAiModels(true)
-      } else if (!res.aiHasApiKey) {
-        setFetchedModels([])
-      }
-      return true
-    } finally {
-      setSavingAiKey(false)
-    }
-  }
+  const handleSaveAiKey = (keyToSave: string, autoFetchModels = true): Promise<boolean> =>
+    enqueueAiOp(() => saveAiKeyCore(keyToSave, autoFetchModels, false))
 
   const handleFetchAiModels = async (silent = false) => {
     const providerAtStart = vpnSettingsRef.current.aiProvider
-    if (draftAiKey.trim()) {
-      const keyOk = await handleSaveAiKey(draftAiKey, false)
-      if (!keyOk) return
-    }
-    const cleanBase = draftAiBaseUrl.trim()
-    if (cleanBase !== vpnSettingsRef.current.aiBaseUrl) {
-      const baseCheck = validateAiBaseUrl(cleanBase)
-      if (!baseCheck.ok) {
-        if (!silent) notifyError(baseCheck.error || 'Invalid AI Base URL')
-        return
+    const prepOk = await enqueueAiOp(async () => {
+      if (aiDraftsRef.current.apiKey.trim()) {
+        const keyOk = await saveAiKeyCore(aiDraftsRef.current.apiKey, false, silent)
+        if (!keyOk) return false
       }
-      if (!(await commitVpnSettings({ aiBaseUrl: cleanBase }))) return
-    }
+      const cleanBase = aiDraftsRef.current.baseUrl.trim()
+      if (cleanBase !== vpnSettingsRef.current.aiBaseUrl) {
+        const baseCheck = validateAiBaseUrl(cleanBase)
+        if (!baseCheck.ok) {
+          if (!silent) notifyError(t('errors.invalidAiBaseUrl'))
+          return false
+        }
+        if (!(await commitVpnSettings({ aiBaseUrl: cleanBase }))) return false
+      }
+      return true
+    })
+    if (!prepOk || vpnSettingsRef.current.aiProvider !== providerAtStart) return
+
     const seq = ++modelsFetchSeqRef.current
     setFetchingModels(true)
     try {
@@ -304,7 +503,7 @@ export const SettingsView = memo(function SettingsView({
         return
       }
       setFetchedModels(res.models)
-      if (draftAiModel && !res.models.includes(draftAiModel)) {
+      if (aiDraftsRef.current.model && !res.models.includes(aiDraftsRef.current.model)) {
         setCustomModelMode(true)
       } else {
         setCustomModelMode(false)
@@ -317,7 +516,7 @@ export const SettingsView = memo(function SettingsView({
         return
       }
       if (!silent) {
-        notifyError(err instanceof Error ? err.message : 'Failed to fetch AI models')
+        notifyError(err instanceof Error ? err.message : t('errors.aiModelsFetchFailed'))
       }
     } finally {
       if (seq === modelsFetchSeqRef.current) {
@@ -326,41 +525,42 @@ export const SettingsView = memo(function SettingsView({
     }
   }
 
-  const handleSaveAiConfig = async (): Promise<boolean> => {
-    if (draftAiKey.trim()) {
-      const keyOk = await handleSaveAiKey(draftAiKey, false)
-      if (!keyOk) return false
-    }
-    const cleanBase = draftAiBaseUrl.trim()
-    const baseCheck = validateAiBaseUrl(cleanBase)
-    if (!baseCheck.ok) {
-      notifyError(baseCheck.error || 'Invalid AI Base URL')
-      return false
-    }
-    const cleanPrompt = draftAiPrompt.trim()
-    if (cleanPrompt.length > 800) {
-      notifyError('System prompt must be 800 characters or fewer.')
-      return false
-    }
-    return commitVpnSettings({
-      aiBaseUrl: cleanBase,
-      aiModel: draftAiModel.trim(),
-      aiSystemPrompt: cleanPrompt,
+  const handleSaveAiConfig = (): Promise<boolean> =>
+    enqueueAiOp(async () => {
+      if (aiDraftsRef.current.apiKey.trim()) {
+        const keyOk = await saveAiKeyCore(aiDraftsRef.current.apiKey, false, false)
+        if (!keyOk) return false
+      }
+      const cleanBase = aiDraftsRef.current.baseUrl.trim()
+      const baseCheck = validateAiBaseUrl(cleanBase)
+      if (!baseCheck.ok) {
+        notifyError(t('errors.invalidAiBaseUrl'))
+        return false
+      }
+      const cleanPrompt = aiDraftsRef.current.prompt.trim()
+      if (cleanPrompt.length > 800) {
+        notifyError(t('errors.systemPromptTooLong'))
+        return false
+      }
+      const cur = vpnSettingsRef.current
+      const cleanModel = aiDraftsRef.current.model.trim()
+      if (
+        cleanBase === cur.aiBaseUrl &&
+        cleanModel === cur.aiModel &&
+        cleanPrompt === cur.aiSystemPrompt
+      ) {
+        return true
+      }
+      return commitVpnSettings({
+        aiBaseUrl: cleanBase,
+        aiModel: cleanModel,
+        aiSystemPrompt: cleanPrompt,
+      })
     })
-  }
 
   const handleOpenAiChatWithAutoSave = async () => {
-    if (draftAiKey.trim()) {
-      const keyOk = await handleSaveAiKey(draftAiKey, false)
-      if (!keyOk) return
-    }
-    const dirty =
-      draftAiBaseUrl.trim() !== vpnSettings.aiBaseUrl ||
-      draftAiModel.trim() !== vpnSettings.aiModel ||
-      draftAiPrompt.trim() !== vpnSettings.aiSystemPrompt
-    if (dirty && !(await handleSaveAiConfig())) {
-      return
-    }
+    const ok = await handleSaveAiConfig()
+    if (!ok) return
     onOpenAiChat?.()
   }
 
@@ -387,7 +587,11 @@ export const SettingsView = memo(function SettingsView({
   }
 
   useEffect(() => {
+    const maintenanceTimers = maintenanceTimersRef.current
     return () => {
+      for (const timer of Object.values(maintenanceTimers)) {
+        if (timer !== undefined) window.clearTimeout(timer)
+      }
       if (vpnDebounceRef.current !== null) {
         window.clearTimeout(vpnDebounceRef.current)
         const pending = pendingVpnPatchRef.current
@@ -400,8 +604,9 @@ export const SettingsView = memo(function SettingsView({
         pendingPrefsPatchRef.current = {}
         if (Object.keys(pending).length > 0) onUpdatePrefsRef.current(pending)
       }
+      void commitValidAiTextDrafts()
     }
-  }, [])
+  }, [commitValidAiTextDrafts])
 
   useEffect(() => {
     if (!savedAt) return
@@ -445,13 +650,12 @@ export const SettingsView = memo(function SettingsView({
       data-render-count={renderCountRef.current}
       className="flex flex-col gap-4"
     >
-      {/* FlClash-style clear category header */}
-      <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-lg font-semibold tracking-tight">{t('settings.title')}</h1>
-            <p className="text-xs text-[var(--prisme-ink-muted)]">{t('settings.sub')}</p>
-          </div>
+      {/* Single-row category header (horizontal scroll, no wrap on 390px) */}
+      <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">
+            {t('settings.title')}
+          </h1>
           <span
             aria-live="polite"
             className={`inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition-opacity duration-200 dark:text-emerald-300 ${
@@ -463,7 +667,12 @@ export const SettingsView = memo(function SettingsView({
           </span>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div
+          data-settings-tabs=""
+          role="group"
+          aria-label={t('settings.title')}
+          className="prisme-scroll-tabs -mx-5 gap-2 px-5 py-0.5"
+        >
           {categories.map((cat) => {
             const Icon = cat.icon
             const active = category === cat.id
@@ -471,21 +680,13 @@ export const SettingsView = memo(function SettingsView({
               <button
                 key={cat.id}
                 type="button"
+                data-settings-tab={cat.id}
                 aria-pressed={active}
-                onClick={() => setCategory(cat.id)}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border px-4 text-xs font-medium transition-colors"
-                style={
-                  active
-                    ? {
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
-                      }
-                    : {
-                        borderColor: 'var(--prisme-border)',
-                        color: 'var(--prisme-ink-muted)',
-                      }
-                }
+                onClick={(e) => {
+                  e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+                  handleSelectCategory(cat.id)
+                }}
+                className="prisme-chip !min-h-[44px] shrink-0 !px-4"
               >
                 <Icon className="size-3.5 shrink-0" />
                 <span>{cat.label}</span>
@@ -498,19 +699,10 @@ export const SettingsView = memo(function SettingsView({
       {/* Category 1: General & Language */}
       {category === 'general' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold">
-                <Languages className="size-4" style={{ color: accentHex }} />
-                {t('settings.general.langTitle')}
-              </h2>
-              <p className="text-xs text-[var(--prisme-ink-muted)]">
-                {t('settings.general.langDesc')}
-              </p>
-            </div>
-
-            <GlassSelect
-              label={t('app.lang.label')}
+          <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
+            {/* One label only: the popover's own label doubles as the card heading */}
+            <GlassPopoverSelect
+              label={t('settings.general.langTitle')}
               className="w-full"
               value={langPref}
               onValueChange={(v) => {
@@ -544,7 +736,7 @@ export const SettingsView = memo(function SettingsView({
             <div className="flex flex-col gap-3 border-t border-[var(--prisme-border)] pt-4">
               <div>
                 <h3 className="text-sm font-semibold">{t('settings.general.backupTitle')}</h3>
-                <p className="text-xs text-[var(--prisme-ink-muted)]">
+                <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
                   {t('settings.general.backupDesc')}
                 </p>
               </div>
@@ -583,10 +775,10 @@ export const SettingsView = memo(function SettingsView({
             </div>
           </section>
 
-          <section data-delay-settings-card="" className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
+          <section data-delay-settings-card="" className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
             <h2 className="text-base font-semibold">{t('settings.general.delayTitle')}</h2>
 
-            <GlassSelect
+            <GlassPopoverSelect
               label={t('settings.general.delayPreset')}
               className="w-full"
               value={delayPresetSelectValue}
@@ -631,7 +823,7 @@ export const SettingsView = memo(function SettingsView({
                   const trimmed = draftTestUrl.trim()
                   delete pendingVpnPatchRef.current.testUrl
                   if (!isValidDelayTestUrl(trimmed)) {
-                    notifyError('Delay test URL must be a valid public http:// or https:// URL.')
+                    notifyError(t('errors.invalidTestUrl'))
                     setDraftTestUrl(vpnSettingsRef.current.testUrl)
                     return
                   }
@@ -673,16 +865,25 @@ export const SettingsView = memo(function SettingsView({
 
           {/* Optional BYOK AI Companion (Default OFF · Isolated Native HTTPS · Explicit Confirmation) */}
           <section
+            ref={aiCardRef}
             data-ai-settings-card=""
-            className="bento-panel flex flex-col gap-4 rounded-[26px] p-5 min-[720px]:col-span-2"
+            className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5 min-[720px]:col-span-2"
           >
             <div className="flex flex-col gap-2 min-[560px]:flex-row min-[560px]:items-start min-[560px]:justify-between">
               <div className="min-w-0">
                 <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
                   <Sparkles className="size-4 shrink-0" style={{ color: accentHex }} />
                   <span>{t('settings.ai.title')}</span>
+                  {vpnSettings.aiEnabled && isAiDirty && (
+                    <span
+                      data-ai-unsaved-badge=""
+                      className="inline-flex shrink-0 items-center rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                    >
+                      {t('common.unsaved')}
+                    </span>
+                  )}
                 </h2>
-                <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+                <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
                   {t('settings.ai.sub')}
                 </p>
               </div>
@@ -697,7 +898,7 @@ export const SettingsView = memo(function SettingsView({
               )}
             </div>
 
-            <div className="bento-subpanel rounded-2xl p-4">
+            <div className="bento-subpanel rounded-[var(--r-tile)] p-4">
               <GlassToggle
                 label={t('settings.ai.enable')}
                 description={t('settings.ai.enableDesc')}
@@ -715,17 +916,22 @@ export const SettingsView = memo(function SettingsView({
                 <div className="flex flex-col gap-3">
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium">{t('settings.ai.provider')}</span>
-                    <div className="w-fit max-w-full">
+                    <div data-ai-provider-tabs="" className="w-fit max-w-full">
                       <GlassTabs<AiProvider>
                         aria-label={t('settings.ai.provider')}
                         size="md"
                         value={vpnSettings.aiProvider}
                         onValueChange={(v) => {
                           if (!v || v === vpnSettings.aiProvider) return
+                          aiProviderEpochRef.current += 1
                           modelsFetchSeqRef.current += 1
+                          aiDraftsRef.current.baseUrl = ''
+                          aiDraftsRef.current.model = ''
                           setDraftAiBaseUrl('')
                           setDraftAiModel('')
-                          commitVpnSettings({ aiProvider: v, aiBaseUrl: '', aiModel: '' })
+                          void enqueueAiOp(() =>
+                            commitVpnSettings({ aiProvider: v, aiBaseUrl: '', aiModel: '' })
+                          )
                         }}
                         options={[
                           { value: 'openai', label: t('settings.ai.providerOpenai') },
@@ -753,6 +959,9 @@ export const SettingsView = memo(function SettingsView({
                       }
                       value={draftAiBaseUrl}
                       onValueChange={setDraftAiBaseUrl}
+                      onBlur={(e) => {
+                        if (!shouldSkipAiBlurCommit(e)) void commitValidAiTextDrafts()
+                      }}
                       clearable
                     />
                   </div>
@@ -775,7 +984,7 @@ export const SettingsView = memo(function SettingsView({
 
                     {fetchedModels.length > 0 && (
                       <div data-ai-model-select-wrap="">
-                        <GlassSelect
+                        <GlassPopoverSelect
                           label={t('settings.ai.modelSelectLabel')}
                           className="w-full"
                           value={
@@ -795,7 +1004,7 @@ export const SettingsView = memo(function SettingsView({
                             setCustomModelMode(false)
                             const nextModel = v ?? ''
                             setDraftAiModel(nextModel)
-                            commitVpnSettings({ aiModel: nextModel })
+                            void enqueueAiOp(() => commitVpnSettings({ aiModel: nextModel }))
                           }}
                           options={[
                             { value: '', label: t('settings.ai.modelDefault') },
@@ -820,6 +1029,9 @@ export const SettingsView = memo(function SettingsView({
                         }
                         value={draftAiModel}
                         onValueChange={setDraftAiModel}
+                        onBlur={(e) => {
+                          if (!shouldSkipAiBlurCommit(e)) void commitValidAiTextDrafts()
+                        }}
                       />
                     )}
                   </div>
@@ -827,7 +1039,7 @@ export const SettingsView = memo(function SettingsView({
 
                 <div className="flex flex-col gap-3">
                   {/* Write-only API Key */}
-                  <div className="bento-subpanel flex flex-col gap-2.5 rounded-2xl p-3.5">
+                  <div className="bento-subpanel flex flex-col gap-2.5 rounded-[var(--r-tile)] p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label htmlFor="ai-api-key-input" className="text-xs font-semibold">
                         {t('settings.ai.apiKey')}
@@ -856,7 +1068,7 @@ export const SettingsView = memo(function SettingsView({
                       onValueChange={setDraftAiKey}
                     />
 
-                    <div className="flex flex-wrap gap-2">
+                    <div data-ai-key-actions="" className="flex flex-wrap gap-2">
                       <GlassPillButton
                         size="sm"
                         disabled={savingAiKey || !draftAiKey.trim()}
@@ -891,18 +1103,31 @@ export const SettingsView = memo(function SettingsView({
                       maxLength={800}
                       value={draftAiPrompt}
                       onChange={(e) => setDraftAiPrompt(e.target.value)}
+                      onBlur={(e) => {
+                        if (!shouldSkipAiBlurCommit(e)) void commitValidAiTextDrafts()
+                      }}
                       placeholder={t('settings.ai.systemPromptPlaceholder')}
-                      className="w-full rounded-2xl border border-[var(--prisme-border)] bg-black/[0.03] p-2.5 text-xs text-[var(--prisme-ink)] outline-none focus:border-[var(--prisme-accent)] dark:bg-white/[0.04]"
+                      className="w-full rounded-[var(--r-tile)] border border-[var(--prisme-border)] bg-black/[0.03] p-2.5 text-xs text-[var(--prisme-ink)] outline-none focus:border-[var(--prisme-accent)] dark:bg-white/[0.04]"
                     />
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
-                    <GlassPillButton size="sm" onClick={() => void handleSaveAiConfig()}>
-                      {t('settings.ai.saveConfig')}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <GlassPillButton
+                      size="sm"
+                      data-ai-save-config=""
+                      data-ai-dirty={isAiDirty ? 'true' : 'false'}
+                      tone={isAiDirty ? 'accent' : 'default'}
+                      accentHex={accentHex}
+                      disabled={!isAiDirty}
+                      icon={isAiDirty ? undefined : <Check className="size-3.5" />}
+                      onClick={() => void handleSaveAiConfig()}
+                    >
+                      {isAiDirty ? t('settings.ai.saveConfig') : t('settings.savedBadge')}
                     </GlassPillButton>
                     {onOpenAiChat && (
                       <GlassPillButton
                         size="sm"
+                        data-ai-open-chat=""
                         tone="accent"
                         accentHex={accentHex}
                         icon={<Sparkles className="size-3.5" />}
@@ -920,7 +1145,7 @@ export const SettingsView = memo(function SettingsView({
           {/* GPL-3.0 §5(d) License, Open-Source Credits, Update Check & GitHub Link */}
           <section
             data-about-update-card=""
-            className="bento-panel flex flex-col gap-3 rounded-[26px] p-5 min-[720px]:col-span-2"
+            className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5 min-[720px]:col-span-2"
           >
             <div className="flex flex-col gap-3 min-[560px]:flex-row min-[560px]:items-start min-[560px]:justify-between">
               <div className="min-w-0">
@@ -954,7 +1179,7 @@ export const SettingsView = memo(function SettingsView({
                     icon={<ExternalLink className="size-4" />}
                     onClick={() => {
                       const res = concordRpc.openExternalUrl(appMeta.githubUrl)
-                      if (!res.ok) notifyError(res.error || 'Unable to open link')
+                      if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
                     }}
                   >
                     {t('settings.about.openGithub')}
@@ -966,7 +1191,7 @@ export const SettingsView = memo(function SettingsView({
             {updateResult && (
               <div
                 data-update-status={updateResult.status}
-                className="bento-subpanel flex flex-col gap-2 rounded-2xl p-3.5 text-xs"
+                className="bento-subpanel flex flex-col gap-2 rounded-[var(--r-tile)] p-3.5 text-xs"
               >
                 {updateResult.status === 'up_to_date' && (
                   <p className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
@@ -988,7 +1213,7 @@ export const SettingsView = memo(function SettingsView({
                           type="button"
                           onClick={() => {
                             const res = concordRpc.openExternalUrl(updateResult.releaseUrl!)
-                            if (!res.ok) notifyError(res.error || 'Unable to open link')
+                            if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
                           }}
                           className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
                           style={{
@@ -1027,10 +1252,10 @@ export const SettingsView = memo(function SettingsView({
               </div>
             )}
 
-            <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+            <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
               {t('settings.about.warranty')}
             </p>
-            <p className="text-[11px] leading-relaxed text-[var(--prisme-ink-subtle)]">
+            <p className="text-[11px] leading-relaxed text-[var(--prisme-ink-subtle)] [word-break:auto-phrase]">
               {t('settings.about.credits')}
             </p>
           </section>
@@ -1040,51 +1265,84 @@ export const SettingsView = memo(function SettingsView({
       {/* Category 2: VPN & Network */}
       {category === 'vpn' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
-            <div>
+          <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
+            <div className="flex flex-col gap-2">
               <h2 className="flex items-center gap-2 text-base font-semibold">
                 <Shield className="size-4" style={{ color: accentHex }} />
                 {t('settings.vpn.routingTitle')}
               </h2>
-              <p className="text-xs text-[var(--prisme-ink-muted)]">
-                {t('settings.vpn.routingDesc')}
-              </p>
-            </div>
-
-            <div className="w-fit max-w-full">
-              <GlassTabs<BypassMode>
+              <div
+                role="group"
                 aria-label={t('settings.vpn.routingTitle')}
-                size="lg"
-                value={vpnSettings.bypassMode}
-                onValueChange={(v) => {
-                  if (v) commitVpnSettings({ bypassMode: v })
-                }}
-                options={[
-                  { value: 'blacklist', label: 'Blacklist' },
-                  { value: 'whitelist', label: 'Whitelist' },
-                ]}
-              />
+                data-settings-bypass-mode=""
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {(
+                  [
+                    { value: 'blacklist' as BypassMode, label: t('profiles.blacklistAction') },
+                    { value: 'whitelist' as BypassMode, label: t('profiles.whitelistAction') },
+                  ]
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={vpnSettings.bypassMode === opt.value}
+                    onClick={() => {
+                      if (vpnSettings.bypassMode !== opt.value) {
+                        void commitVpnSettings({ bypassMode: opt.value })
+                      }
+                    }}
+                    className="prisme-chip !min-h-[44px] !px-3.5"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {vpnSettings.bypassMode === 'whitelist' && bypassCount === 0 && (
+                <div
+                  role="status"
+                  data-settings-whitelist-zero=""
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-amber-800 dark:text-amber-300"
+                >
+                  <span className="flex min-w-[180px] flex-1 items-start gap-2 [word-break:auto-phrase]">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{t('profiles.whitelistZeroWarning')}</span>
+                  </span>
+                  {onOpenProfiles && (
+                    <button
+                      type="button"
+                      data-settings-open-profiles=""
+                      onClick={onOpenProfiles}
+                      className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-3 text-xs font-semibold text-amber-900 transition-[transform,colors] duration-150 hover:bg-amber-500/25 active:scale-[0.97] dark:text-amber-100"
+                    >
+                      <span>{t('settings.vpn.openProfiles')}</span>
+                      <ChevronRight className="size-3.5 shrink-0" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
-            <GlassSelect
+            <GlassPopoverSelect
               label={t('settings.vpn.mtuLabel')}
               className="w-full"
               value={String(vpnSettings.mtu)}
               onValueChange={(v) => {
-                if (v) commitVpnSettings({ mtu: Number(v) })
+                if (v) void commitVpnSettings({ mtu: Number(v) })
               }}
               options={[
-                { value: '1500', label: '1500 (Standard Mobile)' },
-                { value: '1400', label: '1400 (PPPoE / Cellular Safe)' },
-                { value: '1380', label: '1380 (Strict Tunnel)' },
-                { value: '9000', label: '9000 (Jumbo Frame)' },
+                { value: '1500', label: t('settings.vpn.mtu1500') },
+                { value: '1400', label: t('settings.vpn.mtu1400') },
+                { value: '1380', label: t('settings.vpn.mtu1380') },
+                { value: '9000', label: t('settings.vpn.mtu9000') },
               ]}
             />
 
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
               <GlassToggle
                 label={t('settings.vpn.ipv6')}
-                description={t('settings.vpn.ipv6Desc')}
+                description={helpCopy.ipv6}
                 color={accentHex}
                 checked={vpnSettings.ipv6}
                 onChange={(checked) => commitVpnSettings({ ipv6: checked })}
@@ -1118,9 +1376,23 @@ export const SettingsView = memo(function SettingsView({
                 }
                 onValueChange={(v) => {
                   if (v === '0' || v === '7890' || v === '7891') {
+                    if (pendingVpnPatchRef.current.mixedPort !== undefined) {
+                      delete pendingVpnPatchRef.current.mixedPort
+                      if (
+                        vpnDebounceRef.current !== null &&
+                        Object.keys(pendingVpnPatchRef.current).length === 0
+                      ) {
+                        window.clearTimeout(vpnDebounceRef.current)
+                        vpnDebounceRef.current = null
+                      }
+                    }
                     const num = Number(v)
                     setDraftMixedPort(v)
-                    commitVpnSettings({ mixedPort: num })
+                    void commitVpnSettings({ mixedPort: num })
+                  } else if (v === 'custom') {
+                    requestAnimationFrame(() => {
+                      document.getElementById('mixed-port-input')?.focus()
+                    })
                   }
                 }}
                 options={[
@@ -1145,31 +1417,19 @@ export const SettingsView = memo(function SettingsView({
                   onValueChange={(raw) => {
                     const digits = raw.replace(/[^0-9]/g, '').slice(0, 5)
                     setDraftMixedPort(digits)
-                    if (digits === '') return
-                    const parsed = Number.parseInt(digits, 10)
-                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535) {
+                    const parsed = digits === '' ? Number.NaN : Number.parseInt(digits, 10)
+                    // Only valid ports are queued; partial / reserved values wait for blur validation.
+                    if (isValidMixedPort(parsed)) {
                       scheduleVpnPatch({ mixedPort: parsed })
+                    } else {
+                      delete pendingVpnPatchRef.current.mixedPort
                     }
                   }}
-                  onBlur={() => {
-                    if (vpnDebounceRef.current !== null && pendingVpnPatchRef.current.mixedPort !== undefined) {
-                      window.clearTimeout(vpnDebounceRef.current)
-                      vpnDebounceRef.current = null
-                      const toCommit = pendingVpnPatchRef.current
-                      pendingVpnPatchRef.current = {}
-                      if (Object.keys(toCommit).length > 0) commitVpnSettings(toCommit)
-                    }
-                    const parsed = Number.parseInt(draftMixedPort, 10)
-                    if (
-                      draftMixedPort === '' ||
-                      !Number.isFinite(parsed) ||
-                      parsed < 0 ||
-                      parsed > 65535
-                    ) {
-                      setDraftMixedPort(String(vpnSettingsRef.current.mixedPort))
-                    } else if (parsed !== vpnSettingsRef.current.mixedPort) {
-                      setDraftMixedPort(String(parsed))
-                      commitVpnSettings({ mixedPort: parsed })
+                  onBlur={commitMixedPortDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      commitMixedPortDraft()
                     }
                   }}
                 />
@@ -1177,33 +1437,86 @@ export const SettingsView = memo(function SettingsView({
             </div>
           </section>
 
-          <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Database className="size-4" style={{ color: accentHex }} />
               {t('settings.vpn.maintTitle')}
             </h2>
 
-            <div className="flex flex-wrap gap-3">
-              <GlassPillButton size="lg" onClick={() => void onClearDnsCache()}>
-                {t('settings.vpn.clearDns')}
-              </GlassPillButton>
-              <GlassPillButton size="lg" onClick={() => void onFlushFakeIp()}>
-                {t('settings.vpn.flushFakeIp')}
-              </GlassPillButton>
-            </div>
-
-            <div className="border-t border-[var(--prisme-border)] pt-4">
-              <GlassActionButton
-                size="lg"
-                material="tinted"
-                resetAfter={2200}
-                pendingLabel={t('settings.vpn.updatingGeo')}
-                successLabel={t('settings.vpn.updatedGeo')}
-                className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
-                onAction={onUpdateGeoDb}
-              >
-                {t('settings.vpn.updateGeo')}
-              </GlassActionButton>
+            {/* Expert maintenance as tappable rows with a one-line plain-language hint each */}
+            <div className="flex flex-col gap-2">
+              {(
+                [
+                  {
+                    key: 'dns' as MaintenanceKey,
+                    label: t('settings.vpn.clearDns'),
+                    hint: helpCopy.dns,
+                    icon: Eraser,
+                    busyLabel: undefined,
+                    doneLabel: undefined,
+                    action: onClearDnsCache,
+                  },
+                  {
+                    key: 'fakeIp' as MaintenanceKey,
+                    label: t('settings.vpn.flushFakeIp'),
+                    hint: helpCopy.fakeIp,
+                    icon: RefreshCw,
+                    busyLabel: undefined,
+                    doneLabel: undefined,
+                    action: onFlushFakeIp,
+                  },
+                  {
+                    key: 'geo' as MaintenanceKey,
+                    label: t('settings.vpn.updateGeo'),
+                    hint: helpCopy.geo,
+                    icon: Globe,
+                    busyLabel: t('settings.vpn.updatingGeo'),
+                    doneLabel: t('settings.vpn.updatedGeo'),
+                    action: onUpdateGeoDb,
+                  },
+                ]
+              ).map((row) => {
+                const state = maintenance[row.key]
+                const Icon = row.icon
+                return (
+                  <button
+                    key={row.key}
+                    type="button"
+                    data-maintenance-action={row.key}
+                    data-maintenance-state={state}
+                    aria-busy={state === 'busy'}
+                    disabled={state === 'busy'}
+                    onClick={() => void runMaintenance(row.key, row.action)}
+                    className="bento-subpanel flex min-h-[56px] w-full cursor-pointer items-center gap-3 rounded-[var(--r-tile)] px-3.5 py-2.5 text-left transition-[transform,background-color] duration-150 hover:bg-black/[0.03] active:scale-[0.99] disabled:cursor-wait dark:hover:bg-white/[0.05]"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="grid size-9 shrink-0 place-items-center rounded-full"
+                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    >
+                      {state === 'busy' ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : state === 'done' ? (
+                        <Check className="size-4" />
+                      ) : (
+                        <Icon className="size-4" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium text-[var(--prisme-ink)]">
+                        {state === 'busy' && row.busyLabel
+                          ? row.busyLabel
+                          : state === 'done' && row.doneLabel
+                            ? row.doneLabel
+                            : row.label}
+                      </span>
+                      <span className="block text-[11px] leading-snug text-[var(--prisme-ink-muted)]">
+                        {row.hint}
+                      </span>
+                    </span>
+                  </button>
+                )
+              })}
             </div>
           </section>
         </div>
@@ -1212,13 +1525,13 @@ export const SettingsView = memo(function SettingsView({
       {/* Category 3: Core & Isolated :vpn Memory */}
       {category === 'core' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Cpu className="size-4" style={{ color: accentHex }} />
               {t('settings.core.runtimeTitle')}
             </h2>
 
-            <GlassSelect
+            <GlassPopoverSelect
               label={t('settings.core.logLevel')}
               className="w-full"
               value={vpnSettings.logLevel}
@@ -1226,15 +1539,15 @@ export const SettingsView = memo(function SettingsView({
                 if (v) onUpdateVpnSettings({ logLevel: v as LogLevel })
               }}
               options={[
-                { value: 'silent', label: 'Silent' },
-                { value: 'error', label: 'Error' },
-                { value: 'warning', label: 'Warning' },
-                { value: 'info', label: 'Info' },
-                { value: 'debug', label: 'Debug' },
+                { value: 'silent', label: t('settings.core.logSilent') },
+                { value: 'error', label: t('settings.core.logError') },
+                { value: 'warning', label: t('settings.core.logWarning') },
+                { value: 'info', label: t('settings.core.logInfo') },
+                { value: 'debug', label: t('settings.core.logDebug') },
               ]}
             />
 
-            <GlassSelect
+            <GlassPopoverSelect
               label={t('settings.core.findProcess')}
               className="w-full"
               value={vpnSettings.findProcessMode}
@@ -1242,9 +1555,9 @@ export const SettingsView = memo(function SettingsView({
                 if (v) onUpdateVpnSettings({ findProcessMode: v as FindProcessMode })
               }}
               options={[
-                { value: 'strict', label: 'Strict (Recommended)' },
-                { value: 'always', label: 'Always' },
-                { value: 'off', label: 'Off' },
+                { value: 'strict', label: t('settings.core.findProcessStrict') },
+                { value: 'always', label: t('settings.core.findProcessAlways') },
+                { value: 'off', label: t('settings.core.findProcessOff') },
               ]}
             />
 
@@ -1266,11 +1579,11 @@ export const SettingsView = memo(function SettingsView({
             </div>
           </section>
 
-          <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <div className="flex flex-col gap-3 min-[480px]:flex-row min-[480px]:items-start min-[480px]:justify-between">
               <div className="min-w-0">
                 <h2 className="text-base font-semibold">{t('settings.core.memoryTitle')}</h2>
-                <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+                <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
                   {t('settings.core.memoryDesc')}
                 </p>
               </div>
@@ -1285,7 +1598,7 @@ export const SettingsView = memo(function SettingsView({
 
             {processMem && (
               <div className="grid grid-cols-2 gap-2.5">
-                <div className="bento-subpanel rounded-2xl p-3.5">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3.5">
                   <div className="flex items-center justify-between text-[11px] text-[var(--prisme-ink-muted)]">
                     <span>{t('overview.vpnPss')}</span>
                     <span
@@ -1309,7 +1622,7 @@ export const SettingsView = memo(function SettingsView({
                   </p>
                 </div>
 
-                <div className="bento-subpanel rounded-2xl p-3.5">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3.5">
                   <div className="text-[11px] text-[var(--prisme-ink-muted)]">
                     {t('overview.uiPss')}
                   </div>
@@ -1324,23 +1637,40 @@ export const SettingsView = memo(function SettingsView({
               </div>
             )}
 
-            <GlassSelect
-              label={t('settings.core.pressureLabel')}
-              className="w-full"
-              value={pressureLevel}
-              onValueChange={(v) => {
-                if (v === '0' || v === '1' || v === '2' || v === '3') {
-                  setPressureLevel(v)
-                  void onSetPressure(Number(v) as 0 | 1 | 2 | 3)
-                }
-              }}
-              options={[
-                { value: '0', label: t('settings.core.pressure0') },
-                { value: '1', label: t('settings.core.pressure1') },
-                { value: '2', label: t('settings.core.pressure2') },
-                { value: '3', label: t('settings.core.pressure3') },
-              ]}
-            />
+            <div className="flex flex-col gap-1.5">
+              <GlassPopoverSelect
+                label={stripRpcSuffix(t('settings.core.pressureLabel'))}
+                className="w-full"
+                value={pressureLevel}
+                onValueChange={(v) => {
+                  if (v === '0' || v === '1' || v === '2' || v === '3') {
+                    const seq = ++pressureSeqRef.current
+                    setPressureLevel(v)
+                    void onSetPressure(Number(v) as 0 | 1 | 2 | 3).then(
+                      () => {
+                        if (seq > pressureResetSeqRef.current && seq > committedPressureRef.current.seq) {
+                          committedPressureRef.current = { seq, level: v }
+                        }
+                      },
+                      () => {
+                        if (mountedRef.current && seq === pressureSeqRef.current) {
+                          setPressureLevel(committedPressureRef.current.level)
+                        }
+                      }
+                    )
+                  }
+                }}
+                options={[
+                  { value: '0', label: t('settings.core.pressure0') },
+                  { value: '1', label: t('settings.core.pressure1') },
+                  { value: '2', label: t('settings.core.pressure2') },
+                  { value: '3', label: t('settings.core.pressure3') },
+                ]}
+              />
+              <p className="px-1 text-[11px] leading-snug text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                {helpCopy.pressure}
+              </p>
+            </div>
 
             <div>
               <GlassActionButton
@@ -1349,7 +1679,7 @@ export const SettingsView = memo(function SettingsView({
                 resetAfter={1800}
                 pendingLabel={t('settings.core.releasing')}
                 successLabel={t('settings.core.released')}
-                className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
+                className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
                 onAction={onReleaseMemory}
               >
                 {t('settings.core.releaseMem')}
@@ -1363,14 +1693,11 @@ export const SettingsView = memo(function SettingsView({
       {category === 'appearance' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-4">
-            <section className="bento-panel flex flex-col gap-5 rounded-[26px] p-5">
-              <div>
-                <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
-                  <Palette className="size-4" style={{ color: accentHex }} />
-                  {t('studio.title')}
-                </h2>
-                <p className="text-xs text-[var(--prisme-ink-muted)]">{t('studio.sub')}</p>
-              </div>
+            <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
+              <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
+                <Palette className="size-4" style={{ color: accentHex }} />
+                {t('studio.title')}
+              </h2>
 
               <div className="flex flex-col gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--prisme-ink-muted)]">
@@ -1409,7 +1736,7 @@ export const SettingsView = memo(function SettingsView({
                         aria-label={preset.name}
                         aria-pressed={selected}
                         onClick={() => onUpdatePrefs({ accentId: preset.id })}
-                        className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors"
+                        className="flex min-h-[44px] cursor-pointer items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-medium transition-[transform,background-color,border-color] duration-150 active:scale-[0.97]"
                         style={{
                           borderColor: selected ? swatch : 'var(--prisme-border)',
                           backgroundColor: selected
@@ -1528,7 +1855,7 @@ export const SettingsView = memo(function SettingsView({
                       ? { tintColor: '#121824', borderColor: '#ffffff', borderAlpha: 0.14 }
                       : { tintColor: '#fffdf9', borderColor: '#2d241a', borderAlpha: 0.1 }
                   }
-                  className="relative flex items-center justify-between gap-3 rounded-2xl p-4"
+                  className="relative flex items-center justify-between gap-3 rounded-[var(--r-tile)] p-4"
                 >
                   <div>
                     <p className="text-xs font-semibold">{t('studio.previewTitle')}</p>
@@ -1543,21 +1870,24 @@ export const SettingsView = memo(function SettingsView({
           </div>
 
           <div className="flex min-w-0 flex-col gap-4">
-            <section className="bento-panel flex flex-col gap-4 rounded-[26px] p-5">
-              <div>
-                <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
-                  <FolderArchive className="size-4" style={{ color: accentHex }} />
-                  {t('studio.packsTitle')}
-                </h2>
-                <p className="text-xs text-[var(--prisme-ink-muted)]">{t('studio.packsSub')}</p>
-              </div>
+            <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
+              <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
+                <FolderArchive className="size-4" style={{ color: accentHex }} />
+                {t('studio.packsTitle')}
+              </h2>
 
               <div className="flex flex-wrap items-center gap-3">
                 <GlassButton
                   size="lg"
-                  material="tinted"
+                  material={importingPack ? 'clear' : 'tinted'}
                   disabled={importingPack}
-                  className="bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950"
+                  icon={importingPack ? <Loader2 className="animate-spin" /> : <Upload />}
+                  iconPosition="start"
+                  className={`transition-transform duration-150 active:scale-[0.97] ${
+                    importingPack
+                      ? '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
+                      : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                  }`}
                   onClick={() => void handleImportPack()}
                 >
                   {importingPack ? t('studio.importing') : t('studio.importPack')}
@@ -1584,7 +1914,7 @@ export const SettingsView = memo(function SettingsView({
 
               <div className="flex flex-col gap-2.5">
                 <div
-                  className="bento-subpanel flex flex-col gap-3 rounded-2xl p-4 min-[480px]:flex-row min-[480px]:items-center min-[480px]:justify-between"
+                  className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-4 min-[480px]:flex-row min-[480px]:items-center min-[480px]:justify-between"
                   style={
                     activePackId === null
                       ? {
@@ -1601,7 +1931,7 @@ export const SettingsView = memo(function SettingsView({
                         {t('studio.builtinTag')}
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-[var(--prisme-ink-muted)]">
+                    <p className="mt-1 text-xs text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
                       {t('studio.builtinDesc')}
                     </p>
                   </div>
@@ -1620,14 +1950,12 @@ export const SettingsView = memo(function SettingsView({
                   const hasWallpapers = Boolean(
                     pack.manifest.wallpapers && Object.values(pack.manifest.wallpapers).some(Boolean)
                   )
-                  const hasLive2d = Boolean(
-                    pack.manifest.companion?.live2dManifest ||
-                      (pack.manifest.companion?.variants?.length ?? 0) > 0
-                  )
+                  // Only a declared Live2D rig earns the WebGL badge (unused `variants` must not)
+                  const hasLive2d = Boolean(pack.manifest.companion?.live2dManifest)
                   return (
                     <div
                       key={pack.id}
-                      className="bento-subpanel flex flex-col gap-3 rounded-2xl p-4"
+                      className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-4"
                       style={
                         isActive
                           ? {
@@ -1645,7 +1973,7 @@ export const SettingsView = memo(function SettingsView({
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {hasWallpapers && (
                             <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] font-medium dark:bg-white/[0.1]">
-                              Multi-Aspect Wallpaper
+                              {t('studio.multiAspectWallpaper')}
                             </span>
                           )}
                           {hasLive2d && (
@@ -1681,9 +2009,9 @@ export const SettingsView = memo(function SettingsView({
                 })}
               </div>
 
-              <div className="bento-subpanel rounded-2xl p-4 text-xs">
+              <div className="bento-subpanel rounded-[var(--r-tile)] p-4 text-xs">
                 <p className="font-semibold">{t('studio.specTitle')}</p>
-                <pre className="mt-2 overflow-x-auto rounded-xl bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
+                <pre className="mt-2 overflow-x-auto rounded-[var(--r-inset)] bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
 {`my-pack.zip
 ├── pack.json         # schemaVersion: 1
 ├── wallpapers/       # desktop/fold/mobile .webp
@@ -1691,7 +2019,7 @@ export const SettingsView = memo(function SettingsView({
     ├── manifest.json # Soft-mesh Live2D rig
     └── layers/*.webp # RGBA textures <= 512px`}
                 </pre>
-                <p className="mt-2 text-[11px] text-[var(--prisme-ink-muted)]">
+                <p className="mt-2 text-[11px] text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
                   {t('studio.specFoot')}
                 </p>
               </div>
@@ -1715,7 +2043,7 @@ export const SettingsView = memo(function SettingsView({
           <GlassDialogFooter>
             <GlassDialogClose>{t('profiles.cancel')}</GlassDialogClose>
             <GlassDialogClose
-              variant="solid"
+              variant="destructive"
               onClick={() => {
                 if (pendingDeletePack) onDeletePack(pendingDeletePack.id)
                 setPendingDeletePack(null)

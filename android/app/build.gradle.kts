@@ -1,4 +1,7 @@
+import groovy.json.JsonSlurper
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 
 plugins {
     id("com.android.application")
@@ -14,8 +17,8 @@ android {
         applicationId = "dev.prisme.concord"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.2.10"
+        versionCode = 12
+        versionName = "0.3.0"
 
         val githubRepoProp = providers.gradleProperty("prismeGithubRepo")
             .orElse("Prot0Type0/prisme-concord")
@@ -55,7 +58,7 @@ android {
                                 .firstOrNull { line ->
                                     val trimmed = line.trim()
                                     trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("^") &&
-                                        trimmed.endsWith(" $refName")
+                                        trimmed.substringAfter(' ', "") == refName
                                 }
                                 ?.substringBefore(' ')
                                 ?.trim()
@@ -131,7 +134,10 @@ android {
 }
 
 val wwwIndexFile = layout.projectDirectory.file("src/main/assets/www/index.html").asFile
-val geodbManifestFile = layout.projectDirectory.file("src/main/assets/geodb/manifest.json").asFile
+val geodbDir = layout.projectDirectory.dir("src/main/assets/geodb").asFile
+val geodbManifestFile = geodbDir.resolve("manifest.json")
+val requiredGeodbFiles = listOf("geoip.metadb", "GeoSite.dat", "ASN.mmdb")
+val minGeodbBytes = 1024L
 val allowMissingGeodb = providers.gradleProperty("prismeAllowMissingGeodb")
     .map { it.equals("true", ignoreCase = true) }
     .orElse(false)
@@ -146,11 +152,78 @@ tasks.matching { it.name == "mergeDebugAssets" || it.name == "mergeReleaseAssets
                     "and sync web/dist/* into android/app/src/main/assets/www/ before assembling the APK.",
             )
         }
-        if (requireGeodb && !allowMissingProvider.get() && !geodbManifestFile.isFile) {
-            throw GradleException(
-                "Missing ${geodbManifestFile.path}. Run 'python3 scripts/fetch-geodb.py' before assembling a release APK " +
-                    "(or pass -PprismeAllowMissingGeodb=true to explicitly opt out).",
+        if (requireGeodb && !allowMissingProvider.get()) {
+            if (!geodbManifestFile.isFile) {
+                throw GradleException(
+                    "Missing ${geodbManifestFile.path}. Run 'python3 scripts/fetch-geodb.py' before assembling a release APK " +
+                        "(or pass -PprismeAllowMissingGeodb=true to explicitly opt out).",
+                )
+            }
+            val parsedManifest = try {
+                @Suppress("UNCHECKED_CAST")
+                JsonSlurper().parseText(geodbManifestFile.readText(Charsets.UTF_8)) as? Map<String, Any?>
+            } catch (e: Throwable) {
+                throw GradleException(
+                    "Malformed GeoDB manifest ${geodbManifestFile.path}: ${e.message}. Re-run 'python3 scripts/fetch-geodb.py'.",
+                    e,
+                )
+            } ?: throw GradleException(
+                "GeoDB manifest ${geodbManifestFile.path} must be a JSON object. Re-run 'python3 scripts/fetch-geodb.py'.",
             )
+
+            @Suppress("UNCHECKED_CAST")
+            val manifestFiles = parsedManifest["files"] as? Map<String, Any?>
+                ?: throw GradleException(
+                    "GeoDB manifest ${geodbManifestFile.path} is missing 'files' map. Re-run 'python3 scripts/fetch-geodb.py'.",
+                )
+
+            for (dbName in requiredGeodbFiles) {
+                val dbFile = geodbDir.resolve(dbName)
+                val actualSize = if (dbFile.isFile) dbFile.length() else 0L
+                if (!dbFile.isFile || actualSize <= minGeodbBytes) {
+                    throw GradleException(
+                        "Missing or truncated GeoDB asset ${dbFile.path} (size=$actualSize B; expected > $minGeodbBytes B). " +
+                            "Run 'python3 scripts/fetch-geodb.py' (without --skip-asn) before assembling a release APK " +
+                            "(or pass -PprismeAllowMissingGeodb=true to explicitly opt out).",
+                    )
+                }
+                @Suppress("UNCHECKED_CAST")
+                val entry = manifestFiles[dbName] as? Map<String, Any?>
+                    ?: throw GradleException(
+                        "GeoDB manifest ${geodbManifestFile.path} is missing entry for '$dbName'. Re-run 'python3 scripts/fetch-geodb.py'.",
+                    )
+                val sha = (entry["sha256"] as? String)?.trim().orEmpty()
+                if (sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                    throw GradleException(
+                        "GeoDB manifest ${geodbManifestFile.path} has invalid sha256 for '$dbName'. Re-run 'python3 scripts/fetch-geodb.py'.",
+                    )
+                }
+                val recordedSize = (entry["size"] as? Number)?.toLong()
+                if (recordedSize == null || recordedSize <= minGeodbBytes || recordedSize != actualSize) {
+                    throw GradleException(
+                        "GeoDB asset ${dbFile.path} size ($actualSize B) does not match manifest.json ($recordedSize B). " +
+                            "Re-run 'python3 scripts/fetch-geodb.py'.",
+                    )
+                }
+                val md = MessageDigest.getInstance("SHA-256")
+                dbFile.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                val actualSha = md.digest().joinToString("") { b ->
+                    String.format(Locale.US, "%02x", b.toInt() and 0xFF)
+                }
+                if (!actualSha.equals(sha, ignoreCase = true)) {
+                    throw GradleException(
+                        "GeoDB asset ${dbFile.path} SHA-256 ($actualSha) does not match manifest.json (${sha.lowercase(Locale.US)}). " +
+                            "Re-run 'python3 scripts/fetch-geodb.py'.",
+                    )
+                }
+            }
         }
     }
 }

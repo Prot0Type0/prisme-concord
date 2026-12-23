@@ -13,16 +13,20 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
 import android.util.LruCache
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,13 +39,14 @@ import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.URLDecoder
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -54,28 +59,112 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private lateinit var assetLoader: WebViewAssetLoader
 
     private val iconCache = LruCache<String, ByteArray>(128)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingProfilePickReqId: String? = null
     private var pendingPackPickReqId: String? = null
+    private var safPickerInFlight: Boolean = false
     private var vpnPrepareInFlight: Boolean = false
     private var notificationPermissionRequested: Boolean = false
     private var autoConnectEvaluated: Boolean = false
+    private var webViewPageLoaded: Boolean = false
+    private var backEvalInFlight: Boolean = false
+    private var backEvalGeneration: Long = 0L
+    private var backTimeoutRunnable: Runnable? = null
+
+    @Volatile
+    private var isActivityForeground: Boolean = false
+
+    private fun cancelPendingBackEvaluation() {
+        backTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        backTimeoutRunnable = null
+        backEvalInFlight = false
+        backEvalGeneration++
+    }
+
+    private val backPressedCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            if (!::webView.isInitialized || !webViewPageLoaded) {
+                cancelPendingBackEvaluation()
+                delegateSystemBack()
+                return
+            }
+            if (backEvalInFlight) {
+                return
+            }
+            val targetView = webView
+            val gen = ++backEvalGeneration
+            backEvalInFlight = true
+
+            val timeoutRunnable = Runnable {
+                if (!backEvalInFlight || backEvalGeneration != gen) return@Runnable
+                backTimeoutRunnable = null
+                backEvalInFlight = false
+                backEvalGeneration++
+                if (!isFinishing && !isDestroyed && isActivityForeground && targetView === webView) {
+                    Log.w(TAG, "WebView back handler timed out after ${BACK_EVAL_TIMEOUT_MS}ms; delegating system back")
+                    delegateSystemBack()
+                }
+            }
+            backTimeoutRunnable = timeoutRunnable
+            mainHandler.postDelayed(timeoutRunnable, BACK_EVAL_TIMEOUT_MS)
+
+            try {
+                targetView.evaluateJavascript(
+                    "(function(){return typeof window.__prismeHandleBack==='function'?Boolean(window.__prismeHandleBack()):false;})();",
+                ) { rawResult: String? ->
+                    if (!backEvalInFlight || backEvalGeneration != gen) return@evaluateJavascript
+                    backTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    backTimeoutRunnable = null
+                    backEvalInFlight = false
+                    if (isFinishing || isDestroyed || !isActivityForeground || targetView !== webView) {
+                        return@evaluateJavascript
+                    }
+                    if (rawResult?.trim() != "true") {
+                        delegateSystemBack()
+                    }
+                }
+            } catch (_: Throwable) {
+                if (backEvalGeneration == gen) {
+                    cancelPendingBackEvaluation()
+                    if (!isFinishing && !isDestroyed && isActivityForeground) {
+                        delegateSystemBack()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun delegateSystemBack() {
+        backPressedCallback.isEnabled = false
+        try {
+            onBackPressedDispatcher.onBackPressed()
+        } finally {
+            if (!isFinishing && !isDestroyed) {
+                backPressedCallback.isEnabled = true
+            }
+        }
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         vpnPrepareInFlight = false
         if (result.resultCode == Activity.RESULT_OK) {
-            PrismeVpnService.requestStart(applicationContext)
+            startVpnServiceSafely()
         } else {
             lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { ipcClient.callCtl("reportPermissionDenied", timeoutMs = 3_000L) }
+                runCatchingNonCancellation { ipcClient.callCtl("reportPermissionDenied", timeoutMs = 3_000L) }
             }
-            val denied = JSONObject(ipcClient.cachedVpnState.get().toString())
-                .put("state", "OFF")
-                .put("error", "VPN permission was denied")
-                .put("uptimeSec", 0)
-            ipcClient.cachedVpnState.set(denied)
-            bridge.onVpnStateFromVpn(denied)
+            val prev = ipcClient.cachedVpnState.get()
+            val prevState = prev.optNullableString("state") ?: "OFF"
+            if (prevState == "OFF" || prevState == "ERROR") {
+                val denied = JSONObject(prev.toString())
+                    .put("state", "OFF")
+                    .put("error", "VPN permission was denied")
+                    .put("uptimeSec", 0)
+                ipcClient.cachedVpnState.set(denied)
+                bridge.onVpnStateFromVpn(denied)
+            }
         }
     }
 
@@ -88,6 +177,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val pickProfileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
+        safPickerInFlight = false
         val reqId = pendingProfilePickReqId
         pendingProfilePickReqId = null
         if (reqId == null) return@registerForActivityResult
@@ -98,6 +188,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         val displayName = queryDisplayName(uri)
         lifecycleScope.launch(Dispatchers.IO) {
             var stagedFile: File? = null
+            var ipcDispatched = false
             try {
                 stagedFile = stageContentUriToCache(uri, MAX_PROFILE_IMPORT_BYTES)
                 val cleanName = displayName
@@ -105,6 +196,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     ?.trim()
                     ?.ifEmpty { null }
                     ?: "Imported Profile"
+                if (ipcClient.isClosed() || ipcClient.isPaused() || !ipcClient.awaitConnected(3_500L)) {
+                    throw IllegalStateException("Unable to connect to :vpn IPC service")
+                }
+                ipcDispatched = true
                 val res = ipcClient.callCtl(
                     "importProfileStaged",
                     JSONObject()
@@ -113,9 +208,15 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                         .put("sourceType", "file"),
                     timeoutMs = 20_000L,
                 )
+                bridge.invalidateProfilesCache()
                 bridge.completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
-                runCatching { stagedFile?.delete() }
+                // Delete immediately when the IPC command was never sent to :vpn; once written,
+                // :vpn owns stagedFile cleanup (with 10-minute orphan sweeps as backup).
+                val neverSent = !ipcDispatched || t.message in PRE_SEND_IPC_ERRORS
+                if (neverSent) {
+                    runCatching { stagedFile?.delete() }
+                }
                 bridge.completeAsyncCallback(
                     reqId,
                     false,
@@ -128,6 +229,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val pickPackLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
+        safPickerInFlight = false
         val reqId = pendingPackPickReqId
         pendingPackPickReqId = null
         if (reqId == null) return@registerForActivityResult
@@ -172,33 +274,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         val initialBg = if (initialDark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
         window.decorView.setBackgroundColor(initialBg)
 
-        webView = WebView(this).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            // Keep WebView opaque so Android SurfaceFlinger uses the fast HWC non-alpha path
-            // and never flashes white/black on cold start.
-            setBackgroundColor(initialBg)
-            overScrollMode = WebView.OVER_SCROLL_NEVER
-        }
-
         if (BuildConfig.DEBUG) {
             WebView.setWebContentsDebuggingEnabled(true)
-        }
-
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            mediaPlaybackRequiresUserGesture = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            setSupportZoom(false)
-            builtInZoomControls = false
-            displayZoomControls = false
         }
 
         ipcClient = VpnIpcClient(
@@ -213,10 +290,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     bridge.onVpnStateFromVpn(stateJson)
                 }
             },
-            onCoreReady = { ready, _, _, generation ->
+            onCoreReady = { ready, _, reconnected, generation ->
                 if (ready) {
                     maybeEvaluateAutoConnect()
-                    if (::bridge.isInitialized) {
+                    if (::bridge.isInitialized && (reconnected || !bridge.wasInitialReadyObserved())) {
                         bridge.onIpcReconnected(generation)
                     }
                 }
@@ -224,10 +301,56 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         )
         app.activeUiIpcClient = ipcClient
 
+        webView = createConfiguredWebView(initialBg)
         bridge = PrismeConcordBridge(this, webView, ipcClient, this)
         webView.addJavascriptInterface(bridge, "PrismeConcordBridge")
-        webView.webChromeClient = WebChromeClient()
-        webView.webViewClient = object : WebViewClient() {
+
+        setContentView(webView)
+        setupInsetsListener()
+        onBackPressedDispatcher.addCallback(this, backPressedCallback)
+        ipcClient.start()
+
+        applySystemBarStyle(isDark = initialDark)
+
+        val launchedFromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val isFreshLaunch = savedInstanceState == null && !launchedFromHistory
+        handleIncomingIntent(
+            incoming = intent,
+            allowAutoStart = isFreshLaunch,
+            allowDeepLink = isFreshLaunch,
+        )
+        webView.loadUrl(APP_ENTRY_URL)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(initialBg: Int): WebView {
+        val view = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            // Keep WebView opaque so Android SurfaceFlinger uses the fast HWC non-alpha path
+            // and never flashes white/black on cold start.
+            setBackgroundColor(initialBg)
+            overScrollMode = WebView.OVER_SCROLL_NEVER
+        }
+
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mediaPlaybackRequiresUserGesture = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+        }
+
+        view.webChromeClient = WebChromeClient()
+        view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest,
@@ -257,28 +380,84 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                bridge.resetWebRpcSession()
+                webViewPageLoaded = false
+                cancelPendingBackEvaluation()
+                if (::bridge.isInitialized) {
+                    bridge.resetWebRpcSession()
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                bridge.pushCurrentStateAndInsets()
-                if (ipcClient.cachedRpcReady) {
-                    bridge.onIpcReconnected(ipcClient.lastReadyGeneration)
+                webViewPageLoaded = true
+                if (::bridge.isInitialized) {
+                    bridge.pushCurrentStateAndInsets()
+                    bridge.flushPendingUiIntents()
+                    if (ipcClient.cachedRpcReady) {
+                        bridge.onIpcReconnected(ipcClient.lastReadyGeneration)
+                    }
                 }
             }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                Log.e(
+                    TAG,
+                    "WebView render process gone (didCrash=${detail.didCrash()}, priority=${detail.rendererPriorityAtExit()}); recovering",
+                )
+                webViewPageLoaded = false
+                cancelPendingBackEvaluation()
+                if (view === webView) {
+                    runCatching {
+                        view.removeJavascriptInterface("PrismeConcordBridge")
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        view.destroy()
+                    }
+                    if (!isFinishing && !isDestroyed) {
+                        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                        val dark = nightMask == Configuration.UI_MODE_NIGHT_YES
+                        val bg = if (dark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
+                        val recovered = createConfiguredWebView(bg)
+                        webView = recovered
+                        bridge.attachWebView(recovered)
+                        recovered.addJavascriptInterface(bridge, "PrismeConcordBridge")
+                        setContentView(recovered)
+                        setupInsetsListener()
+                        recovered.loadUrl(APP_ENTRY_URL)
+                    }
+                }
+                return true
+            }
         }
+        return view
+    }
 
-        setContentView(webView)
-        setupInsetsListener()
-        ipcClient.start()
-
-        applySystemBarStyle(isDark = initialDark)
-
-        webView.loadUrl(APP_ENTRY_URL)
-
-        if (savedInstanceState == null && intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true) {
-            intent.removeExtra(EXTRA_AUTO_START_VPN)
+    private fun handleIncomingIntent(
+        incoming: Intent?,
+        allowAutoStart: Boolean,
+        allowDeepLink: Boolean,
+    ) {
+        if (incoming == null) return
+        val openTab = incoming.getStringExtra(EXTRA_OPEN_TAB)?.trim()?.lowercase(Locale.US).orEmpty()
+        if (openTab.isNotEmpty()) {
+            incoming.removeExtra(EXTRA_OPEN_TAB)
+            if (allowDeepLink && openTab in VALID_OPEN_TABS && ::bridge.isInitialized) {
+                bridge.deliverOrQueueOpenTab(openTab)
+            }
+        }
+        val dataUri = incoming.data
+        if (allowDeepLink && incoming.action == Intent.ACTION_VIEW && dataUri != null) {
+            val parsed = parseInstallConfigDeepLink(dataUri.toString())
+            incoming.data = null
+            if (parsed != null && ::bridge.isInitialized) {
+                // Never auto-import deep links; forward to UI for explicit user confirmation.
+                bridge.deliverOrQueueDeepLink(parsed.url, parsed.name)
+            }
+        }
+        if (allowAutoStart && incoming.getBooleanExtra(EXTRA_AUTO_START_VPN, false)) {
+            incoming.removeExtra(EXTRA_AUTO_START_VPN)
             requestStartVpnWithPermission()
         }
     }
@@ -286,13 +465,16 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_START_VPN, false)) {
-            intent.removeExtra(EXTRA_AUTO_START_VPN)
-            requestStartVpnWithPermission()
-        }
+        val launchedFromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        handleIncomingIntent(
+            incoming = intent,
+            allowAutoStart = !launchedFromHistory,
+            allowDeepLink = !launchedFromHistory,
+        )
     }
 
     override fun onStart() {
+        isActivityForeground = true
         // Resume IPC before super.onStart() so ActivityResult callbacks (OpenDocument / VpnService)
         // dispatched during ON_START immediately see an unpaused IPC client.
         if (::ipcClient.isInitialized) {
@@ -301,7 +483,23 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         super.onStart()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
+        isActivityForeground = false
+        cancelPendingBackEvaluation()
         if (::ipcClient.isInitialized && !isChangingConfigurations) {
             ipcClient.pauseForBackground()
         }
@@ -314,6 +512,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun onDestroy() {
+        cancelPendingBackEvaluation()
         val app = applicationContext as PrismeApp
         if (app.activeUiIpcClient === ipcClient) {
             app.activeUiIpcClient = null
@@ -327,27 +526,50 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     private fun maybeEvaluateAutoConnect() {
-        if (autoConnectEvaluated) return
-        autoConnectEvaluated = true
-        lifecycleScope.launch(Dispatchers.IO) {
-            val status = runCatching { ipcClient.callCtl("getStatus", timeoutMs = 4_000L) }.getOrNull()
-                ?: return@launch
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
+            if (autoConnectEvaluated || vpnPrepareInFlight || !isActivityForeground) return@launch
+            val check = withContext(Dispatchers.IO) {
+                val status = runCatchingNonCancellation { ipcClient.callCtl("getStatus", timeoutMs = 4_000L) }.getOrNull()
+                    ?: return@withContext null
+                val settings = runCatchingNonCancellation {
+                    ipcClient.callCtl("getVpnSettings", timeoutMs = 4_000L).optJSONObject("settings")
+                }.getOrNull() ?: return@withContext null
+                status to settings
+            } ?: return@launch
+
+            if (autoConnectEvaluated) return@launch
+            autoConnectEvaluated = true
+
+            val (status, settings) = check
             val state = status.optJSONObject("vpn")?.optNullableString("state") ?: "OFF"
             val hasProfile = status.optNullableString("activeProfileId") != null
             if (state != "OFF" || !hasProfile) return@launch
-
-            val settings = runCatching {
-                ipcClient.callCtl("getVpnSettings", timeoutMs = 4_000L).optJSONObject("settings")
-            }.getOrNull() ?: return@launch
             if (!settings.optBoolean("autoConnect", false)) return@launch
 
-            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-                return@launch
-            }
+            if (!isActivityForeground || vpnPrepareInFlight) return@launch
             if (VpnService.prepare(applicationContext) == null) {
-                runCatching { PrismeVpnService.requestStart(applicationContext) }
-                    .onFailure { Log.w(TAG, "Auto-connect start skipped: ${it.message}") }
+                startVpnServiceSafely()
             }
+        }
+    }
+
+    private fun startVpnServiceSafely() {
+        try {
+            PrismeVpnService.requestStart(applicationContext)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start PrismeVpnService", t)
+            reportUiStartFailure(t.message ?: "Unable to start VPN service")
+        }
+    }
+
+    private fun reportUiStartFailure(message: String) {
+        val errState = JSONObject(ipcClient.cachedVpnState.get().toString())
+            .put("state", "ERROR")
+            .put("error", message)
+            .put("uptimeSec", 0)
+        ipcClient.cachedVpnState.set(errState)
+        if (::bridge.isInitialized) {
+            bridge.onVpnStateFromVpn(errState)
         }
     }
 
@@ -399,35 +621,50 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 vpnPermissionLauncher.launch(prepareIntent)
             } else {
                 vpnPrepareInFlight = false
-                PrismeVpnService.requestStart(applicationContext)
+                startVpnServiceSafely()
             }
         } catch (t: Throwable) {
             vpnPrepareInFlight = false
             Log.e(TAG, "VPN prepare/start failed", t)
+            reportUiStartFailure(t.message ?: "Unable to prepare VPN service")
         }
     }
 
     override fun requestPickProfileFile(reqId: String) {
-        pendingProfilePickReqId?.let { prev ->
-            bridge.completeAsyncCallback(prev, false, JSONObject().put("error", "Superseded by a newer file picker request"))
+        if (safPickerInFlight) {
+            bridge.completeAsyncCallback(
+                reqId,
+                false,
+                JSONObject().put("error", "File picker is already open"),
+            )
+            return
         }
+        safPickerInFlight = true
         pendingProfilePickReqId = reqId
         try {
             pickProfileLauncher.launch(arrayOf("*/*"))
         } catch (t: Throwable) {
+            safPickerInFlight = false
             pendingProfilePickReqId = null
             bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open file picker"))
         }
     }
 
     override fun requestPickPackZip(reqId: String) {
-        pendingPackPickReqId?.let { prev ->
-            bridge.completeAsyncCallback(prev, false, JSONObject().put("error", "Superseded by a newer pack picker request"))
+        if (safPickerInFlight) {
+            bridge.completeAsyncCallback(
+                reqId,
+                false,
+                JSONObject().put("error", "File picker is already open"),
+            )
+            return
         }
+        safPickerInFlight = true
         pendingPackPickReqId = reqId
         try {
             pickPackLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
         } catch (t: Throwable) {
+            safPickerInFlight = false
             pendingPackPickReqId = null
             bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open pack picker"))
         }
@@ -452,7 +689,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun isForeground(): Boolean {
-        return lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        return isActivityForeground
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -463,6 +700,21 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }.getOrNull()
     }
 
+    private fun cleanupStaleStagedProfileFiles(excludeFileName: String? = null) {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - STALE_STAGED_FILE_AGE_MS
+            cacheDir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name != excludeFileName &&
+                    STAGED_PROFILE_FILE_REGEX.matches(file.name) &&
+                    file.lastModified() < cutoff
+                ) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
     private fun stageContentUriToCache(uri: Uri, maxBytes: Long): File {
         val input = contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("Unable to read selected file")
@@ -470,6 +722,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             cacheDir,
             "profile_import_${UUID.randomUUID().toString().replace("-", "")}.tmp",
         )
+        cleanupStaleStagedProfileFiles(excludeFileName = stagedFile.name)
         try {
             input.use { stream ->
                 FileOutputStream(stagedFile).use { out ->
@@ -555,7 +808,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private inner class AppIconPathHandler : WebViewAssetLoader.PathHandler {
         override fun handle(path: String): WebResourceResponse? {
             val raw = path.trimStart('/').substringBefore('/')
-            val pkg = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrNull()?.trim() ?: return null
+            val pkg = percentDecodeRfc3986(raw)?.trim() ?: return null
             if (!SAFE_PACKAGE_REGEX.matches(pkg)) return null
 
             val pngBytes = iconCache.get(pkg) ?: renderAppIconPng(pkg)?.also { iconCache.put(pkg, it) }
@@ -584,15 +837,135 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         }
     }
 
+    internal data class InstallConfigDeepLink(
+        val url: String,
+        val name: String,
+    )
+
     companion object {
         private const val TAG = "MainActivity"
         private const val APP_DOMAIN = "localhost"
         private const val APP_ENTRY_URL = "https://localhost/index.html"
         private const val MAX_PROFILE_IMPORT_BYTES = 16L * 1024L * 1024L
+        private const val STALE_STAGED_FILE_AGE_MS = 10L * 60L * 1000L
+        private const val BACK_EVAL_TIMEOUT_MS = 400L
+        private const val MAX_DEEP_LINK_URL_CHARS = 2048
+        private const val MAX_DEEP_LINK_NAME_CHARS = 80
         private const val OPAQUE_BG_LIGHT = 0xFFF4EFE6.toInt()
         private const val OPAQUE_BG_DARK = 0xFF0B0E14.toInt()
         const val EXTRA_AUTO_START_VPN = "dev.prisme.concord.extra.AUTO_START_VPN"
+        const val EXTRA_OPEN_TAB = "dev.prisme.concord.extra.OPEN_TAB"
         private val SAFE_PACKAGE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
+        private val STAGED_PROFILE_FILE_REGEX = Regex("^profile_import_[a-fA-F0-9]{16,64}\\.tmp$")
+        private val VALID_DEEP_LINK_SCHEMES = setOf("clash", "prisme")
+        private val VALID_OPEN_TABS = setOf("overview", "proxies", "profiles", "network", "companion", "settings")
+        private val PRE_SEND_IPC_ERRORS = setOf(
+            "IPC client closed",
+            "IPC client paused in background",
+            "Unable to connect to :vpn IPC service",
+            "IPC output stream unavailable",
+        )
+
+        /**
+         * RFC 3986 percent-decoder that decodes `%XX` UTF-8 byte sequences while strictly
+         * preserving literal `+` characters (unlike `URLDecoder.decode`, which corrupts Base64
+         * tokens and subscription query parameters into spaces).
+         */
+        internal fun percentDecodeRfc3986(raw: String): String? {
+            val len = raw.length
+            val out = ByteArrayOutputStream(len)
+            var i = 0
+            while (i < len) {
+                val ch = raw[i]
+                if (ch == '%') {
+                    if (i + 2 >= len) return null
+                    val hi = Character.digit(raw[i + 1], 16)
+                    val lo = Character.digit(raw[i + 2], 16)
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                } else {
+                    if (ch.code < 0x80) {
+                        out.write(ch.code)
+                        i++
+                    } else if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(raw[i + 1])) {
+                        out.write(raw.substring(i, i + 2).toByteArray(Charsets.UTF_8))
+                        i += 2
+                    } else {
+                        out.write(ch.toString().toByteArray(Charsets.UTF_8))
+                        i++
+                    }
+                }
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
+        private fun isBidiControlChar(ch: Char): Boolean {
+            return ch == '\u061C' ||
+                ch == '\u200E' || ch == '\u200F' ||
+                ch in '\u202A'..'\u202E' ||
+                ch in '\u2066'..'\u2069'
+        }
+
+        internal fun parseInstallConfigDeepLink(rawUri: String?): InstallConfigDeepLink? {
+            val trimmed = rawUri?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed.length > MAX_DEEP_LINK_URL_CHARS * 2) return null
+            val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = parsed.scheme?.lowercase(Locale.US) ?: return null
+            if (scheme !in VALID_DEEP_LINK_SCHEMES) return null
+            val host = parsed.host?.lowercase(Locale.US) ?: return null
+            if (host != "install-config") return null
+            val rawQuery = parsed.rawQuery ?: return null
+
+            var targetUrl = ""
+            var targetName = ""
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
+                val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+                val key = percentDecodeRfc3986(rawKey)?.lowercase(Locale.US) ?: continue
+                val value = percentDecodeRfc3986(rawVal) ?: continue
+                when (key) {
+                    "url" -> targetUrl = value.trim()
+                    "name" -> targetName = value.trim()
+                }
+            }
+            if (targetUrl.isEmpty() || targetUrl.length > MAX_DEEP_LINK_URL_CHARS) return null
+            if (targetUrl.any { it.isISOControl() || it.isWhitespace() || it == '\\' }) return null
+
+            val targetUri = runCatching { URI(targetUrl) }.getOrNull() ?: return null
+            val targetScheme = targetUri.scheme?.lowercase(Locale.US) ?: return null
+            if (targetScheme != "https") return null
+            if (targetUri.rawUserInfo != null || targetUri.userInfo != null) return null
+            val rawAuthority = targetUri.rawAuthority
+            if (rawAuthority.isNullOrEmpty() || rawAuthority.contains('@') || rawAuthority.contains('%')) {
+                return null
+            }
+            val targetPort = targetUri.port
+            if (targetPort != -1 && targetPort !in 1..65535) return null
+            val rawTargetHost = targetUri.host?.trim().orEmpty()
+            if (rawTargetHost.isEmpty() ||
+                rawTargetHost.contains('%') ||
+                (rawTargetHost.startsWith("[") != rawTargetHost.endsWith("]"))
+            ) {
+                return null
+            }
+            val targetHost = rawTargetHost.lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
+            if (targetHost.isEmpty() ||
+                targetHost == "localhost" ||
+                targetHost.endsWith(".localhost") ||
+                AiCompanionClient.isBlockedHostLiteral(targetHost)
+            ) {
+                return null
+            }
+
+            val cleanName = targetName
+                .filter { !it.isISOControl() && !isBidiControlChar(it) }
+                .trim()
+                .take(MAX_DEEP_LINK_NAME_CHARS)
+            return InstallConfigDeepLink(url = targetUrl, name = cleanName)
+        }
 
         private fun mimeTypeFor(path: String): String {
             return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {

@@ -50,7 +50,7 @@ export function GlassPillButton({
   return (
     <button
       type="button"
-      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full border transition-[transform,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${toneClass} ${className}`}
+      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full border transition-[transform,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${toneClass} ${className}`}
       style={computedStyle}
       {...rest}
     >

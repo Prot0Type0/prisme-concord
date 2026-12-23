@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { parseOutboundIpSummary, resolvePrimaryProxyView } from '../proxy-selection'
+import {
+  parseOutboundIpSummary,
+  pickDefaultProxyGroup,
+  resolveActiveDelayMs,
+  resolvePrimaryProxyView,
+} from '../proxy-selection'
 import type { GroupInfo, OutboundIpResult, ProxyGroups } from '../types'
 
 function makeGroup(partial: Partial<GroupInfo> & Pick<GroupInfo, 'name' | 'type'>): GroupInfo {
@@ -91,9 +96,11 @@ describe('resolvePrimaryProxyView', () => {
     const directRes = resolvePrimaryProxyView(proxyGroups, 'direct', {})
     expect(directRes.displayNodeName).toBe('DIRECT')
     expect(directRes.probeTarget).toBe('DIRECT')
+    expect(directRes.selectableGroup).toBeNull()
+    expect(directRes.selectableGroupName).toBe('')
   })
 
-  it('guards against cyclic group references and returns empty probeTarget when no groups exist', () => {
+  it('guards against cyclic group references and returns empty probeTarget when cyclic or no groups exist', () => {
     const cyclic: ProxyGroups = {
       order: ['A', 'B'],
       groups: [
@@ -105,10 +112,47 @@ describe('resolvePrimaryProxyView', () => {
     const cycRes = resolvePrimaryProxyView(cyclic, 'rule', {})
     expect(cycRes.displayNodeName).toBe('A')
     expect(cycRes.chain).toEqual(['A', 'B', 'A'])
+    expect(cycRes.probeTarget).toBe('')
 
     const emptyRes = resolvePrimaryProxyView({ order: [], groups: [], nodes: [] }, 'rule', {})
     expect(emptyRes.displayNodeName).toBe('DIRECT')
     expect(emptyRes.probeTarget).toBe('')
+  })
+
+  it('shares pickDefaultProxyGroup with hasProxyMembers, validates stale cursorGroup.now, handles emptyFallback, and reverse-walks 3+ level delays', () => {
+    const withAdBlockFirst: ProxyGroups = {
+      order: ['AdBlock', 'Proxy'],
+      groups: [
+        makeGroup({ name: 'AdBlock', type: 'Selector', now: 'REJECT', all: ['REJECT', 'DIRECT'] }),
+        makeGroup({ name: 'Proxy', type: 'Selector', now: 'JP-01', all: ['JP-01', 'SG-01'] }),
+      ],
+      nodes: [
+        { name: 'JP-01', type: 'Vless' },
+        { name: 'SG-01', type: 'Vless' },
+      ],
+    }
+    expect(pickDefaultProxyGroup(withAdBlockFirst, 'rule')?.name).toBe('Proxy')
+
+    // Stale `now` not in `all` falls back to valid selection; empty group falls back to emptyFallback
+    const edgeGroups: ProxyGroups = {
+      order: ['Proxy', 'EmptyPool'],
+      groups: [
+        makeGroup({ name: 'Proxy', type: 'Selector', now: 'Removed-Node', all: ['EmptyPool', 'JP-01'] }),
+        makeGroup({ name: 'EmptyPool', type: 'URLTest', now: '', all: [], emptyFallback: 'DIRECT' }),
+      ],
+      nodes: [{ name: 'JP-01', type: 'Vless' }],
+    }
+    const staleRes = resolvePrimaryProxyView(edgeGroups, 'rule', { Proxy: 'EmptyPool' })
+    expect(staleRes.chain).toEqual(['Proxy', 'EmptyPool', 'DIRECT'])
+    expect(staleRes.displayNodeName).toBe('DIRECT')
+    expect(staleRes.probeTarget).toBe('DIRECT')
+
+    // Reverse delay lookup across 3+ level nested chain (GLOBAL -> Proxy -> Auto -> JP-01)
+    expect(resolveActiveDelayMs(['GLOBAL', 'Proxy', 'Auto', 'JP-01'], { Auto: 38, Proxy: 90 })).toBe(38)
+    expect(
+      resolveActiveDelayMs(['GLOBAL', 'Proxy', 'Auto', 'JP-01'], { 'JP-01': 21, Auto: 38 })
+    ).toBe(21)
+    expect(resolveActiveDelayMs(['GLOBAL', 'Proxy', 'Auto', 'JP-01'], {})).toBeNull()
   })
 })
 

@@ -31,7 +31,12 @@ else
   echo "Android NDK $NDK_VERSION not found (set ANDROID_SDK_ROOT or ANDROID_NDK_ROOT)" >&2
   exit 1
 fi
-HOST_PREBUILT="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/ | head -n 1)"
+PREBUILT_CANDIDATES=("$NDK"/toolchains/llvm/prebuilt/*/)
+if [ "${#PREBUILT_CANDIDATES[@]}" -eq 0 ] || [ ! -d "${PREBUILT_CANDIDATES[0]}" ]; then
+  echo "NDK LLVM prebuilt toolchain not found under $NDK/toolchains/llvm/prebuilt/" >&2
+  exit 1
+fi
+HOST_PREBUILT="${PREBUILT_CANDIDATES[0]}"
 CLANG="${HOST_PREBUILT}bin/${CLANG_PREFIX}${API}-clang"
 LLVM_READELF="${HOST_PREBUILT}bin/llvm-readelf"
 LLVM_NM="${HOST_PREBUILT}bin/llvm-nm"
@@ -78,10 +83,30 @@ verify_symbols() {
   done
 }
 
-TOOLCHAIN_FILE=""
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  else
+    echo "Neither sha256sum nor shasum found on PATH" >&2
+    return 1
+  fi
+}
+
+verify_sha256() {
+  local expected="$1"
+  local file="$2"
+  local actual
+  actual="$(compute_sha256 "$file")" || return 1
+  [ "$actual" = "$expected" ]
+}
+
+TMP_WORK_DIR=""
 cleanup() {
-  if [ -n "$TOOLCHAIN_FILE" ]; then
-    rm -f "$TOOLCHAIN_FILE"
+  if [ -n "$TMP_WORK_DIR" ] && [ -d "$TMP_WORK_DIR" ]; then
+    rm -rf "$TMP_WORK_DIR"
   fi
   git -C "$CONCORD_DIR" checkout -- assets/ca-certificates.crt >/dev/null 2>&1 || true
 }
@@ -93,15 +118,19 @@ if [ "$ONLY_TSNET" -eq 0 ]; then
   CA_DEST="$CONCORD_DIR/assets/ca-certificates.crt"
 
   mkdir -p "$CONCORD_DIR/assets"
-  if [ ! -f "$CA_DEST" ] || ! echo "$CA_SHA256  $CA_DEST" | sha256sum -c - >/dev/null 2>&1; then
+  if [ ! -f "$CA_DEST" ] || ! verify_sha256 "$CA_SHA256" "$CA_DEST"; then
     curl -fsSL --retry 3 -o "$CA_DEST" "https://curl.se/ca/$CA_BUNDLE"
-    echo "$CA_SHA256  $CA_DEST" | sha256sum -c -
+    if ! verify_sha256 "$CA_SHA256" "$CA_DEST"; then
+      echo "CA bundle SHA-256 verification failed for $CA_DEST" >&2
+      exit 1
+    fi
   fi
 
   UNDER="${TARGET//-/_}"
   UPPER="$(echo "$UNDER" | tr '[:lower:]' '[:upper:]')"
 
-  TOOLCHAIN_FILE="$(mktemp /tmp/concord-android-toolchain-XXXXXX.cmake)"
+  TMP_WORK_DIR="$(mktemp -d)"
+  TOOLCHAIN_FILE="$TMP_WORK_DIR/concord-android-toolchain.cmake"
   {
     printf 'set(ANDROID_ABI "%s")\n' "$ABI"
     printf 'set(ANDROID_PLATFORM "android-%s")\n' "$API"
@@ -114,7 +143,8 @@ if [ "$ONLY_TSNET" -eq 0 ]; then
 
   # Match upstream third_party/concord/.github/actions/android-ndk:
   # keep system libclang and pass only --sysroot and --target so NDK <stdint.h> resolves cleanly.
-  BINDGEN_ARGS="--sysroot=${HOST_PREBUILT}sysroot --target=${CLANG_PREFIX}${API}"
+  # Quote the sysroot path so shlex splitting in bindgen handles spaces in SDK/NDK paths.
+  BINDGEN_ARGS="--sysroot=\"${HOST_PREBUILT}sysroot\" --target=${CLANG_PREFIX}${API}"
 
   export ANDROID_NDK_HOME="$NDK"
   export ANDROID_NDK_ROOT="$NDK"
@@ -149,10 +179,10 @@ if [ "$SKIP_TSNET" -eq 0 ]; then
     echo "Go toolchain not found on PATH (or GO). Install Go matching crates/tsnet/go/go.mod or pass --skip-tsnet." >&2
     exit 1
   }
-  WANT_GO="$(sed -n 's/^toolchain[[:space:]]\+//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
+  WANT_GO="$(sed -n 's/^toolchain[[:space:]][[:space:]]*//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
   EXACT_GO_MATCH=1
   if [ -z "$WANT_GO" ]; then
-    GO_VER_NUM="$(sed -n 's/^go[[:space:]]\+//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
+    GO_VER_NUM="$(sed -n 's/^go[[:space:]][[:space:]]*//p' "$TSNET_GO_DIR/go.mod" | head -n 1 | tr -d '\r')"
     if [ -n "$GO_VER_NUM" ]; then
       WANT_GO="go${GO_VER_NUM#go}"
       case "$WANT_GO" in
@@ -198,7 +228,11 @@ if [ "$SKIP_TSNET" -eq 0 ]; then
       export GOARM="$GOARM_VAL"
     fi
     export GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly
-    export CC="$CLANG" CGO_LDFLAGS="$CGO_LD"
+    case "$CLANG" in
+      *" "*) export CC="\"$CLANG\"" ;;
+      *)     export CC="$CLANG" ;;
+    esac
+    export CGO_LDFLAGS="$CGO_LD"
     "$GO_BIN" build -buildmode=c-shared -trimpath -buildvcs=false \
       -tags "$OMIT_TAGS" -ldflags "$LDFLAGS" \
       -o "$OUT_DIR/libconcord_tsnet.so" .

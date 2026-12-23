@@ -29,6 +29,7 @@ import type {
   Live2dNeckFollowConfig,
   Live2dRigManifest,
   TrafficSample,
+  TunnelMode,
   VpnState,
 } from '@/lib/types'
 
@@ -45,9 +46,12 @@ interface CompanionStageProps {
   traffic: TrafficSample
   activeDelayMs?: number | null
   activeNodeName?: string
+  selectableGroupNow?: string | null
+  mode?: TunnelMode
   favoriteNodes?: string[]
   fastestAltNode?: { name: string; delayMs: number } | null
   aiEnabled?: boolean
+  reducedEffects?: boolean
   chatMode?: boolean
   companionTitle?: string
   activeModelLabel?: string
@@ -86,6 +90,7 @@ interface EmpathySnapshot {
   slow: boolean
   compact: boolean
   chatMode: boolean
+  reducedEffects: boolean
   externalMood: 'thinking' | 'interact' | null
   gyroEnabled: boolean
   framing: CompanionFraming
@@ -237,14 +242,12 @@ function SoftMeshLive2dCanvas({
   variantId,
   empathy,
   onZoneTap,
-  onDoubleTap,
   onMedallionTap,
 }: {
   rig: Live2dRigManifest
   variantId: string | null
   empathy: EmpathySnapshot
   onZoneTap: (zone: 'headPat' | 'poke') => void
-  onDoubleTap: () => void
   onMedallionTap?: () => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -260,7 +263,6 @@ function SoftMeshLive2dCanvas({
   })
   const burstRef = useRef(0)
   const bounceVelRef = useRef(0)
-  const lastTapAtRef = useRef(0)
   const tapPointerRef = useRef<{
     pointerId: number
     startX: number
@@ -362,13 +364,8 @@ function SoftMeshLive2dCanvas({
     }
     const isWebGL2 = Boolean(gl2)
     canvas.setAttribute('data-webgl-version', isWebGL2 ? '2' : '1')
-    const anisoExt =
-      gl.getExtension('EXT_texture_filter_anisotropic') ||
-      gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
-      gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
-    const maxAniso = anisoExt
-      ? Math.min(4, Number(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1)
-      : 1
+    let anisoExt: EXT_texture_filter_anisotropic | null = null
+    let maxAniso = 1
     const isPowerOfTwo = (n: number) => n > 0 && (n & (n - 1)) === 0
 
     let disposed = false
@@ -445,6 +442,14 @@ function SoftMeshLive2dCanvas({
     }
 
     const initPipeline = (): boolean => {
+      anisoExt =
+        gl.getExtension('EXT_texture_filter_anisotropic') ||
+        gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic') ||
+        gl.getExtension('MOZ_EXT_texture_filter_anisotropic')
+      maxAniso = anisoExt
+        ? Math.min(4, Number(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1)
+        : 1
+
       const compile = (type: number, source: string) => {
         const sh = gl.createShader(type)
         if (!sh) return null
@@ -458,13 +463,22 @@ function SoftMeshLive2dCanvas({
       }
       vs = compile(gl.VERTEX_SHADER, VERT_SRC)
       fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC)
-      if (!vs || !fs) return false
+      if (!vs || !fs) {
+        freeProgramResources()
+        return false
+      }
       program = gl.createProgram()
-      if (!program) return false
+      if (!program) {
+        freeProgramResources()
+        return false
+      }
       gl.attachShader(program, vs)
       gl.attachShader(program, fs)
       gl.linkProgram(program)
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        freeProgramResources()
+        return false
+      }
 
       gl.useProgram(program)
       aPos = gl.getAttribLocation(program, 'a_pos')
@@ -492,11 +506,15 @@ function SoftMeshLive2dCanvas({
 
     const measureCanvas = (applyNow = false) => {
       if (disposed || contextLost) return
-      const rect = canvas.getBoundingClientRect()
-      const isSmallMedallion = rect.width <= 160 || rect.height <= 160
+      // Use layout dimensions (`clientWidth`/`clientHeight`) rather than transformed rect so
+      // temporary `scale-75` IME collapse animations never shrink the WebGL backing buffer.
+      const cssW = canvas.clientWidth || host.clientWidth
+      const cssH = canvas.clientHeight || host.clientHeight
+      if (cssW <= 0 || cssH <= 0) return
+      const isSmallMedallion = cssW <= 160 || cssH <= 160
       const dpr = Math.min(window.devicePixelRatio || 1, isSmallMedallion ? 3 : 2)
-      pendingWidth = Math.max(2, Math.round(rect.width * dpr))
-      pendingHeight = Math.max(2, Math.round(rect.height * dpr))
+      pendingWidth = Math.max(2, Math.round(cssW * dpr))
+      pendingHeight = Math.max(2, Math.round(cssH * dpr))
       if (applyNow) {
         if (canvas.width !== pendingWidth || canvas.height !== pendingHeight) {
           canvas.width = pendingWidth
@@ -674,7 +692,8 @@ function SoftMeshLive2dCanvas({
     const startMs = performance.now()
     let lastMs = startMs
     let lastDrawMs = 0
-    let lastScrollAt = -1000
+    let isScrolling = false
+    let scrollResumeTimer = 0
     let prevMoodKey = ''
     let nextBlinkAt = startMs + 2800 + Math.random() * 2600
     let blinkStartAt = -1
@@ -682,10 +701,28 @@ function SoftMeshLive2dCanvas({
     const IDLE_FRAME_INTERVAL_MS = 33.3
     const SCROLL_PAUSE_MS = 120
 
-    const onScroll = () => {
-      lastScrollAt = performance.now()
+    const clearScrollTimer = () => {
+      if (scrollResumeTimer !== 0) {
+        window.clearTimeout(scrollResumeTimer)
+        scrollResumeTimer = 0
+      }
     }
-    window.addEventListener('scroll', onScroll, { passive: true })
+
+    const onScroll = () => {
+      isScrolling = true
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      clearScrollTimer()
+      scrollResumeTimer = window.setTimeout(() => {
+        scrollResumeTimer = 0
+        isScrolling = false
+        lastMs = performance.now()
+        scheduleRender()
+      }, SCROLL_PAUSE_MS)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true })
 
     const canvasW = rig.canvasWidth ?? rig.width ?? 832
     const canvasH = rig.canvasHeight ?? rig.height ?? 1248
@@ -733,13 +770,19 @@ function SoftMeshLive2dCanvas({
       rafId = 0
       if (disposed || contextLost || document.hidden || !isVisible || !program) return
 
-      // Pause WebGL mesh uploads & draws during active scrolling so 120Hz scroll gets full GPU bandwidth
-      if (lastDrawMs > 0 && now - lastScrollAt < SCROLL_PAUSE_MS) {
-        rafId = requestAnimationFrame(render)
+      // Pause WebGL rAF completely during active scrolling (window OR inner chat thread);
+      // resumed cleanly via single debounced timer once scrolling settles.
+      if (lastDrawMs > 0 && isScrolling) {
         return
       }
 
+      if (pendingWidth <= 2 || pendingHeight <= 2) {
+        measureCanvas(true)
+        if (pendingWidth <= 2 || pendingHeight <= 2) return
+      }
+
       const emp = empathyRef.current
+      const staticMode = reducedMotion || emp.reducedEffects
       const isMedallionTarget =
         emp.chatMode && canvas.clientWidth > 0 && canvas.clientWidth <= 110
       const isBustPeekTarget =
@@ -756,7 +799,7 @@ function SoftMeshLive2dCanvas({
         Math.abs(medallionBlend - (isMedallionTarget ? 1 : 0)) > 0.01
       const isBoosted =
         needsResize ||
-        reducedMotion ||
+        staticMode ||
         now < boostUntilRef.current ||
         emp.gyroEnabled ||
         (now < emp.reactionUntil && emp.reaction !== 'none') ||
@@ -764,7 +807,7 @@ function SoftMeshLive2dCanvas({
 
       // Throttle idle animation cleanly to 30fps (33.3ms); auto-boost to 60fps on interaction/gyro/mood/blend
       if (!isBoosted && lastDrawMs > 0 && now - lastDrawMs < IDLE_FRAME_INTERVAL_MS - 1) {
-        if (!reducedMotion) rafId = requestAnimationFrame(render)
+        if (!staticMode) rafId = requestAnimationFrame(render)
         return
       }
       lastDrawMs = now
@@ -782,12 +825,12 @@ function SoftMeshLive2dCanvas({
       // Smoothly transition between full stage (0), bust-up peek (1), and <720px circular medallion portrait zoom
       const isMedallion = isMedallionTarget
       const isBustPeek = isBustPeekTarget
-      peekBlend = reducedMotion
+      peekBlend = staticMode
         ? isBustPeek
           ? 1
           : 0
         : lerp(peekBlend, isBustPeek ? 1 : 0, dt * 8)
-      medallionBlend = reducedMotion
+      medallionBlend = staticMode
         ? isMedallion
           ? 1
           : 0
@@ -797,7 +840,7 @@ function SoftMeshLive2dCanvas({
       const ptr = pointerRef.current
       const gyro = gyroRef.current
       if (
-        !reducedMotion &&
+        !staticMode &&
         emp.gyroEnabled &&
         gyro.rawGamma !== null &&
         gyro.rawBeta !== null &&
@@ -817,8 +860,8 @@ function SoftMeshLive2dCanvas({
         gyro.smoothX = lerp(gyro.smoothX, 0, dt * 6.0)
         gyro.smoothY = lerp(gyro.smoothY, 0, dt * 6.0)
       }
-      const gx = reducedMotion ? 0 : gyro.smoothX
-      const gy = reducedMotion ? 0 : gyro.smoothY
+      const gx = staticMode ? 0 : gyro.smoothX
+      const gy = staticMode ? 0 : gyro.smoothY
 
       // Subtle gaze follow from gyro (capped ±0.35 so head never detaches from torso)
       const gyroGazeX = clamp(gx * 0.35, -0.35, 0.35)
@@ -831,7 +874,7 @@ function SoftMeshLive2dCanvas({
 
       const bounceAccel = -bounceY * 150
       bounceVelRef.current = (bounceVelRef.current + bounceAccel * dt) * Math.exp(-12.5 * dt)
-      bounceY = clamp(bounceY + bounceVelRef.current * dt, -0.018, 0.018)
+      bounceY = staticMode ? 0 : clamp(bounceY + bounceVelRef.current * dt, -0.018, 0.018)
 
       const interacting = now < emp.reactionUntil && emp.reaction !== 'none'
       const isHeadPat = interacting && emp.reaction === 'headPat'
@@ -840,14 +883,16 @@ function SoftMeshLive2dCanvas({
 
       const speedBoost = emp.highSpeed ? 1.18 : emp.vpnState === 'OFF' ? 0.78 : 1.0
       const breathSpeed = (mood.breathSpeed ?? 1.48) * speedBoost
-      const breath = reducedMotion ? 0 : Math.sin(t * breathSpeed)
+      const breath = staticMode ? 0 : Math.sin(t * breathSpeed)
 
-      if (!reducedMotion && now >= nextBlinkAt && blinkStartAt < 0) {
+      if (staticMode) {
+        blinkStartAt = -1
+      } else if (now >= nextBlinkAt && blinkStartAt < 0) {
         blinkStartAt = now
         nextBlinkAt = now + 3100 + Math.random() * 3400
       }
       let autoBlink = 0
-      if (blinkStartAt >= 0) {
+      if (!staticMode && blinkStartAt >= 0) {
         const elapsed = now - blinkStartAt
         if (elapsed >= BLINK_DURATION_MS) {
           blinkStartAt = -1
@@ -859,30 +904,35 @@ function SoftMeshLive2dCanvas({
       const patLid = isHeadPat ? 0.88 : 0
       const blinkVal = clamp(Math.max(mood.lidFloor ?? 0, patLid, autoBlink), 0, 1)
 
-      const idleHeadX = reducedMotion ? 0 : Math.sin(t * 0.58) * 0.16
-      const idleHeadY = reducedMotion ? 0 : Math.sin(t * 0.88 + 0.6) * 0.11
-      const idleHeadZ = reducedMotion ? 0 : Math.sin(t * 0.52 - 0.2) * 0.02
-      const moodTiltZ = isHeadPat && !reducedMotion ? Math.sin(t * 4.8) * 0.032 : interacting && !reducedMotion ? Math.sin(t * 5.2) * 0.022 : 0
+      const idleHeadX = staticMode ? 0 : Math.sin(t * 0.58) * 0.16
+      const idleHeadY = staticMode ? 0 : Math.sin(t * 0.88 + 0.6) * 0.11
+      const idleHeadZ = staticMode ? 0 : Math.sin(t * 0.52 - 0.2) * 0.02
+      const moodTiltZ =
+        isHeadPat && !staticMode
+          ? Math.sin(t * 4.8) * 0.032
+          : interacting && !staticMode
+            ? Math.sin(t * 5.2) * 0.022
+            : 0
 
-      angleX = reducedMotion
+      angleX = staticMode
         ? 0
         : lerp(angleX, clamp(ptr.x * 0.72 + idleHeadX, -0.95, 0.95), dt * 5.8)
-      angleY = reducedMotion
+      angleY = staticMode
         ? 0
         : lerp(angleY, clamp(ptr.y * 0.62 + idleHeadY, -0.85, 0.85), dt * 5.8)
-      angleZ = reducedMotion
+      angleZ = staticMode
         ? 0
         : lerp(angleZ, clamp(idleHeadZ + ptr.x * 0.032 + moodTiltZ, -0.07, 0.07), dt * 5.4)
-      bodyX = reducedMotion ? 0 : lerp(bodyX, clamp(angleX * 0.42 + gx * 0.25, -0.85, 0.85), dt * 3.6)
-      eyeX = reducedMotion ? 0 : lerp(eyeX, clamp(ptr.x * 0.95, -1.0, 1.0), dt * 14.0)
-      eyeY = reducedMotion ? 0 : lerp(eyeY, clamp(ptr.y * 0.85, -1.0, 1.0), dt * 14.0)
+      bodyX = staticMode ? 0 : lerp(bodyX, clamp(angleX * 0.42 + gx * 0.25, -0.85, 0.85), dt * 3.6)
+      eyeX = staticMode ? 0 : lerp(eyeX, clamp(ptr.x * 0.95, -1.0, 1.0), dt * 14.0)
+      eyeY = staticMode ? 0 : lerp(eyeY, clamp(ptr.y * 0.85, -1.0, 1.0), dt * 14.0)
 
       const [pivU, pivV] = neckPivot
       const [fcU0, fcV0] = faceCenter
       const [chestU, chestV] = chestPivot
       const cosZ = Math.cos(angleZ)
       const sinZ = Math.sin(angleZ)
-      const interactDip = isHeadPat && !reducedMotion ? 0.0028 : interacting && !reducedMotion ? 0.0018 : 0
+      const interactDip = isHeadPat && !staticMode ? 0.0028 : interacting && !staticMode ? 0.0018 : 0
 
       let bodyOutDu = 0
       let bodyOutDv = 0
@@ -1030,11 +1080,11 @@ function SoftMeshLive2dCanvas({
                 ? 0.06
                 : 0.0)
         const floatV =
-          rigType === 'float' && !reducedMotion
+          rigType === 'float' && !staticMode
             ? Math.sin(t * (sway.speed ?? 1.85)) * (sway.amp ?? 0.0024)
             : 0
         const ornBounce =
-          rigType === 'ornament' && !reducedMotion
+          rigType === 'ornament' && !staticMode
             ? Math.sin(t * (sway.speed ?? 1.45) - 0.5) * (sway.amp ?? 0.0009) +
               layer.springX * (sway.springAmp ?? 0.0007)
             : 0
@@ -1049,8 +1099,8 @@ function SoftMeshLive2dCanvas({
             const px = sway.parallaxX ?? 0.025
             const py = sway.parallaxY ?? 0.018
             const bAmp = sway.breatheAmp ?? 0.008
-            u += ptr.x * px + Math.sin(t * (sway.speed ?? 1.2)) * (sway.amp ?? 0.004)
-            v += ptr.y * py + breath * bAmp
+            u += staticMode ? 0 : ptr.x * px + Math.sin(t * (sway.speed ?? 1.2)) * (sway.amp ?? 0.004)
+            v += staticMode ? 0 : ptr.y * py + breath * bAmp
           } else if (rigType === 'body') {
             evalBodyOffset(u, v)
             u += bodyOutDu
@@ -1060,12 +1110,12 @@ function SoftMeshLive2dCanvas({
             const dropSpan = Math.max(0.1, sway.dropSpan ?? 0.65)
             const drop = clamp((v - dropStart) / dropSpan, 0, 1)
             const w1 = drop * drop
-            const wave = reducedMotion
+            const wave = staticMode
               ? 0
               : Math.sin(t * (sway.speed ?? 1.32) - v * 5.0 + (u - 0.5) * 2.6) *
                   (sway.waveAmp ?? 0.0085) +
                 Math.sin(t * 2.2 - v * 8.2) * 0.0028
-            const hairSway = reducedMotion
+            const hairSway = staticMode
               ? 0
               : layer.springX * (sway.amp ?? 0.02) * Math.pow(drop, 1.45)
             const breathOut = (u - 0.5) * breath * 0.011 * drop
@@ -1078,13 +1128,13 @@ function SoftMeshLive2dCanvas({
             const dir = sway.dir ?? 1
             const reach = clamp(((u - rootU) * dir) / Math.max(0.08, sway.reachSpan ?? 0.36), 0, 1)
             const flex = reach * reach
-            const baseFlap = reducedMotion
+            const baseFlap = staticMode
               ? 0
               : Math.sin(t * breathSpeed - 0.5) * (sway.amp ?? 0.044)
-            const excite = reducedMotion
+            const excite = staticMode
               ? 0
               : Math.sin(t * 10.0) * (sway.burstAmp ?? 0.085) * burstRef.current
-            const tipLag = reducedMotion
+            const tipLag = staticMode
               ? 0
               : Math.sin(t * breathSpeed - 1.25) * (sway.tipLag ?? 0.032)
             const ang = ((baseFlap + excite) * reach + tipLag * flex) * dir
@@ -1101,7 +1151,7 @@ function SoftMeshLive2dCanvas({
               bounceY -
               breath * (sway.breatheAmp ?? 0.0026) -
               gy * 0.006 +
-              (reducedMotion ? 0 : flex * Math.sin(t * 2.0 + v * 6.0) * 0.002)
+              (staticMode ? 0 : flex * Math.sin(t * 2.0 + v * 6.0) * 0.002)
           } else if (isHeadBound) {
             evalHeadPoint(u, v, zLocal)
             u = headOutU
@@ -1110,7 +1160,7 @@ function SoftMeshLive2dCanvas({
             if (rigType === 'float') {
               u += gx * 0.004
               v += floatV + gy * 0.003
-            } else if (rigType === 'hair-front' && !reducedMotion) {
+            } else if (rigType === 'hair-front' && !staticMode) {
               const dropStart = sway.dropStart ?? 0.27
               const dropSpan = Math.max(0.08, sway.dropSpan ?? 0.26)
               const tipW = clamp((v - dropStart) / dropSpan, 0, 1)
@@ -1193,19 +1243,21 @@ function SoftMeshLive2dCanvas({
         gl.drawElements(gl.TRIANGLES, layer.indexCount, gl.UNSIGNED_SHORT, 0)
       }
 
-      if (!reducedMotion && !document.hidden && isVisible) {
+      if (!staticMode && !document.hidden && isVisible && !isScrolling) {
         rafId = requestAnimationFrame(render)
       }
     }
 
     const scheduleRender = () => {
-      if (!disposed && !contextLost && !document.hidden && isVisible && rafId === 0) {
+      if (!disposed && !contextLost && !document.hidden && isVisible && !isScrolling && rafId === 0) {
         rafId = requestAnimationFrame(render)
       }
     }
 
     const onVisibilityChange = () => {
       if (document.hidden) {
+        clearScrollTimer()
+        isScrolling = false
         if (rafId !== 0) {
           cancelAnimationFrame(rafId)
           rafId = 0
@@ -1219,6 +1271,10 @@ function SoftMeshLive2dCanvas({
     const onContextLost = (e: Event) => {
       e.preventDefault()
       contextLost = true
+      anisoExt = null
+      maxAniso = 1
+      clearScrollTimer()
+      isScrolling = false
       loadGeneration += 1
       requestedLayersRef = null
       loadedLayersRef = null
@@ -1239,6 +1295,8 @@ function SoftMeshLive2dCanvas({
       if (initPipeline()) {
         measureCanvas(true)
         void loadAllLayers(effectiveLayersRef.current, true)
+      } else {
+        freeProgramResources()
       }
     }
 
@@ -1256,8 +1314,9 @@ function SoftMeshLive2dCanvas({
       disposed = true
       reloadLayersRef.current = null
       scheduleRenderRef.current = null
+      clearScrollTimer()
       if (rafId !== 0) cancelAnimationFrame(rafId)
-      window.removeEventListener('scroll', onScroll)
+      window.removeEventListener('scroll', onScroll, true)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
@@ -1277,7 +1336,7 @@ function SoftMeshLive2dCanvas({
     reloadLayersRef.current?.(effectiveLayers)
   }, [effectiveLayers])
 
-  // Redraw immediately on framing/layout/mood changes even when prefers-reduced-motion disables continuous rAF
+  // Redraw immediately on framing/layout/mood/lite-mode/touch-reaction changes even when continuous rAF is paused
   useEffect(() => {
     scheduleRenderRef.current?.()
   }, [
@@ -1285,8 +1344,11 @@ function SoftMeshLive2dCanvas({
     empathy.framing.offsetY,
     empathy.compact,
     empathy.chatMode,
+    empathy.reducedEffects,
     empathy.vpnState,
     empathy.externalMood,
+    empathy.reaction,
+    empathy.reactionUntil,
   ])
 
   return (
@@ -1347,15 +1409,6 @@ function SoftMeshLive2dCanvas({
         }
         const rect = e.currentTarget.getBoundingClientRect()
         const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
-        const now = performance.now()
-        if (now - lastTapAtRef.current <= 320) {
-          lastTapAtRef.current = 0
-          burstRef.current = 1.0
-          bounceVelRef.current = -0.095
-          onDoubleTap()
-          return
-        }
-        lastTapAtRef.current = now
         const isHead = normY >= headZoneV[0] && normY <= headZoneV[1]
         if (isHead) {
           bounceVelRef.current = -0.075
@@ -1386,9 +1439,12 @@ export function CompanionStage({
   traffic,
   activeDelayMs,
   activeNodeName,
+  selectableGroupNow = null,
+  mode,
   favoriteNodes = [],
   fastestAltNode = null,
   aiEnabled = false,
+  reducedEffects = false,
   chatMode = false,
   companionTitle,
   activeModelLabel,
@@ -1583,12 +1639,17 @@ export function CompanionStage({
   }, [reaction.kind, vpnState, highSpeed, slow, isDark])
 
   const mergedDialogues = rig?.dialogues ?? activePack?.manifest.companion?.dialogues
-  const bubbleText = pickCompanionDialogue(
-    mergedDialogues,
-    dialogueKey,
-    locale,
-    t(`companion.dlg.${dialogueKey}` as MessageKey),
-    reaction.seed
+  const fallbackDialogue = t(`companion.dlg.${dialogueKey}` as MessageKey)
+  const bubbleText = useMemo(
+    () =>
+      pickCompanionDialogue(
+        mergedDialogues,
+        dialogueKey,
+        locale,
+        fallbackDialogue,
+        reaction.seed
+      ),
+    [mergedDialogues, dialogueKey, locale, fallbackDialogue, reaction.seed]
   )
 
   const empathy: EmpathySnapshot = {
@@ -1597,6 +1658,7 @@ export function CompanionStage({
     slow,
     compact,
     chatMode,
+    reducedEffects,
     externalMood,
     gyroEnabled,
     framing,
@@ -1604,18 +1666,23 @@ export function CompanionStage({
     reactionUntil: reaction.until,
   }
 
+  const isDirectMode = mode === 'direct'
+  const currentDockChoice = selectableGroupNow ?? activeNodeName
+
   const showSmartSwitch = Boolean(
-    fastestAltNode &&
+    !isDirectMode &&
+      fastestAltNode &&
       onSwitchNode &&
       fastestAltNode.name !== activeNodeName &&
+      fastestAltNode.name !== currentDockChoice &&
       (slow || (typeof activeDelayMs === 'number' && activeDelayMs > fastestAltNode.delayMs + 80))
   )
 
   const handleCycleFavoriteNode = () => {
-    if (!onSwitchNode || favoriteNodes.length === 0) return
-    const idx = activeNodeName ? favoriteNodes.indexOf(activeNodeName) : -1
+    if (isDirectMode || !onSwitchNode || favoriteNodes.length === 0) return
+    const idx = currentDockChoice ? favoriteNodes.indexOf(currentDockChoice) : -1
     const nextNode = favoriteNodes[(idx + 1) % favoriteNodes.length]
-    if (nextNode && nextNode !== activeNodeName) onSwitchNode(nextNode)
+    if (nextNode && nextNode !== currentDockChoice) onSwitchNode(nextNode)
   }
 
   const moodKey = moodForEmpathy(empathy, performance.now())
@@ -1626,7 +1693,7 @@ export function CompanionStage({
   const fallbackSpriteUrl = resolvePackAssetUrl(activePack, moodSpritePath)
 
   const canRenderWebgl = Boolean(
-    rig && rig.layers.length > 0 && (!reducedMotion || !fallbackSpriteUrl)
+    rig && rig.layers.length > 0 && (!(reducedMotion || reducedEffects) || !fallbackSpriteUrl)
   )
   const hasCompanionVisual = Boolean(canRenderWebgl || fallbackSpriteUrl)
 
@@ -1639,11 +1706,12 @@ export function CompanionStage({
           ? 'bg-rose-500'
           : 'bg-neutral-400'
 
-  const resolvedTitle =
-    companionTitle ||
+  const resolvedPillTitle =
     activePack?.manifest.companion?.displayName ||
     activePack?.name ||
-    t('companion.aiTitle')
+    (companionTitle && companionTitle !== t('companion.aiTitle')
+      ? companionTitle
+      : t('companion.pillTitle'))
 
   const containerClass = embedded
     ? 'flex flex-col gap-2.5'
@@ -1845,7 +1913,6 @@ export function CompanionStage({
                         seed: prev.seed + 1,
                       }))
                     }
-                    onDoubleTap={onQuickProbe}
                     onMedallionTap={chatMode ? () => setMedallionOpen((v) => !v) : undefined}
                   />
                 ) : fallbackSpriteUrl ? (
@@ -1881,10 +1948,10 @@ export function CompanionStage({
                 aria-expanded={medallionOpen}
                 aria-label={t('companion.medallionToggle')}
                 onClick={() => setMedallionOpen((v) => !v)}
-                className="bento-panel relative -mt-2.5 z-10 inline-flex max-w-[152px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] transition-transform active:scale-[0.95] min-[720px]:hidden"
+                className="bento-panel relative -mt-2.5 z-10 inline-flex max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] transition-transform active:scale-[0.97] min-[720px]:hidden"
               >
-                <span className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
-                <span className="truncate">{resolvedTitle}</span>
+                <span data-glass-skip="" className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
+                <span className="truncate">{resolvedPillTitle}</span>
               </button>
             )}
           </div>
@@ -1988,7 +2055,7 @@ export function CompanionStage({
                     <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
                     <button
                       type="button"
-                      aria-label="Zoom out"
+                      aria-label={t('a11y.zoomOut')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
                       className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                     >
@@ -1997,7 +2064,7 @@ export function CompanionStage({
                     <span className="w-10 text-center font-mono tabular-nums">{framing.zoom.toFixed(2)}×</span>
                     <button
                       type="button"
-                      aria-label="Zoom in"
+                      aria-label={t('a11y.zoomIn')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
                       className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                     >
@@ -2008,7 +2075,7 @@ export function CompanionStage({
                     <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
                     <button
                       type="button"
-                      aria-label="Shift up"
+                      aria-label={t('a11y.shiftUp')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
                       className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                     >
@@ -2019,7 +2086,7 @@ export function CompanionStage({
                     </span>
                     <button
                       type="button"
-                      aria-label="Shift down"
+                      aria-label={t('a11y.shiftDown')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
                       className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                     >
@@ -2074,7 +2141,7 @@ export function CompanionStage({
                   <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
                   <button
                     type="button"
-                    aria-label="Zoom out"
+                    aria-label={t('a11y.zoomOut')}
                     onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
                     className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                   >
@@ -2085,7 +2152,7 @@ export function CompanionStage({
                   </span>
                   <button
                     type="button"
-                    aria-label="Zoom in"
+                    aria-label={t('a11y.zoomIn')}
                     onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
                     className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                   >
@@ -2097,7 +2164,7 @@ export function CompanionStage({
                   <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
                   <button
                     type="button"
-                    aria-label="Shift up"
+                    aria-label={t('a11y.shiftUp')}
                     onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
                     className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                   >
@@ -2108,7 +2175,7 @@ export function CompanionStage({
                   </span>
                   <button
                     type="button"
-                    aria-label="Shift down"
+                    aria-label={t('a11y.shiftDown')}
                     onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
                     className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
                   >
@@ -2202,15 +2269,15 @@ export function CompanionStage({
               )}
             </div>
 
-            {/* Practical Quick Node Dock (tap to cycle ★ favorites) */}
+            {/* Practical Quick Node Dock (tap to cycle ★ favorites; disabled in direct mode) */}
             {activeNodeName && (
               <button
                 type="button"
                 data-companion-node-dock=""
-                disabled={!onSwitchNode || favoriteNodes.length <= 1}
-                title={t('companion.dockCycle')}
+                disabled={isDirectMode || !onSwitchNode || favoriteNodes.length <= 1}
+                title={isDirectMode ? t('companion.directModeDisabled') : t('companion.dockCycle')}
                 onClick={handleCycleFavoriteNode}
-                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-left text-[11px] transition-colors hover:bg-black/[0.03] disabled:cursor-default dark:hover:bg-white/[0.06]"
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-left text-[11px] transition-colors hover:bg-black/[0.03] disabled:cursor-default disabled:opacity-70 dark:hover:bg-white/[0.06]"
               >
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
                   <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
@@ -2314,7 +2381,7 @@ export function CompanionStage({
                 aria-expanded={medallionOpen}
                 aria-label={t('companion.medallionToggle')}
                 onClick={() => setMedallionOpen((v) => !v)}
-                className="grid size-[84px] cursor-pointer place-items-center rounded-full border border-[var(--prisme-border-strong)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.28)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_38%,transparent)] transition-transform active:scale-[0.95]"
+                className="grid size-[84px] cursor-pointer place-items-center rounded-full border border-[var(--prisme-border-strong)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.28)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_38%,transparent)] transition-transform active:scale-[0.97]"
                 style={{
                   background: `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${accentHex} 26%, transparent), var(--prisme-bg-elevated) 72%)`,
                   color: accentHex,
@@ -2325,10 +2392,10 @@ export function CompanionStage({
               <button
                 type="button"
                 onClick={() => setMedallionOpen((v) => !v)}
-                className="relative -mt-2.5 z-10 inline-flex max-w-[152px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] shadow-sm backdrop-blur-xl"
+                className="relative -mt-2.5 z-10 inline-flex max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] shadow-sm backdrop-blur-xl"
               >
-                <span className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
-                <span className="truncate">{resolvedTitle}</span>
+                <span data-glass-skip="" className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
+                <span className="truncate">{resolvedPillTitle}</span>
               </button>
             </div>
 

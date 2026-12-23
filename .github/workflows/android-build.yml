@@ -119,7 +119,7 @@ jobs:
           cd web
           npm ci
           npx tsc --noEmit
-          npm test --if-present
+          npm test
           npm run build
           rm -rf ../android/app/src/main/assets/www
           mkdir -p ../android/app/src/main/assets/www
@@ -133,32 +133,46 @@ jobs:
           test -s android/app/src/main/assets/geodb/ASN.mmdb
           test -s android/app/src/main/assets/geodb/manifest.json
 
-      - name: Run Android JVM unit tests & build Debug APK
+      - name: Run Android JVM unit tests & build Debug + Release APKs
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug
+        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
 
-      - name: Verify 16 KB page alignment & libprisme_jni.so ELF alignment
+      - name: Verify 16 KB page alignment & libprisme_jni.so ELF alignment (Debug & Release)
         run: |
-          "$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign" -c -P 16 -v 4 \
+          ZIPALIGN="$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign"
+          "$ZIPALIGN" -c -P 16 -v 4 \
             android/app/build/outputs/apk/debug/app-debug.apk
 
+          shopt -s nullglob
+          RELEASE_APKS=(android/app/build/outputs/apk/release/*.apk)
+          if [ "${#RELEASE_APKS[@]}" -eq 0 ]; then
+            echo "No Release APK found under android/app/build/outputs/apk/release/" >&2
+            exit 1
+          fi
+          for rel_apk in "${RELEASE_APKS[@]}"; do
+            "$ZIPALIGN" -c -P 16 -v 4 "$rel_apk"
+          done
+
           LLVM_READELF="$ANDROID_SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          TMP_JNI="$(mktemp /tmp/libprisme_jni-XXXXXX.so)"
-          trap 'rm -f "$TMP_JNI"' EXIT
-          unzip -p android/app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libprisme_jni.so > "$TMP_JNI"
-          test -s "$TMP_JNI"
-          LOADS="$("$LLVM_READELF" -l "$TMP_JNI" | grep -E '^[[:space:]]*LOAD[[:space:]]+')"
-          test -n "$LOADS"
-          while IFS= read -r line; do
-            ALIGN_HEX="$(echo "$line" | awk '{print $NF}')"
-            [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for libprisme_jni.so: $line" >&2; exit 1; }
-            ALIGN_DEC=$((ALIGN_HEX))
-            if [ "$ALIGN_DEC" -le 0 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
-              echo "16 KB ELF alignment check failed for libprisme_jni.so (align=$ALIGN_HEX)" >&2
-              echo "$LOADS" >&2
-              exit 1
-            fi
-          done <<< "$LOADS"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          for apk in android/app/build/outputs/apk/debug/app-debug.apk "${RELEASE_APKS[@]}"; do
+            TMP_JNI="$TMP_DIR/libprisme_jni.so"
+            unzip -p "$apk" lib/arm64-v8a/libprisme_jni.so > "$TMP_JNI"
+            test -s "$TMP_JNI"
+            LOADS="$("$LLVM_READELF" -l "$TMP_JNI" | grep -E '^[[:space:]]*LOAD[[:space:]]+')"
+            test -n "$LOADS"
+            while IFS= read -r line; do
+              ALIGN_HEX="$(echo "$line" | awk '{print $NF}')"
+              [[ "$ALIGN_HEX" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "Unparseable ELF align for libprisme_jni.so ($apk): $line" >&2; exit 1; }
+              ALIGN_DEC=$((ALIGN_HEX))
+              if [ "$ALIGN_DEC" -le 0 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
+                echo "16 KB ELF alignment check failed for libprisme_jni.so in $apk (align=$ALIGN_HEX)" >&2
+                echo "$LOADS" >&2
+                exit 1
+              fi
+            done <<< "$LOADS"
+          done
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

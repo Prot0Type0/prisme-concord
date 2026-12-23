@@ -14,6 +14,16 @@ export function formatSpeed(bytesPerSec: number): string {
   return `${formatBytes(bytesPerSec)}/s`
 }
 
+export function splitSpeedParts(bytesPerSec: number): { value: string; unit: string } {
+  const formatted = formatBytes(bytesPerSec)
+  const spaceIdx = formatted.indexOf(' ')
+  if (spaceIdx < 0) return { value: formatted, unit: 'B/s' }
+  return {
+    value: formatted.slice(0, spaceIdx),
+    unit: `${formatted.slice(spaceIdx + 1)}/s`,
+  }
+}
+
 export function formatDuration(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds))
   const h = Math.floor(s / 3600)
@@ -24,14 +34,32 @@ export function formatDuration(seconds: number): string {
   return `${rem}s`
 }
 
-export function formatRelativeTime(timestampMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000))
-  if (diffSec < 60) return 'Just now'
+export function formatRelativeTime(
+  timestampMs: number,
+  locale: 'en' | 'zh-CN' | 'ja' = 'en'
+): string {
+  const safeTs = Number.isFinite(timestampMs) ? timestampMs : Date.now()
+  const diffSec = Math.max(0, Math.floor((Date.now() - safeTs) / 1000))
+  if (diffSec < 60) {
+    if (locale === 'zh-CN') return '刚刚'
+    if (locale === 'ja') return 'たった今'
+    return 'Just now'
+  }
   const mins = Math.floor(diffSec / 60)
-  if (mins < 60) return `${mins}m ago`
+  if (mins < 60) {
+    if (locale === 'zh-CN') return `${mins} 分钟前`
+    if (locale === 'ja') return `${mins}分前`
+    return `${mins}m ago`
+  }
   const hrs = Math.floor(mins / 60)
-  if (hrs < 24) return `${hrs}h ago`
+  if (hrs < 24) {
+    if (locale === 'zh-CN') return `${hrs} 小时前`
+    if (locale === 'ja') return `${hrs}時間前`
+    return `${hrs}h ago`
+  }
   const days = Math.floor(hrs / 24)
+  if (locale === 'zh-CN') return `${days} 天前`
+  if (locale === 'ja') return `${days}日前`
   return `${days}d ago`
 }
 

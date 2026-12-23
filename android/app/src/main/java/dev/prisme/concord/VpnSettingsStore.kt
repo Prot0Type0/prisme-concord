@@ -1,12 +1,24 @@
 package dev.prisme.concord
 
 import android.content.Context
+import android.os.Build
 import android.system.Os
+import android.system.OsConstants
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
+import java.util.UUID
 
 data class VpnSettings(
     val bypassMode: String = "blacklist", // "blacklist" | "whitelist"
@@ -23,7 +35,7 @@ data class VpnSettings(
     val unifiedDelay: Boolean = true,
     val tcpConcurrent: Boolean = true,
     val allowLan: Boolean = false,
-    val mixedPort: Int = 0,               // 0 = inherit profile YAML, or 1..65535 override
+    val mixedPort: Int = 0,               // 0 = inherit profile YAML, or 1024..65535 override
     val backgroundMemoryTrim: Boolean = true,
     val showNotificationSpeed: Boolean = true,
     // Non-secret Tailscale / Concord Mesh fields (auth-key lives strictly in 0600 secret file).
@@ -190,7 +202,7 @@ data class VpnSettings(
             .put("tcpConcurrent", tcpConcurrent)
             .put("allowLan", allowLan)
             .put("options", toCoreOptionsJson())
-        if (mixedPort in 1..65535) {
+        if (mixedPort in 1024..65535) {
             patch.put("mixedPort", mixedPort)
         }
         return patch
@@ -217,11 +229,127 @@ data class VpnSettings(
 class VpnSettingsStore internal constructor(
     private val rootDir: File,
     private val secretRootDir: File = rootDir,
+    private val secretFileWriter: SecretFileWriter = DefaultSecretFileWriter,
 ) {
     constructor(context: Context) : this(
         rootDir = File(context.applicationContext.filesDir, "settings"),
         secretRootDir = context.applicationContext.noBackupFilesDir,
     )
+
+    internal interface SecretFileWriter {
+        fun writePrivateSecretAtomic(secretDir: File, targetFile: File, secretBytes: ByteArray, label: String)
+    }
+
+    internal object DefaultSecretFileWriter : SecretFileWriter {
+        private const val MODE_DIR_0700 = 0x1C0
+        private const val MODE_FILE_0600 = 0x180
+
+        internal fun isAndroidRuntime(): Boolean {
+            return Build.VERSION.SDK_INT > 0 ||
+                System.getProperty("java.vm.name").orEmpty().contains("Dalvik", ignoreCase = true)
+        }
+
+        override fun writePrivateSecretAtomic(
+            secretDir: File,
+            targetFile: File,
+            secretBytes: ByteArray,
+            label: String,
+        ) {
+            secretDir.mkdirs()
+            val tmp = File(secretDir, ".${targetFile.name}.${UUID.randomUUID()}.tmp")
+            if (isAndroidRuntime()) {
+                writeAndroidPosix0600(secretDir, tmp, targetFile, secretBytes, label)
+            } else {
+                writeJvmNioFallback(tmp, targetFile, secretBytes)
+            }
+        }
+
+        internal fun writeAndroidPosix0600(
+            secretDir: File,
+            tmp: File,
+            targetFile: File,
+            secretBytes: ByteArray,
+            label: String,
+        ) {
+            try {
+                Os.chmod(secretDir.absolutePath, MODE_DIR_0700)
+                val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL
+                val fd = Os.open(tmp.absolutePath, flags, MODE_FILE_0600)
+                try {
+                    Os.fchmod(fd, MODE_FILE_0600)
+                    var offset = 0
+                    while (offset < secretBytes.size) {
+                        val written = Os.write(fd, secretBytes, offset, secretBytes.size - offset)
+                        if (written <= 0) {
+                            throw IOException("Short write while persisting $label")
+                        }
+                        offset += written
+                    }
+                    Os.fsync(fd)
+                } finally {
+                    runCatching { Os.close(fd) }
+                }
+                val tmpMode = Os.stat(tmp.absolutePath).st_mode and 0x1FF
+                if (tmpMode != MODE_FILE_0600) {
+                    throw SecurityException("Refusing to commit $label with unexpected mode ${Integer.toOctalString(tmpMode)}")
+                }
+                Os.rename(tmp.absolutePath, targetFile.absolutePath)
+                val finalMode = Os.stat(targetFile.absolutePath).st_mode and 0x1FF
+                if (finalMode != MODE_FILE_0600) {
+                    runCatching { targetFile.delete() }
+                    throw SecurityException("Secret file mode check failed for $label (${Integer.toOctalString(finalMode)})")
+                }
+            } catch (e: SecurityException) {
+                runCatching { tmp.delete() }
+                throw e
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw IOException("Failed to persist $label with strict 0600 permissions", t)
+            }
+        }
+
+        private fun writeJvmNioFallback(tmp: File, targetFile: File, secretBytes: ByteArray) {
+            val tmpPath = tmp.toPath()
+            val targetPath = targetFile.toPath()
+            val supportsPosix = runCatching {
+                FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+            }.getOrDefault(false)
+            try {
+                val options = setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+                val channel = if (supportsPosix) {
+                    val attr = PosixFilePermissions.asFileAttribute(
+                        PosixFilePermissions.fromString("rw-------"),
+                    )
+                    FileChannel.open(tmpPath, options, attr)
+                } else {
+                    FileChannel.open(tmpPath, options)
+                }
+                channel.use { ch ->
+                    val buf = ByteBuffer.wrap(secretBytes)
+                    while (buf.hasRemaining()) {
+                        ch.write(buf)
+                    }
+                    ch.force(true)
+                }
+                if (supportsPosix) {
+                    Files.setPosixFilePermissions(tmpPath, PosixFilePermissions.fromString("rw-------"))
+                }
+                try {
+                    Files.move(
+                        tmpPath,
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmpPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } catch (t: Throwable) {
+                runCatching { Files.deleteIfExists(tmpPath) }
+                throw t
+            }
+        }
+    }
 
     init {
         rootDir.mkdirs()
@@ -291,7 +419,6 @@ class VpnSettingsStore internal constructor(
     fun setAiApiKey(rawKey: String?): Boolean = synchronized(lock) {
         writePrivateSecretFileLocked(
             targetFile = aiApiKeyFile,
-            tmpName = "ai_companion_key.secret.tmp",
             rawKey = rawKey,
             label = "AI API key",
         )
@@ -304,7 +431,6 @@ class VpnSettingsStore internal constructor(
     fun setTailscaleAuthKey(rawKey: String?): Boolean = synchronized(lock) {
         writePrivateSecretFileLocked(
             targetFile = tailscaleAuthKeyFile,
-            tmpName = "tailscale_auth_key.secret.tmp",
             rawKey = rawKey,
             label = "Tailscale auth key",
         )
@@ -312,30 +438,25 @@ class VpnSettingsStore internal constructor(
 
     private fun writePrivateSecretFileLocked(
         targetFile: File,
-        tmpName: String,
         rawKey: String?,
         label: String,
     ): Boolean {
         val clean = rawKey?.trim().orEmpty()
         if (clean.isEmpty()) {
-            if (targetFile.exists()) {
-                targetFile.delete()
+            if (targetFile.exists() && !targetFile.delete() && targetFile.exists()) {
+                throw IOException("Failed to remove cleared $label file")
             }
             return false
         }
         if (clean.length > MAX_AUTH_KEY_CHARS || clean.any { it.isISOControl() || it.isWhitespace() }) {
             throw IllegalArgumentException("Invalid $label format")
         }
-        secretRootDir.mkdirs()
-        runCatching { Os.chmod(secretRootDir.absolutePath, 0x1C0) } // 0700
-        val tmp = File(secretRootDir, tmpName)
-        tmp.writeText(clean, Charsets.UTF_8)
-        runCatching { Os.chmod(tmp.absolutePath, 0x180) } // 0600
-        if (!tmp.renameTo(targetFile)) {
-            targetFile.writeText(clean, Charsets.UTF_8)
-            tmp.delete()
-        }
-        runCatching { Os.chmod(targetFile.absolutePath, 0x180) } // 0600
+        secretFileWriter.writePrivateSecretAtomic(
+            secretDir = secretRootDir,
+            targetFile = targetFile,
+            secretBytes = clean.toByteArray(Charsets.UTF_8),
+            label = label,
+        )
         return true
     }
 
@@ -350,12 +471,18 @@ class VpnSettingsStore internal constructor(
     fun updateSettings(patch: JSONObject): Pair<VpnSettings, VpnSettings> = synchronized(lock) {
         val previous = getSettings()
         val updated = mergeWithDefaults(previous, patch, lenient = false)
-        val tmp = File(rootDir, "vpn_settings.json.tmp")
+        rootDir.mkdirs()
+        val tmp = File(rootDir, ".vpn_settings.json.${UUID.randomUUID()}.tmp")
         val serialized = updated.toPersistedJson().toString(2)
-        tmp.writeText(serialized, Charsets.UTF_8)
-        if (!tmp.renameTo(settingsFile)) {
-            settingsFile.writeText(serialized, Charsets.UTF_8)
-            tmp.delete()
+        try {
+            tmp.writeText(serialized, Charsets.UTF_8)
+            if (!tmp.renameTo(settingsFile)) {
+                tmp.copyTo(settingsFile, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
         cached = updated
         previous to updated
@@ -402,7 +529,10 @@ class VpnSettingsStore internal constructor(
             when {
                 raw.isEmpty() -> ""
                 isValidHttpUrl(raw) -> raw
-                else -> base.testUrl
+                lenient -> base.testUrl
+                else -> throw IllegalArgumentException(
+                    "Invalid testUrl: must be a public http:// or https:// URL without credentials",
+                )
             }
         } else {
             base.testUrl
@@ -447,8 +577,25 @@ class VpnSettingsStore internal constructor(
         }
 
         val mixedPort = if (patch.has("mixedPort") && !patch.isNull("mixedPort")) {
-            val raw = patch.optInt("mixedPort", base.mixedPort)
-            if (raw <= 0) 0 else raw.coerceIn(1, 65535)
+            val rawObj = patch.opt("mixedPort")
+            val parsedPort: Int? = when (rawObj) {
+                is Number -> {
+                    val asDouble = rawObj.toDouble()
+                    val asInt = rawObj.toInt()
+                    if (asDouble.isFinite() && asDouble == asInt.toDouble()) asInt else null
+                }
+                is String -> rawObj.trim().toIntOrNull()
+                else -> null
+            }
+            if (parsedPort != null && (parsedPort == 0 || parsedPort in 1024..65535)) {
+                parsedPort
+            } else if (lenient) {
+                base.mixedPort
+            } else {
+                throw IllegalArgumentException(
+                    "Invalid mixedPort: must be 0 (inherit YAML) or an unprivileged port in 1024..65535",
+                )
+            }
         } else {
             base.mixedPort
         }
@@ -629,8 +776,9 @@ class VpnSettingsStore internal constructor(
     private fun isValidIpv4Literal(text: String): Boolean {
         if (!IPV4_REGEX.matches(text)) return false
         if (text == "172.19.0.1" || text == "255.255.255.255") return false
+        val rawBytes = AiCompanionClient.parseIpv4LiteralBytes(text) ?: return false
         return try {
-            val addr = InetAddress.getByName(text) as? Inet4Address ?: return false
+            val addr = InetAddress.getByAddress(rawBytes) as? Inet4Address ?: return false
             !addr.isAnyLocalAddress && !addr.isLoopbackAddress && !addr.isMulticastAddress
         } catch (_: Throwable) {
             false
@@ -646,10 +794,12 @@ class VpnSettingsStore internal constructor(
             if (scheme != "https" && scheme != "http") return false
             if (uri.rawUserInfo != null || uri.userInfo != null) return false
             if (uri.rawFragment != null) return false
+            if (uri.rawAuthority?.contains('%') == true || uri.rawAuthority?.contains('@') == true) return false
             val port = uri.port
             if (port != -1 && port !in 1..65535) return false
-            val host = uri.host?.trim()?.lowercase(Locale.US)?.removeSurrounding("[", "]")?.trimEnd('.')
-                ?: return false
+            val rawHost = uri.host?.trim() ?: return false
+            if (rawHost.contains('%') || (rawHost.startsWith("[") != rawHost.endsWith("]"))) return false
+            val host = rawHost.lowercase(Locale.US).removeSurrounding("[", "]").trimEnd('.')
             if (host.isEmpty()) return false
             if (host == "localhost" || host.endsWith(".localhost") || AiCompanionClient.isBlockedHostLiteral(host)) {
                 return false

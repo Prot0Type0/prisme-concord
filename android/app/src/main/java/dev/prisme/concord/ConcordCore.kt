@@ -33,6 +33,16 @@ class ConcordRpcException(
     val rawError: JSONObject? = null,
 ) : RuntimeException(message)
 
+internal inline fun <T> runCatchingNonCancellation(block: () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
+
 /**
  * Process-wide Concord embedded core controller.
  *
@@ -62,9 +72,14 @@ object ConcordCore {
     private var controlSessionId: Long = 0L
 
     private val nextRequestId = AtomicLong(1L)
+    private val controlSessionGeneration = AtomicLong(0L)
     private val pendingCalls = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
     private val streamOpenCallbacks = ConcurrentHashMap<Long, (Long) -> Unit>()
     private val streamListeners = CopyOnWriteArrayList<(JSONObject) -> Unit>()
+    private val controlSessionResetListeners = CopyOnWriteArrayList<(Long) -> Unit>()
+
+    val currentControlSessionGeneration: Long
+        get() = controlSessionGeneration.get()
 
     class WebRpcSession internal constructor(
         private val sessionId: Long,
@@ -96,9 +111,26 @@ object ConcordCore {
                             false
                         } else {
                             helloDone = true
+                            val sendFailures = ArrayList<String>()
+                            var sessionBroken = false
                             while (pendingBeforeHello.isNotEmpty()) {
                                 val queued = pendingBeforeHello.removeFirst()
-                                ConcordNative.nativeSend(sessionId, queued.toByteArray(Charsets.UTF_8))
+                                if (sessionBroken) {
+                                    sendFailures.add(queued)
+                                } else {
+                                    val sent = ConcordNative.nativeSend(
+                                        sessionId,
+                                        queued.toByteArray(Charsets.UTF_8),
+                                    )
+                                    if (!sent) {
+                                        sessionBroken = true
+                                        closed.set(true)
+                                        sendFailures.add(queued)
+                                    }
+                                }
+                            }
+                            if (sendFailures.isNotEmpty()) {
+                                failedPending = sendFailures
                             }
                             false
                         }
@@ -194,6 +226,7 @@ object ConcordCore {
         val requestId: Long,
         val subId: Long,
         val snapshot: JSONObject,
+        val sessionGeneration: Long = 0L,
     )
 
     fun addNotificationListener(listener: (JSONObject) -> Unit) {
@@ -202,6 +235,14 @@ object ConcordCore {
 
     fun removeNotificationListener(listener: (JSONObject) -> Unit) {
         streamListeners.remove(listener)
+    }
+
+    fun addControlSessionResetListener(listener: (Long) -> Unit) {
+        controlSessionResetListeners.add(listener)
+    }
+
+    fun removeControlSessionResetListener(listener: (Long) -> Unit) {
+        controlSessionResetListeners.remove(listener)
     }
 
     suspend fun ensureInitialized(context: Context): Result<Unit> {
@@ -267,6 +308,7 @@ object ConcordCore {
                 return Result.failure(err)
             }
             controlSessionId = session
+            controlSessionGeneration.incrementAndGet()
         }
 
         return try {
@@ -304,6 +346,7 @@ object ConcordCore {
         val old = controlSessionId
         controlSessionId = 0L
         isReady = false
+        val newGeneration = controlSessionGeneration.incrementAndGet()
         if (old != 0L) {
             runCatching { ConcordNative.nativeClose(old) }
         }
@@ -311,6 +354,10 @@ object ConcordCore {
         val err = IllegalStateException("Concord control session reset")
         for (key in pendingCalls.keys.toList()) {
             pendingCalls.remove(key)?.completeExceptionally(err)
+        }
+        for (listener in controlSessionResetListeners) {
+            runCatching { listener(newGeneration) }
+                .onFailure { Log.w(TAG, "Control session reset listener error: ${it.message}") }
         }
     }
 
@@ -403,6 +450,7 @@ object ConcordCore {
     ): StreamHandle {
         currentCoroutineContext().ensureActive()
         val session = controlSessionId
+        val sessionGen = controlSessionGeneration.get()
         if (session == 0L) {
             throw IllegalStateException("Concord control session is not open")
         }
@@ -453,7 +501,12 @@ object ConcordCore {
             throw IllegalStateException("Stream $method returned invalid sub id")
         }
         val snapshot = result.optJSONObject("snapshot") ?: JSONObject()
-        return StreamHandle(requestId = id, subId = subId, snapshot = snapshot)
+        return StreamHandle(
+            requestId = id,
+            subId = subId,
+            snapshot = snapshot,
+            sessionGeneration = sessionGen,
+        )
     }
 
     fun sendStreamCredit(subId: Long, n: Int = 1) {
@@ -533,6 +586,17 @@ object ConcordCore {
         return call("config.apply", params, timeoutMs = 180_000L)
     }
 
+    internal suspend fun applyEmptyFallbackLocked(reason: String = "No active profile"): JSONObject {
+        val params = JSONObject().put(
+            "source",
+            JSONObject().put(
+                "fallback",
+                JSONObject().put("reason", reason),
+            ),
+        )
+        return call("config.apply", params, timeoutMs = 15_000L)
+    }
+
     /**
      * Applies the active profile YAML either directly (`source.whole` when Tailscale is disabled,
      * ensuring 0 B Go runtime overhead) or via `source.compose` injecting `/mesh/tailscale` when
@@ -583,7 +647,7 @@ object ConcordCore {
         }
     }
 
-    internal suspend fun applyComposeLocked(
+    internal fun buildComposeRecipeJson(
         profilePath: String,
         composeInput: JSONObject,
         settings: VpnSettings,
@@ -600,7 +664,10 @@ object ConcordCore {
             }
         }
 
-        val recipeObj = JSONObject().put("source", sourceObj)
+        // Always enforce Concord provider path confinement under home/providers/.
+        val recipeObj = JSONObject()
+            .put("source", sourceObj)
+            .put("providers", "providers")
         val hasKebabHostEffects = composeInput.has("host-effects") && !composeInput.isNull("host-effects")
         val hasCamelHostEffects = composeInput.has("hostEffects") && !composeInput.isNull("hostEffects")
         if (hasKebabHostEffects) {
@@ -632,6 +699,21 @@ object ConcordCore {
         if (mergedPatches.length() > 0) {
             recipeObj.put("patch", mergedPatches)
         }
+        return recipeObj
+    }
+
+    internal suspend fun applyComposeLocked(
+        profilePath: String,
+        composeInput: JSONObject,
+        settings: VpnSettings,
+        tailscaleAuthKey: String? = null,
+    ): JSONObject {
+        val recipeObj = buildComposeRecipeJson(
+            profilePath = profilePath,
+            composeInput = composeInput,
+            settings = settings,
+            tailscaleAuthKey = tailscaleAuthKey,
+        )
 
         val composeApply = JSONObject()
             .put("compose", recipeObj)
@@ -670,6 +752,16 @@ object ConcordCore {
 
     suspend fun generalConfig(): JSONObject {
         return call("config.general", JSONObject())
+    }
+
+    suspend fun engineStateSnapshot(timeoutMs: Long = 4_000L): JSONObject {
+        val handle = openStream(
+            method = "engine.state",
+            params = JSONObject().put("credit", 1),
+            timeoutMs = timeoutMs,
+        )
+        cancelStream(handle.requestId)
+        return handle.snapshot
     }
 
     suspend fun engineStart(): JSONObject {

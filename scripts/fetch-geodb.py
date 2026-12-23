@@ -17,8 +17,10 @@ import json
 import os
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -59,6 +61,74 @@ GEO_SPECS: List[Tuple[str, List[str]]] = [
 
 
 MAXMIND_METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
+GEOSITE_OUTER_WIRE_TAG = 0x0A  # Protobuf field 1, wire type 2 (length-delimited GeoSiteEntry)
+
+
+def _decode_protobuf_varint(buf: bytes, offset: int) -> Tuple[int, int]:
+    """Decode a base-128 Protobuf varint starting at `buf[offset]`.
+
+    Returns `(value, next_offset)` or raises `RuntimeError` if truncated or > 64 bits.
+    """
+    value = 0
+    shift = 0
+    for idx in range(10):
+        pos = offset + idx
+        if pos >= len(buf):
+            raise RuntimeError("Truncated Protobuf varint header")
+        b = buf[pos]
+        value |= (b & 0x7F) << shift
+        if b < 0x80:
+            if idx > 0 and b == 0:
+                raise RuntimeError("Overlong Protobuf varint encoding")
+            if idx == 9 and b > 0x01:
+                raise RuntimeError("Protobuf varint overflows uint64")
+            return value, pos + 1
+        shift += 7
+    raise RuntimeError("Malformed Protobuf varint (> 10 bytes)")
+
+
+def _validate_geosite_protobuf_header(raw_head: bytes, total_size: int, filename: str) -> None:
+    """Verify minimal v2ray/MetaCubeX GeoSiteList Protobuf wire framing (matches Concord `dat.rs`)."""
+    if len(raw_head) < 4 or raw_head[0] != GEOSITE_OUTER_WIRE_TAG:
+        first = f"0x{raw_head[0]:02x}" if raw_head else "EOF"
+        raise RuntimeError(
+            f"GeoDB {filename} does not start with expected Protobuf wire tag 0x0A (got {first})"
+        )
+    try:
+        entry_len, entry_start = _decode_protobuf_varint(raw_head, 1)
+    except RuntimeError as exc:
+        raise RuntimeError(f"GeoDB {filename} has invalid outer Protobuf varint: {exc}") from exc
+    if entry_len <= 0 or entry_start + entry_len > total_size:
+        raise RuntimeError(
+            f"GeoDB {filename} outer Protobuf entry length ({entry_len}) is invalid for file size ({total_size} bytes)"
+        )
+    # Concord `crates/rules/src/geo/dat.rs` requires each GeoSiteEntry to begin with
+    # `country_code` (string tag 1 -> wire tag 0x0A) + valid varint code length within `entry_len`.
+    if entry_start >= len(raw_head) or raw_head[entry_start] != GEOSITE_OUTER_WIRE_TAG:
+        inner = f"0x{raw_head[entry_start]:02x}" if entry_start < len(raw_head) else "EOF"
+        raise RuntimeError(
+            f"GeoDB {filename} first GeoSiteEntry is missing country_code wire tag 0x0A (got {inner})"
+        )
+    try:
+        code_len, code_start = _decode_protobuf_varint(raw_head, entry_start + 1)
+    except RuntimeError as exc:
+        raise RuntimeError(f"GeoDB {filename} has invalid country_code Protobuf varint: {exc}") from exc
+    inner_prefix = (code_start - entry_start) + code_len
+    if code_len <= 0 or code_len > 128 or inner_prefix > entry_len:
+        raise RuntimeError(
+            f"GeoDB {filename} first GeoSiteEntry has invalid country_code length ({code_len})"
+        )
+    code_end = code_start + code_len
+    if code_end > len(raw_head):
+        raise RuntimeError(
+            f"GeoDB {filename} truncated before end of first GeoSiteEntry country_code"
+        )
+    code_bytes = raw_head[code_start:code_end]
+    for ch in code_bytes:
+        if ch < 0x21 or ch > 0x7E or ch in b'{}"\'<>\\':
+            raise RuntimeError(
+                f"GeoDB {filename} first GeoSiteEntry country_code contains invalid byte 0x{ch:02x}"
+            )
 
 
 def validate_geodb_file(path: Path, filename: str) -> None:
@@ -70,7 +140,15 @@ def validate_geodb_file(path: Path, filename: str) -> None:
     if size > MAX_FILE_BYTES:
         raise RuntimeError(f"GeoDB {filename} exceeds {MAX_FILE_BYTES} bytes limit")
     with path.open("rb") as f:
-        head = f.read(256).lstrip().lower()
+        raw_head = f.read(256)
+        lower_name = filename.lower()
+        if lower_name.endswith(".dat"):
+            # Do NOT run lstrip().startswith(b"{") on GeoSite.dat: a valid Protobuf
+            # GeoSiteList starts with 0x0A ('\n') + varint entryLen, which equals
+            # 0x7B ('{') whenever the first category entry is 123 bytes long!
+            _validate_geosite_protobuf_header(raw_head, size, filename)
+            return
+        head = raw_head.lstrip().lower()
         if (
             head.startswith(b"<html")
             or head.startswith(b"<!doctype")
@@ -78,7 +156,7 @@ def validate_geodb_file(path: Path, filename: str) -> None:
             or head.startswith(b"{")
         ):
             raise RuntimeError(f"GeoDB {filename} appears to be HTML/text error payload instead of binary database")
-        if filename.lower().endswith((".metadb", ".mmdb")):
+        if lower_name.endswith((".metadb", ".mmdb")):
             tail_len = min(size, 131072)
             f.seek(size - tail_len)
             tail = f.read(tail_len)
@@ -204,9 +282,13 @@ def main() -> int:
         print(f"[fetch-geodb] Downloaded {filename} ({size:,} bytes, sha256={digest[:12]}...) from {used_url}")
         files_meta[filename] = {"size": size, "sha256": digest}
 
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest_path = out_dir / "manifest.json"
-    manifest = {
+    manifest: Dict[str, object] = {
         "schemaVersion": 1,
+        "generatedAtMs": now_ms,
+        "generatedAt": now_iso,
         "files": files_meta,
     }
     manifest_tmp = out_dir / ".manifest.json.tmp"

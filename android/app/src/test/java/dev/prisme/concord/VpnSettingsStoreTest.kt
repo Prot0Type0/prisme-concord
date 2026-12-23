@@ -8,6 +8,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.UUID
 
 class VpnSettingsStoreTest {
 
@@ -53,13 +58,13 @@ class VpnSettingsStoreTest {
     }
 
     @Test
-    fun clampingValidationAndCorruptFileFallback() {
+    fun clampingValidationMixedPortContractAndCorruptFileFallback() {
         val dir = tempFolder.newFolder("settings_clamp")
         val store = VpnSettingsStore(dir)
         val (_, clamped) = store.updateSettings(
             JSONObject()
                 .put("mtu", 99999)
-                .put("mixedPort", 70000)
+                .put("mixedPort", 65535)
                 .put("testTimeoutMs", 100)
                 .put("testConcurrency", 999)
                 .put("tunDns", "not-an-ip")
@@ -74,10 +79,42 @@ class VpnSettingsStoreTest {
         assertEquals("blacklist", clamped.bypassMode)
         assertEquals("info", clamped.logLevel)
 
-        // Setting mixedPort to 0 or negative resets to inherit mode (0).
-        val (_, inherited) = store.updateSettings(JSONObject().put("mixedPort", -5))
+        // Boundary 1024 and inherit 0 are valid per Web/Android contract (0 or 1024..65535).
+        val (_, port1024) = store.updateSettings(JSONObject().put("mixedPort", 1024))
+        assertEquals(1024, port1024.mixedPort)
+        assertEquals(1024, port1024.toCorePatchJson().getInt("mixedPort"))
+
+        val (_, inherited) = store.updateSettings(JSONObject().put("mixedPort", 0))
         assertEquals(0, inherited.mixedPort)
         assertFalse(inherited.toCorePatchJson().has("mixedPort"))
+
+        // Privileged ports (1..1023), negative ports, and >65535 ports must throw IllegalArgumentException!
+        store.updateSettings(JSONObject().put("mixedPort", 7890))
+        for (badPort in listOf(1, 53, 80, 443, 1023, -1, -5, 65536, 70000)) {
+            val err = runCatching {
+                store.updateSettings(JSONObject().put("mixedPort", badPort))
+            }.exceptionOrNull()
+            assertTrue(
+                "mixedPort=$badPort must be rejected with IllegalArgumentException, got $err",
+                err is IllegalArgumentException,
+            )
+            assertEquals("Failed mixedPort update must keep prior persisted port", 7890, store.getSettings().mixedPort)
+        }
+
+        // Lenient disk load of legacy/hand-edited vpn_settings.json with privileged port or invalid testUrl
+        // falls back gracefully without crashing startup.
+        File(dir, "vpn_settings.json").writeText(
+            JSONObject()
+                .put("mtu", 1400)
+                .put("mixedPort", 80)
+                .put("testUrl", "http://127.0.0.1:7890/")
+                .toString(),
+            Charsets.UTF_8,
+        )
+        val lenientLoaded = VpnSettingsStore(dir).getSettings()
+        assertEquals(1400, lenientLoaded.mtu)
+        assertEquals(0, lenientLoaded.mixedPort)
+        assertEquals("https://www.gstatic.com/generate_204", lenientLoaded.testUrl)
 
         // Corrupt JSON recovers safely to defaults.
         File(dir, "vpn_settings.json").writeText("{corrupt json!!!", Charsets.UTF_8)
@@ -205,12 +242,29 @@ class VpnSettingsStoreTest {
         val persistedText = File(settingsDir, "vpn_settings.json").readText(Charsets.UTF_8)
         assertFalse("AI API key must NEVER appear in vpn_settings.json", persistedText.contains(dummyApiKey))
         assertFalse("Settings JSON export must NEVER contain AI API key", store.getSettingsJson().toString().contains(dummyApiKey))
-        assertTrue(File(secretDir, "ai_companion_key.secret").isFile)
+        val secretFile = File(secretDir, "ai_companion_key.secret")
+        assertTrue(secretFile.isFile)
+
+        // On POSIX CI/Linux filesystems, verify 0600 permissions on secret file
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            val perms = Files.getPosixFilePermissions(secretFile.toPath())
+            assertEquals("rw-------", PosixFilePermissions.toString(perms))
+        }
+
+        // Verify zero orphan .tmp files in either settingsDir or secretDir
+        assertTrue(settingsDir.listFiles { f -> f.name.endsWith(".tmp") }.isNullOrEmpty())
+        assertTrue(secretDir.listFiles { f -> f.name.endsWith(".tmp") }.isNullOrEmpty())
+
+        // Overwriting an existing secret replaces atomically without leaving .tmp remnants
+        val rotatedKey = "AIza" + "SyRotatedUnitTestSecret1111111"
+        assertTrue(store.setAiApiKey(rotatedKey))
+        assertEquals(rotatedKey, store.readAiApiKey())
+        assertTrue(secretDir.listFiles { f -> f.name.endsWith(".tmp") }.isNullOrEmpty())
 
         // Clearing key removes secret file cleanly
         assertFalse(store.setAiApiKey(""))
         assertFalse(store.hasAiApiKey())
-        assertFalse(File(secretDir, "ai_companion_key.secret").exists())
+        assertFalse(secretFile.exists())
 
         // SSRF metadata baseUrl must be rejected on updateSettings
         var rejectedSsrf = false
@@ -250,15 +304,21 @@ class VpnSettingsStoreTest {
         assertEquals(32, reloaded.testConcurrency)
         assertFalse(reloaded.toCoreOptionsJson().has("testUrl"))
 
-        // Invalid non-empty URL does not clobber existing testUrl; valid HTTP(S) URL updates cleanly
-        val (_, afterInvalid) = store.updateSettings(JSONObject().put("testUrl", "ftp://bad.example.com"))
-        assertEquals("", afterInvalid.testUrl)
+        // Invalid non-empty URL throws IllegalArgumentException without clobbering existing testUrl;
+        // valid public HTTP(S) URL updates cleanly.
+        val badSchemeErr = runCatching {
+            store.updateSettings(JSONObject().put("testUrl", "ftp://bad.example.com"))
+        }.exceptionOrNull()
+        assertTrue("Invalid scheme testUrl must throw IllegalArgumentException", badSchemeErr is IllegalArgumentException)
+        assertEquals("", store.getSettings().testUrl)
 
         val (_, cmfaHttp) = store.updateSettings(JSONObject().put("testUrl", "http://www.gstatic.com/generate_204"))
         assertEquals("http://www.gstatic.com/generate_204", cmfaHttp.testUrl)
         assertEquals("http://www.gstatic.com/generate_204", cmfaHttp.toCoreOptionsJson().getString("testUrl"))
 
-        // Clamping above 32 stays capped at 32
+        // Clamping boundaries [1, 32]
+        val (_, clampedLow) = store.updateSettings(JSONObject().put("testConcurrency", 0))
+        assertEquals(1, clampedLow.testConcurrency)
         val (_, clampedHigh) = store.updateSettings(JSONObject().put("testConcurrency", 64))
         assertEquals(32, clampedHigh.testConcurrency)
     }
@@ -294,8 +354,8 @@ class VpnSettingsStoreTest {
         assertEquals("", reloaded.aiBaseUrl)
         assertEquals("", reloaded.aiModel)
 
-        // tunDns must reject unspecified, loopback, multicast, broadcast, and TUN self IP.
-        for (badDns in listOf("0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "172.19.0.1")) {
+        // tunDns must reject unspecified, loopback, multicast, broadcast, malformed 999.x, and TUN self IP.
+        for (badDns in listOf("0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "172.19.0.1", "999.999.999.999")) {
             val (_, next) = store.updateSettings(JSONObject().put("tunDns", badDns))
             assertEquals("Invalid tunDns $badDns must fall back to default", "172.19.0.2", next.tunDns)
         }
@@ -312,18 +372,75 @@ class VpnSettingsStoreTest {
         assertEquals("deepseek", toDeepSeek.aiProvider)
         assertEquals("", toDeepSeek.aiModel)
 
-        // testUrl must reject SSRF / loopback / metadata / Fake-IP / userinfo / whitespace URLs.
+        // testUrl must reject SSRF / loopback / CGNAT / shortened IPv4 / IPv6 %25 Zone ID / special IPv6 /
+        // metadata / Fake-IP / userinfo / whitespace URLs with explicit IllegalArgumentException!
         val baselineUrl = store.getSettings().testUrl
         for (badTestUrl in listOf(
             "http://169.254.169.254/latest/meta-data",
             "http://127.0.0.1:7890/",
+            "http://127.1:7890/",
+            "http://100.64.0.1/generate_204",
+            "http://[::1]:7890/",
+            "http://[::1%250]:7890/",
+            "http://[2001:db8::1]/generate_204",
+            "http://[2001:2::1]/generate_204",
+            "http://[2001:0::1]/generate_204",
+            "http://999.999.999.999/generate_204",
             "http://198.18.0.1/generate_204",
             "https://user:pass@www.gstatic.com/generate_204",
+            "https://@www.gstatic.com/generate_204",
             "https://www.gstatic.com/generate_204\r\nX-Injected: 1",
             "https://box.tail123.ts.net/generate_204",
+            "http://router.local/generate_204",
         )) {
-            val (_, next) = store.updateSettings(JSONObject().put("testUrl", badTestUrl))
-            assertEquals("Unsafe testUrl $badTestUrl must be rejected", baselineUrl, next.testUrl)
+            val err = runCatching {
+                store.updateSettings(JSONObject().put("testUrl", badTestUrl))
+            }.exceptionOrNull()
+            assertTrue(
+                "Unsafe testUrl $badTestUrl must throw IllegalArgumentException, got $err",
+                err is IllegalArgumentException,
+            )
+            assertEquals("Unsafe testUrl $badTestUrl must not overwrite persisted testUrl", baselineUrl, store.getSettings().testUrl)
         }
+    }
+
+    @Test
+    fun androidStrict0600PermissionFailurePropagatesWithoutSwallowingOrExposingPlaintext() {
+        val settingsDir = tempFolder.newFolder("strict_perm_settings")
+        val secretDir = tempFolder.newFolder("strict_perm_secrets")
+
+        // Verify Android POSIX 0600 path never swallows Os.chmod / Os.open failure and cleans up tmp file.
+        val tmp = File(secretDir, ".ai_companion_key.secret.${UUID.randomUUID()}.tmp")
+        val target = File(secretDir, "ai_companion_key.secret")
+        if (!VpnSettingsStore.DefaultSecretFileWriter.isAndroidRuntime()) {
+            val err = runCatching {
+                VpnSettingsStore.DefaultSecretFileWriter.writeAndroidPosix0600(
+                    secretDir = secretDir,
+                    tmp = tmp,
+                    targetFile = target,
+                    secretBytes = ("sk-" + "should-never-persist-unprotected").toByteArray(Charsets.UTF_8),
+                    label = "AI API key",
+                )
+            }.exceptionOrNull()
+            assertTrue("Android POSIX writer failure must throw IOException", err is IOException)
+            assertFalse("Failed secret write must not leave tmp file", tmp.exists())
+            assertFalse("Failed secret write must not write unprotected target file", target.exists())
+        }
+
+        // Verify VpnSettingsStore surfaces writer SecurityException / IOException directly to caller.
+        val failingWriter = object : VpnSettingsStore.SecretFileWriter {
+            override fun writePrivateSecretAtomic(
+                secretDir: File,
+                targetFile: File,
+                secretBytes: ByteArray,
+                label: String,
+            ) {
+                throw IOException("Simulated 0600 chmod failure for $label")
+            }
+        }
+        val failingStore = VpnSettingsStore(settingsDir, secretDir, failingWriter)
+        val keyErr = runCatching { failingStore.setAiApiKey("sk-unit-test-123456789") }.exceptionOrNull()
+        assertTrue(keyErr is IOException)
+        assertFalse(failingStore.hasAiApiKey())
     }
 }

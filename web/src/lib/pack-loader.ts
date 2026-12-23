@@ -11,11 +11,41 @@ import type {
 } from './types'
 
 export const MAX_PACK_FILES = 160
+export const MAX_RAW_ZIP_ENTRIES = 600
 export const MAX_TOTAL_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 export const MAX_SINGLE_FILE_BYTES = 16 * 1024 * 1024
 export const MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 const PACK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 const ALLOWED_EXT = /\.(json|webp|png|jpg|jpeg|avif|svg)$/i
+
+function isIgnoredArchiveMetadata(safePath: string): boolean {
+  const segments = safePath.split('/')
+  if (segments.some((seg) => seg === '__MACOSX')) return true
+  const leaf = segments[segments.length - 1] ?? ''
+  return leaf === '.DS_Store' || leaf.startsWith('._')
+}
+
+function unwrapSingleTopLevelFolder(files: Map<string, Uint8Array>): Map<string, Uint8Array> {
+  if (files.has('pack.json') || files.size === 0) return files
+  let commonRoot: string | null = null
+  for (const key of files.keys()) {
+    const slashIdx = key.indexOf('/')
+    if (slashIdx <= 0) return files
+    const root = key.slice(0, slashIdx)
+    if (commonRoot === null) {
+      commonRoot = root
+    } else if (commonRoot !== root) {
+      return files
+    }
+  }
+  if (!commonRoot || !files.has(`${commonRoot}/pack.json`)) return files
+  const prefix = `${commonRoot}/`
+  const unwrapped = new Map<string, Uint8Array>()
+  for (const [key, bytes] of files.entries()) {
+    unwrapped.set(key.slice(prefix.length), bytes)
+  }
+  return unwrapped
+}
 
 export function sanitizeZipRelativePath(rawPath: string): string | null {
   const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '')
@@ -278,23 +308,33 @@ export function extractPackZipBytes(
   const maxManifestBytes = limits?.maxManifestBytes ?? MAX_MANIFEST_BYTES
 
   const safeMap = new Map<string, Uint8Array>()
+  let rawEntryCount = 0
   let fileCount = 0
   let actualTotalBytes = 0
   let abortError: Error | null = null
 
   const unzipper = new Unzip((entry) => {
     if (abortError) return
-    if (entry.name.endsWith('/')) return
-
-    fileCount += 1
-    if (fileCount > maxFiles) {
-      abortError = new Error(`Pack archive has too many files (> ${maxFiles}).`)
+    rawEntryCount += 1
+    if (rawEntryCount > MAX_RAW_ZIP_ENTRIES) {
+      abortError = new Error(`Pack archive exceeds ${MAX_RAW_ZIP_ENTRIES} raw entries.`)
       return
     }
+    if (entry.name.endsWith('/')) return
 
     const safePath = sanitizeZipRelativePath(entry.name)
     if (!safePath) {
       abortError = new Error(`Unsafe archive entry rejected (Zip-Slip guard): ${entry.name}`)
+      return
+    }
+
+    if (isIgnoredArchiveMetadata(safePath)) {
+      return
+    }
+
+    fileCount += 1
+    if (fileCount > maxFiles) {
+      abortError = new Error(`Pack archive has too many files (> ${maxFiles}).`)
       return
     }
 
@@ -360,7 +400,7 @@ export function extractPackZipBytes(
     throw abortError
   }
 
-  return safeMap
+  return unwrapSingleTopLevelFolder(safeMap)
 }
 
 export function parsePackZipBytes(
@@ -459,6 +499,17 @@ export async function parseBrowserPackZip(file: File): Promise<InstalledPack> {
   }
   const buffer = new Uint8Array(await file.arrayBuffer())
   return parsePackZipBytes(buffer)
+}
+
+export function packHasCompanionVisual(pack: InstalledPack | null): boolean {
+  const companion = pack?.manifest.companion
+  return Boolean(
+    pack &&
+      (pack.live2dRig ||
+        companion?.live2dManifest ||
+        companion?.fallbackSprite ||
+        (companion?.moodSprites && Object.values(companion.moodSprites).some(Boolean)))
+  )
 }
 
 export function revokePackAssets(pack: InstalledPack): void {

@@ -1,5 +1,6 @@
 import type { InputHTMLAttributes, ReactNode } from 'react'
 import { X } from 'lucide-react'
+import { useOptionalI18n } from '@/lib/i18n'
 
 interface GlassFieldProps
   extends Omit<InputHTMLAttributes<HTMLInputElement>, 'size' | 'onChange' | 'value'> {
@@ -8,6 +9,7 @@ interface GlassFieldProps
   onValueChange: (value: string) => void
   start?: ReactNode
   clearable?: boolean
+  clearLabel?: string
   containerClassName?: string
 }
 
@@ -22,13 +24,16 @@ export function GlassField({
   onValueChange,
   start,
   clearable = false,
+  clearLabel,
   className = '',
   containerClassName = '',
   disabled = false,
   type = 'text',
   ...rest
 }: GlassFieldProps) {
+  const i18n = useOptionalI18n()
   const heightClass = size === 'lg' ? 'min-h-[46px] px-3.5' : 'min-h-[44px] px-3'
+  const resolvedClearLabel = clearLabel ?? i18n?.t('a11y.clear') ?? 'Clear'
 
   return (
     <div
@@ -43,15 +48,17 @@ export function GlassField({
         value={value}
         disabled={disabled}
         onChange={(e) => onValueChange(e.target.value)}
-        className="min-w-0 flex-1 bg-transparent text-[16px] leading-snug text-[var(--prisme-ink)] outline-none placeholder:text-[var(--prisme-ink-subtle)] sm:text-sm"
+        className="min-w-0 flex-1 text-ellipsis bg-transparent text-[16px] leading-snug text-[var(--prisme-ink)] outline-none placeholder:truncate placeholder:text-[var(--prisme-ink-subtle)] sm:text-sm"
         {...rest}
       />
       {clearable && value.length > 0 && !disabled && (
         <button
           type="button"
-          aria-label="Clear"
+          aria-label={resolvedClearLabel}
+          onMouseDown={(e) => e.preventDefault()}
+          onPointerDown={(e) => e.preventDefault()}
           onClick={() => onValueChange('')}
-          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.1]"
+          className="-mr-1 inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.06] active:scale-[0.97] dark:hover:bg-white/[0.1]"
         >
           <X className="size-3.5" />
         </button>

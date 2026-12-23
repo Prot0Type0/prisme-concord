@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Android Quick Settings tile for one-tap VPN toggle and live status reflection.
@@ -22,6 +23,13 @@ class PrismeTileService : TileService() {
 
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var collectorJob: Job? = null
+    private var tileClickInFlight: Boolean = false
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        renderTile(PrismeVpnService.stateFlow.value)
+        requestSync(applicationContext)
+    }
 
     override fun onStartListening() {
         super.onStartListening()
@@ -63,16 +71,36 @@ class PrismeTileService : TileService() {
                 // Ignore repeated clicks while tearing down
             }
             VpnState.OFF, VpnState.ERROR -> {
-                val prepareIntent = VpnService.prepare(applicationContext)
-                val hasActiveProfile = (applicationContext as PrismeApp).profileStore.getActiveProfile() != null
-                if (prepareIntent == null && hasActiveProfile) {
-                    runCatching {
-                        PrismeVpnService.requestStart(applicationContext)
-                    }.onFailure {
-                        openMainActivityForStart(autoStart = true)
+                if (tileClickInFlight) return
+                tileClickInFlight = true
+                tileScope.launch {
+                    try {
+                        val hasActiveProfile = withContext(Dispatchers.IO) {
+                            runCatching {
+                                (applicationContext as PrismeApp).profileStore.getActiveProfile() != null
+                            }.getOrDefault(false)
+                        }
+                        val stateNow = PrismeVpnService.stateFlow.value.state
+                        if (stateNow != VpnState.OFF && stateNow != VpnState.ERROR) {
+                            return@launch
+                        }
+                        if (!hasActiveProfile) {
+                            openMainActivity(autoStart = false, openTab = "profiles")
+                            return@launch
+                        }
+                        val prepareIntent = VpnService.prepare(applicationContext)
+                        if (prepareIntent == null) {
+                            runCatching {
+                                PrismeVpnService.requestStart(applicationContext)
+                            }.onFailure {
+                                openMainActivity(autoStart = true, openTab = null)
+                            }
+                        } else {
+                            openMainActivity(autoStart = true, openTab = null)
+                        }
+                    } finally {
+                        tileClickInFlight = false
                     }
-                } else {
-                    openMainActivityForStart(autoStart = hasActiveProfile)
                 }
             }
         }
@@ -103,24 +131,32 @@ class PrismeTileService : TileService() {
             VpnState.OFF, VpnState.ERROR -> {
                 tile.state = Tile.STATE_INACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (snapshot.state == VpnState.ERROR) "Error" else "Off"
+                    tile.subtitle = if (snapshot.state == VpnState.ERROR) {
+                        getString(R.string.qs_tile_status_error)
+                    } else {
+                        getString(R.string.qs_tile_status_off)
+                    }
                 }
             }
         }
         tile.updateTile()
     }
 
-    private fun openMainActivityForStart(autoStart: Boolean) {
+    private fun openMainActivity(autoStart: Boolean, openTab: String?) {
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             if (autoStart) {
                 putExtra(MainActivity.EXTRA_AUTO_START_VPN, true)
             }
+            if (!openTab.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_TAB, openTab)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val requestCode = if (!openTab.isNullOrBlank()) 2002 else 2001
             val pending = PendingIntent.getActivity(
                 this,
-                2001,
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )

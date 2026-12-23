@@ -47,6 +47,8 @@ class PrismeApp : Application() {
             _profileStore = ProfileStore(this)
             _vpnSettingsStore = VpnSettingsStore(this)
             VpnIpcServer.ensureStarted(this)
+            // Re-sync ACTIVE_TILE with real OFF state on :vpn cold start / post-LMK restart.
+            PrismeTileService.requestSync(this)
 
             appScope.launch {
                 val result = ConcordCore.ensureInitialized(applicationContext)

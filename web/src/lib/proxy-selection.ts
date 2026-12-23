@@ -23,7 +23,7 @@ export interface ParsedOutboundIpSummary {
   error: string | null
 }
 
-function getOrderedGroups(proxyGroups: ProxyGroups): GroupInfo[] {
+export function getOrderedProxyGroups(proxyGroups: ProxyGroups): GroupInfo[] {
   const byName = new Map<string, GroupInfo>()
   for (const g of proxyGroups.groups) {
     byName.set(g.name, g)
@@ -46,7 +46,7 @@ function getOrderedGroups(proxyGroups: ProxyGroups): GroupInfo[] {
   return ordered
 }
 
-function hasProxyMembers(group: GroupInfo): boolean {
+export function hasProxyMembers(group: GroupInfo): boolean {
   return Array.isArray(group.all) && group.all.some((m) => m !== 'DIRECT' && m !== 'REJECT')
 }
 
@@ -75,6 +75,51 @@ function pickPrimaryGroup(ordered: GroupInfo[], mode: TunnelMode): GroupInfo | n
 }
 
 /**
+ * Shared default policy-group selector for both Overview and ProxiesView (respecting
+ * `proxyGroups.order`, `!hidden`, `mode`, and `hasProxyMembers`).
+ */
+export function pickDefaultProxyGroup(proxyGroups: ProxyGroups, mode: TunnelMode): GroupInfo | null {
+  return pickPrimaryGroup(getOrderedProxyGroups(proxyGroups), mode)
+}
+
+function isKnownGroupTarget(
+  group: GroupInfo,
+  candidate: string,
+  groupMap: Map<string, GroupInfo>,
+  nodeSet: Set<string>
+): boolean {
+  if (!candidate) return false
+  if (Array.isArray(group.all) && group.all.length > 0) {
+    return group.all.includes(candidate)
+  }
+  return (
+    groupMap.has(candidate) ||
+    nodeSet.has(candidate) ||
+    candidate === 'DIRECT' ||
+    candidate === 'REJECT'
+  )
+}
+
+/**
+ * Reverse-walks a resolved proxy chain (leaf -> intermediate groups -> root group) and returns
+ * the first available numeric delay entry, supporting 3+ level nested groups.
+ */
+export function resolveActiveDelayMs(
+  chain: ReadonlyArray<string>,
+  delays: Readonly<Record<string, number>>
+): number | null {
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const name = chain[i]
+    if (!name) continue
+    const ms = delays[name]
+    if (typeof ms === 'number' && Number.isFinite(ms)) {
+      return ms
+    }
+  }
+  return null
+}
+
+/**
  * Resolves the active primary proxy group, editable `Selector` group, and final leaf node name
  * using `proxyGroups.order`, `hidden` flags, tunnel `mode`, and recursive nested group chasing.
  */
@@ -83,21 +128,17 @@ export function resolvePrimaryProxyView(
   mode: TunnelMode,
   selections: Record<string, string> = {}
 ): PrimaryProxyResolution {
-  const ordered = getOrderedGroups(proxyGroups)
+  const ordered = getOrderedProxyGroups(proxyGroups)
   const groupMap = new Map<string, GroupInfo>(ordered.map((g) => [g.name, g]))
   const nodeSet = new Set<string>(proxyGroups.nodes.map((n) => n.name))
 
   const primaryGroup = pickPrimaryGroup(ordered, mode)
 
   if (mode === 'direct') {
-    const fallbackSelectable =
-      primaryGroup?.type === 'Selector'
-        ? primaryGroup
-        : ordered.find((g) => !g.hidden && g.name !== 'GLOBAL' && g.type === 'Selector') ?? null
     return {
       primaryGroup,
-      selectableGroup: fallbackSelectable,
-      selectableGroupName: fallbackSelectable?.name ?? '',
+      selectableGroup: null,
+      selectableGroupName: '',
       displayNodeName: 'DIRECT',
       probeTarget: 'DIRECT',
       chain: ['DIRECT'],
@@ -122,26 +163,36 @@ export function resolvePrimaryProxyView(
   let cursorGroup: GroupInfo | null = primaryGroup
   let deepestSelector: GroupInfo | null = primaryGroup.type === 'Selector' ? primaryGroup : null
   let resolvedLeaf = ''
+  let cycled = false
 
   while (cursorGroup) {
+    const rawNow = cursorGroup.now?.trim() || ''
+    const validNow = isKnownGroupTarget(cursorGroup, rawNow, groupMap, nodeSet) ? rawNow : ''
+
     const rawSelection = selections[cursorGroup.name]?.trim() || ''
-    const validSelection =
-      rawSelection &&
-      (Array.isArray(cursorGroup.all) && cursorGroup.all.length > 0
-        ? cursorGroup.all.includes(rawSelection)
-        : groupMap.has(rawSelection) ||
-          nodeSet.has(rawSelection) ||
-          rawSelection === 'DIRECT' ||
-          rawSelection === 'REJECT')
-        ? rawSelection
+    const validSelection = isKnownGroupTarget(cursorGroup, rawSelection, groupMap, nodeSet)
+      ? rawSelection
+      : ''
+
+    const hasMembers = Array.isArray(cursorGroup.all) && cursorGroup.all.length > 0
+    const rawEmptyFallback = !hasMembers ? cursorGroup.emptyFallback?.trim() || '' : ''
+    const validEmptyFallback =
+      rawEmptyFallback &&
+      (groupMap.has(rawEmptyFallback) ||
+        nodeSet.has(rawEmptyFallback) ||
+        rawEmptyFallback === 'DIRECT' ||
+        rawEmptyFallback === 'REJECT')
+        ? rawEmptyFallback
         : ''
-    const nextName = (cursorGroup.now && cursorGroup.now.trim()) || validSelection
+
+    const nextName = validNow || validSelection || validEmptyFallback
     if (!nextName) {
       resolvedLeaf = cursorGroup.name
       break
     }
     chain.push(nextName)
     if (visited.has(nextName)) {
+      cycled = true
       resolvedLeaf = nextName
       break
     }
@@ -160,11 +211,17 @@ export function resolvePrimaryProxyView(
     break
   }
 
-  const displayNodeName = resolvedLeaf || primaryGroup.now || primaryGroup.name || 'DIRECT'
-  const knownTarget =
-    displayNodeName === 'DIRECT' ||
-    nodeSet.has(displayNodeName) ||
-    groupMap.has(displayNodeName)
+  const primaryValidNow =
+    primaryGroup.now?.trim() &&
+    isKnownGroupTarget(primaryGroup, primaryGroup.now.trim(), groupMap, nodeSet)
+      ? primaryGroup.now.trim()
+      : ''
+  const displayNodeName = resolvedLeaf || primaryValidNow || primaryGroup.name || 'DIRECT'
+  const knownTarget = cycled
+    ? ''
+    : displayNodeName === 'DIRECT' ||
+        nodeSet.has(displayNodeName) ||
+        groupMap.has(displayNodeName)
       ? displayNodeName
       : groupMap.has(primaryGroup.name)
         ? primaryGroup.name

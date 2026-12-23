@@ -1,12 +1,14 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import {
   Activity,
   Check,
   CheckCircle2,
   ChevronRight,
+  Compass,
   Cpu,
   Database,
   Eye,
+  FolderPlus,
   Globe,
   Globe2,
   GripHorizontal,
@@ -14,16 +16,15 @@ import {
   Loader2,
   Network,
   Power,
-  Radio,
   RefreshCw,
   RotateCcw,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react'
-import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassDialog,
@@ -37,7 +38,8 @@ import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { CompanionStage } from '@/components/CompanionStage'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { TrafficSparkline } from '@/components/TrafficSparkline'
-import { formatBytes, formatDuration, latencyTone } from '@/lib/format'
+import { concordRpc } from '@/lib/concord-rpc'
+import { formatBytes, formatDuration } from '@/lib/format'
 import {
   moveVisibleWidget,
   reorderWidget,
@@ -49,6 +51,7 @@ import {
   type HomeWidgetSize,
 } from '@/lib/home-layout'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { packHasCompanionVisual } from '@/lib/pack-loader'
 import { parseOutboundIpSummary } from '@/lib/proxy-selection'
 import type {
   CoreStats,
@@ -65,6 +68,7 @@ import type {
 
 interface OverviewViewProps {
   vpn: VpnStatus
+  vpnSyncedAtMs?: number
   general: GeneralState
   tunMtu: number
   stats: CoreStats | null
@@ -72,10 +76,12 @@ interface OverviewViewProps {
   processMem: ProcessMemoryInfo | null
   outboundIp: OutboundIpResult | null
   probingIp: boolean
-  traffic: TrafficSample
-  trafficHistory: TrafficSample[]
+  traffic?: TrafficSample
+  trafficHistory?: TrafficSample[]
+  profilesCount?: number
   activeProfileName: string
   activeNodeName: string
+  selectableGroupNow?: string
   activeDelayMs?: number | null
   favoriteNodes?: string[]
   fastestAltNode?: { name: string; delayMs: number } | null
@@ -88,6 +94,8 @@ interface OverviewViewProps {
   probingServices: boolean
   isNative: boolean
   homeLayout: HomeWidgetConfig[]
+  editing?: boolean
+  onEditingChange?: (editing: boolean) => void
   onChangeHomeLayout: (
     next: HomeWidgetConfig[] | ((prev: HomeWidgetConfig[]) => HomeWidgetConfig[]),
     options?: { persist?: boolean }
@@ -101,8 +109,189 @@ interface OverviewViewProps {
   onQuickProbe?: () => void
   onReleaseMemory: () => Promise<void>
   onOpenStudio: () => void
+  onOpenProxies?: () => void
+  onOpenProfiles?: () => void
   onSwitchNode?: (nodeName: string) => void
   onOpenAiChat?: () => void
+}
+
+const ZERO_TRAFFIC: TrafficSample = { up: 0, down: 0, totalUp: 0, totalDown: 0 }
+
+interface TrafficFeedState {
+  current: TrafficSample
+  history: TrafficSample[]
+}
+
+const trafficListeners = new Set<() => void>()
+let trafficUnsub: (() => void) | null = null
+let trafficFeedSnapshot: TrafficFeedState = { current: ZERO_TRAFFIC, history: [] }
+
+function subscribeTrafficFeed(listener: () => void): () => void {
+  trafficListeners.add(listener)
+  if (!trafficUnsub) {
+    trafficUnsub = concordRpc.subscribeTraffic((sample) => {
+      trafficFeedSnapshot = {
+        current: sample,
+        history: [...trafficFeedSnapshot.history.slice(-29), sample],
+      }
+      for (const fn of trafficListeners) fn()
+    })
+  }
+  return () => {
+    trafficListeners.delete(listener)
+    if (trafficListeners.size === 0 && trafficUnsub) {
+      trafficUnsub()
+      trafficUnsub = null
+    }
+  }
+}
+
+function getTrafficFeedSnapshot(): TrafficFeedState {
+  return trafficFeedSnapshot
+}
+
+function noopSubscribe(): () => void {
+  return () => {}
+}
+
+export function useLiveTrafficFeed(enabled: boolean): TrafficFeedState {
+  return useSyncExternalStore(
+    enabled ? subscribeTrafficFeed : noopSubscribe,
+    getTrafficFeedSnapshot,
+    getTrafficFeedSnapshot
+  )
+}
+
+function LiveUptimeText({
+  connected,
+  baseUptimeSec,
+  syncedAtMs,
+  prefix = '',
+  className = '',
+}: {
+  connected: boolean
+  baseUptimeSec: number
+  syncedAtMs: number
+  prefix?: string
+  className?: string
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!connected) return
+    setNowMs(Date.now())
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now())
+    }
+    const timer = window.setInterval(tick, 1000)
+    const onVis = () => {
+      if (!document.hidden) setNowMs(Date.now())
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [connected, baseUptimeSec, syncedAtMs])
+
+  if (!connected) return null
+  const totalSec = Math.max(0, baseUptimeSec + Math.floor(Math.max(0, nowMs - syncedAtMs) / 1000))
+  const cleanPrefix = prefix.trim()
+  if (cleanPrefix) {
+    return (
+      <span className={`inline-flex items-center gap-1.5 tabular-nums ${className}`}>
+        <span aria-hidden="true">{cleanPrefix}</span>
+        <span>{formatDuration(totalSec)}</span>
+      </span>
+    )
+  }
+  return <span className={`tabular-nums ${className}`}>{formatDuration(totalSec)}</span>
+}
+
+function useIsWideViewport(): boolean {
+  const [wide, setWide] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 720px)')
+    const sync = () => setWide(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
+  return wide
+}
+
+function LiveThroughputSlot({
+  accentHex,
+  compact,
+  embedded,
+  active = true,
+  fallbackTraffic,
+  fallbackHistory,
+}: {
+  accentHex: string
+  compact?: boolean
+  embedded?: boolean
+  active?: boolean
+  fallbackTraffic?: TrafficSample
+  fallbackHistory?: TrafficSample[]
+}) {
+  const useExternal = fallbackTraffic !== undefined && fallbackHistory !== undefined
+  const live = useLiveTrafficFeed(active && !useExternal)
+  return (
+    <TrafficSparkline
+      history={useExternal ? fallbackHistory : live.history}
+      current={useExternal ? fallbackTraffic : live.current}
+      accentHex={accentHex}
+      compact={compact}
+      embedded={embedded}
+    />
+  )
+}
+
+function LiveCompanionStageSlot({
+  fallbackTraffic,
+  ...stageProps
+}: Omit<Parameters<typeof CompanionStage>[0], 'traffic'> & { fallbackTraffic?: TrafficSample }) {
+  const useExternal = fallbackTraffic !== undefined
+  const live = useLiveTrafficFeed(!useExternal)
+  return <CompanionStage {...stageProps} traffic={useExternal ? fallbackTraffic : live.current} />
+}
+
+function formatProbeStatusLabel(status: string, t: (key: MessageKey) => string): string {
+  switch (status) {
+    case 'available':
+      return t('status.available')
+    case 'blocked':
+      return t('status.blocked')
+    case 'restricted':
+      return t('status.restricted')
+    case 'unsupported-region':
+    case 'unsupported_region':
+    case 'unsupportedRegion':
+      return t('status.unsupportedRegion')
+    case 'error':
+      return t('status.error')
+    case 'pending':
+      return t('overview.probePending')
+    default:
+      return status
+  }
+}
+
+function heroLatencyClass(ms: number): string {
+  if (ms < 0) {
+    return 'rounded-full bg-rose-500/14 px-2 py-0.5 text-rose-700 dark:text-rose-300'
+  }
+  if (ms < 85) return 'text-emerald-700 dark:text-emerald-300'
+  if (ms < 180) return 'text-amber-700 dark:text-amber-300'
+  return 'text-rose-700 dark:text-rose-300'
 }
 
 const VPN_STATE_STYLE: Record<VpnStatus['state'], { dot: string; tone: string }> = {
@@ -154,8 +343,9 @@ function formatServiceName(raw: string): string {
 
 const parseIpSummary = parseOutboundIpSummary
 
-export function OverviewView({
+export const OverviewView = memo(function OverviewView({
   vpn,
+  vpnSyncedAtMs,
   general,
   tunMtu,
   stats,
@@ -165,8 +355,10 @@ export function OverviewView({
   probingIp,
   traffic,
   trafficHistory,
+  profilesCount,
   activeProfileName,
   activeNodeName,
+  selectableGroupNow,
   activeDelayMs,
   favoriteNodes,
   fastestAltNode,
@@ -174,10 +366,12 @@ export function OverviewView({
   activePack,
   accentHex,
   isDark,
+  prefs,
   services,
   probingServices,
-  isNative,
   homeLayout,
+  editing: controlledEditing,
+  onEditingChange,
   onChangeHomeLayout,
   onCommitHomeLayout,
   onResetHomeLayout,
@@ -188,12 +382,27 @@ export function OverviewView({
   onQuickProbe,
   onReleaseMemory,
   onOpenStudio,
+  onOpenProxies,
+  onOpenProfiles,
   onSwitchNode,
   onOpenAiChat,
 }: OverviewViewProps) {
   const { t } = useI18n()
-  const [editing, setEditing] = useState(false)
+  const [internalEditing, setInternalEditing] = useState(false)
+  const editing = controlledEditing !== undefined ? controlledEditing : internalEditing
+  const setEditing = (next: boolean) => {
+    if (controlledEditing === undefined) setInternalEditing(next)
+    onEditingChange?.(next)
+  }
   const [probeDialogOpen, setProbeDialogOpen] = useState(false)
+  const fallbackAnchorRef = useRef<number>(Date.now())
+  const lastUptimeSyncKeyRef = useRef<string>(`${vpn.state}:${vpn.uptimeSec}`)
+  const currentUptimeKey = `${vpn.state}:${vpn.uptimeSec}`
+  if (lastUptimeSyncKeyRef.current !== currentUptimeKey) {
+    lastUptimeSyncKeyRef.current = currentUptimeKey
+    fallbackAnchorRef.current = Date.now()
+  }
+  const effectiveSyncedAtMs = vpnSyncedAtMs ?? fallbackAnchorRef.current
   const gridRef = useRef<HTMLDivElement | null>(null)
   const cardRefs = useRef<Map<HomeWidgetId, HTMLDivElement>>(new Map())
 
@@ -293,8 +502,40 @@ export function OverviewView({
   const vpnPssBytes = processMem?.vpnProcess ? processMem.vpnProcess.totalPssKb * 1024 : rssBytes
   const uiPssBytes = processMem?.uiProcess ? processMem.uiProcess.totalPssKb * 1024 : 0
 
+  const isWideViewport = useIsWideViewport()
   const visibleWidgets = homeLayout.filter((w) => w.visible)
   const hiddenWidgets = homeLayout.filter((w) => !w.visible)
+  const vpnWidget = visibleWidgets.find((w) => w.id === 'vpn')
+  const embedThroughputInHero = Boolean(
+    !editing &&
+      vpnWidget?.size === 'full' &&
+      visibleWidgets.some((w) => w.id === 'throughput')
+  )
+  const promotedWideHalfIds = useMemo(() => {
+    const promoted = new Set<HomeWidgetId>()
+    if (!embedThroughputInHero) return promoted
+    let run: HomeWidgetId[] = []
+    const flush = () => {
+      if (run.length % 2 === 1) {
+        promoted.add(run[run.length - 1])
+      }
+      run = []
+    }
+    for (const w of visibleWidgets) {
+      if (w.id === 'throughput') continue
+      const size = resizeState?.id === w.id ? resizeState.previewSize : w.size
+      if (size === 'half') {
+        run.push(w.id)
+      } else {
+        flush()
+      }
+    }
+    flush()
+    return promoted
+  }, [embedThroughputInHero, visibleWidgets, resizeState])
+  const needsProfile =
+    !activeProfileName && (profilesCount ?? 1) === 0 && !isConnected && !isBusy
+  const hasPackVisual = packHasCompanionVisual(activePack)
   const layoutSignature = visibleWidgets
     .map((w) => `${w.id}:${resizeState?.id === w.id ? resizeState.previewSize : w.size}`)
     .join('|')
@@ -1045,7 +1286,7 @@ export function OverviewView({
     </div>
   )
 
-  const renderWidgetBody = (widget: HomeWidgetConfig): ReactNode => {
+  const renderWidgetBody = (widget: HomeWidgetConfig, promotedAtWide = false): ReactNode => {
     const isHalf = widget.size === 'half'
     const isDraggingThis = draggingId === widget.id
     const isResizingThis = resizeState?.id === widget.id
@@ -1065,6 +1306,18 @@ export function OverviewView({
         ? t('vpn.disconnect').replace(/\s*VPN\s*$/i, '').replace(/^VPN\s*を/i, '')
         : t('vpn.connect').replace(/\s*VPN\s*$/i, '').replace(/^VPN\s*に/i, '')
 
+      const heroTitleText = needsProfile ? t('vpn.noProfile') : activeNodeName
+      const hasHeroDelay =
+        !needsProfile && typeof activeDelayMs === 'number' && activeDelayMs !== 0
+      const heroDelayLabel =
+        activeDelayMs === -1
+          ? t('proxies.timeout')
+          : typeof activeDelayMs === 'number' && activeDelayMs < 0
+            ? t('proxies.error')
+            : typeof activeDelayMs === 'number'
+              ? `${activeDelayMs}ms`
+              : ''
+
       return (
         <section
           style={{
@@ -1073,7 +1326,7 @@ export function OverviewView({
               ? `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 16%, transparent), transparent 64%)`
               : `radial-gradient(95% 80% at 12% 0%, color-mix(in srgb, ${accentHex} 14%, transparent), transparent 64%)`,
           }}
-          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[22px] p-3.5' : 'gap-4 rounded-[28px] p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[var(--r-panel)] p-3.5' : 'gap-4 rounded-[var(--r-panel)] p-5'} ${editBottomPad}`}
         >
           {renderEditChrome(widget)}
 
@@ -1084,33 +1337,69 @@ export function OverviewView({
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between gap-1.5">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={`inline-block size-2 shrink-0 rounded-full ${style.dot}`} />
+                    <span
+                      data-glass-skip=""
+                      className={`inline-block size-2 shrink-0 rounded-full ${style.dot}`}
+                    />
                     <span className={`truncate text-[11px] font-semibold uppercase ${style.tone}`}>
                       {t(`vpn.state.${vpn.state}` as MessageKey)}
                     </span>
                   </div>
-                  {isConnected && (
-                    <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
-                      {formatDuration(vpn.uptimeSec)}
-                    </span>
-                  )}
+                  <LiveUptimeText
+                    connected={isConnected}
+                    baseUptimeSec={vpn.uptimeSec}
+                    syncedAtMs={effectiveSyncedAtMs}
+                    className="shrink-0 text-[10px] text-[var(--prisme-ink-muted)]"
+                  />
                 </div>
 
-                <h1 className="truncate text-sm font-semibold tracking-tight">
-                  {activeProfileName || t('vpn.noProfile')}
-                </h1>
+                <button
+                  type="button"
+                  data-overview-hero-exit=""
+                  onClick={() => (needsProfile ? onOpenProfiles?.() : onOpenProxies?.())}
+                  className="group flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-[var(--r-inset)] text-left transition-transform duration-150 active:scale-[0.97]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <h1
+                      title={heroTitleText}
+                      className="truncate text-base leading-tight font-semibold tracking-tight"
+                    >
+                      {heroTitleText}
+                    </h1>
+                    <p className="mt-0.5 truncate text-[11px] text-[var(--prisme-ink-muted)]">
+                      {activeProfileName || t('vpn.noProfile')}
+                    </p>
+                  </div>
+                  <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                </button>
 
                 <div className="pt-0.5">
-                  {isNative ? (
+                  {needsProfile ? (
                     <GlassButton
                       size="sm"
                       material="tinted"
+                      data-overview-add-profile-cta=""
+                      className="w-full bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                      onClick={() => onOpenProfiles?.()}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <FolderPlus className="size-3.5" />
+                        <span className="truncate">{t('overview.addProfileToStart')}</span>
+                      </span>
+                    </GlassButton>
+                  ) : (
+                    <GlassButton
+                      size="sm"
+                      material={isBusy ? 'clear' : 'tinted'}
                       disabled={isBusy}
-                      className={
-                        isConnected
-                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                      }
+                      data-overview-vpn-cta={vpn.state}
+                      className={`w-full ${
+                        isBusy
+                          ? ''
+                          : isConnected
+                            ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                            : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                      }`}
                       onClick={() => void onToggleVpn()}
                     >
                       <span className="inline-flex items-center gap-1.5">
@@ -1128,35 +1417,6 @@ export function OverviewView({
                         </span>
                       </span>
                     </GlassButton>
-                  ) : (
-                    <GlassActionButton
-                      size="sm"
-                      material="tinted"
-                      resetKey={vpn.state}
-                      resetAfter={900}
-                      disabled={isBusy}
-                      icon={
-                        isBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Power className="size-3.5" />
-                        )
-                      }
-                      pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
-                      successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
-                      className={
-                        isConnected
-                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                      }
-                      onAction={onToggleVpn}
-                    >
-                      {vpn.state === 'STARTING'
-                        ? t('vpn.starting')
-                        : vpn.state === 'STOPPING'
-                          ? t('vpn.stopping')
-                          : compactActionLabel}
-                    </GlassActionButton>
                   )}
                 </div>
 
@@ -1169,7 +1429,7 @@ export function OverviewView({
                         type="button"
                         aria-pressed={active}
                         onClick={() => void onChangeMode(mode)}
-                        className="min-h-[36px] cursor-pointer truncate rounded-xl border px-1 text-[11px] font-semibold transition-colors"
+                        className="min-h-[36px] cursor-pointer truncate rounded-[var(--r-inset)] border px-1 text-[11px] font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
                         style={
                           active
                             ? {
@@ -1190,140 +1450,161 @@ export function OverviewView({
                 </div>
               </div>
             ) : (
-              <>
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className={`inline-block size-2.5 shrink-0 rounded-full ${style.dot}`} />
+              <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-[1.35fr_1fr] min-[720px]:items-stretch min-[720px]:gap-5">
+                {/* Left Column: Status / Primary Exit Node h1 / Primary CTA / Quiet TUN Meta */}
+                <div className="flex min-w-0 flex-col justify-between gap-3.5">
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        data-glass-skip=""
+                        className={`inline-block size-2.5 shrink-0 rounded-full ${style.dot}`}
+                      />
                       <span className={`text-xs font-semibold tracking-wide uppercase ${style.tone}`}>
                         {t(`vpn.state.${vpn.state}` as MessageKey)}
                       </span>
-                      {isConnected && (
-                        <span className="font-mono text-xs tabular-nums text-[var(--prisme-ink-muted)]">
-                          · {formatDuration(vpn.uptimeSec)}
-                        </span>
-                      )}
+                      <LiveUptimeText
+                        connected={isConnected}
+                        baseUptimeSec={vpn.uptimeSec}
+                        syncedAtMs={effectiveSyncedAtMs}
+                        prefix="·"
+                        className="text-xs text-[var(--prisme-ink-muted)]"
+                      />
                     </div>
 
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-2.5 py-0.5 font-mono text-[11px] font-medium"
-                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    <button
+                      type="button"
+                      data-overview-hero-exit=""
+                      title={heroTitleText}
+                      aria-label={needsProfile ? t('overview.addProfileToStart') : `${heroTitleText}${hasHeroDelay ? ` (${heroDelayLabel})` : ''}`}
+                      onClick={() => (needsProfile ? onOpenProfiles?.() : onOpenProxies?.())}
+                      className="group -mx-1.5 flex min-h-[44px] cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-inset)] px-1.5 py-1 text-left transition-[transform,background-color] duration-150 hover:bg-black/[0.03] active:scale-[0.97] dark:hover:bg-white/[0.05]"
                     >
-                      {isNative ? t('app.core.rustBadge') : t('app.core.demoBadge')}
-                    </span>
-                  </div>
+                      <div className="min-w-0 flex-1">
+                        <h1 className="truncate text-2xl leading-tight font-semibold tracking-tight text-[var(--prisme-ink)]">
+                          {heroTitleText}
+                        </h1>
+                        <p className="mt-0.5 truncate text-xs text-[var(--prisme-ink-muted)]">
+                          {vpn.error ? (
+                            <span className="text-rose-600 dark:text-rose-400">{vpn.error}</span>
+                          ) : (
+                            activeProfileName || t('vpn.noProfile')
+                          )}
+                        </p>
+                      </div>
 
-                  <h1 className="truncate text-xl font-semibold tracking-tight">
-                    {activeProfileName || t('vpn.noProfile')}
-                  </h1>
-                  <p className="text-xs text-[var(--prisme-ink-muted)]">
-                    {vpn.error || t(`vpn.sub.${vpn.state}` as MessageKey)}
-                  </p>
-                </div>
-
-                <div className="bento-subpanel flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs">
-                  <span className="flex items-center gap-1.5 text-[var(--prisme-ink-muted)]">
-                    <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    {t('vpn.activeExit')}
-                  </span>
-                  <span className="max-w-[68%] truncate font-medium">{activeNodeName}</span>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-                  {isNative ? (
-                    <GlassButton
-                      size="lg"
-                      material="tinted"
-                      disabled={isBusy}
-                      className={
-                        isConnected
-                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                      }
-                      onClick={() => void onToggleVpn()}
-                    >
-                      <span className="inline-flex items-center gap-2">
-                        {isBusy ? (
-                          <Loader2 className="size-4 animate-spin" />
-                        ) : (
-                          <Power className="size-4" />
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {hasHeroDelay && typeof activeDelayMs === 'number' && (
+                          <span
+                            data-overview-node-delay=""
+                            className={`text-xs font-semibold tabular-nums ${heroLatencyClass(activeDelayMs)}`}
+                          >
+                            {heroDelayLabel}
+                          </span>
                         )}
-                        <span>
-                          {vpn.state === 'STARTING'
-                            ? t('vpn.starting')
-                            : vpn.state === 'STOPPING'
-                              ? t('vpn.stopping')
-                              : isConnected
-                                ? t('vpn.disconnect')
-                                : t('vpn.connect')}
+                        <ChevronRight className="size-4 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                      </div>
+                    </button>
+                  </div>
+
+                  <div className="pt-0.5">
+                    {needsProfile ? (
+                      <GlassButton
+                        size="lg"
+                        material="tinted"
+                        data-overview-add-profile-cta=""
+                        className="w-full bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] min-[720px]:w-auto min-[720px]:min-w-[200px]"
+                        onClick={() => onOpenProfiles?.()}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <FolderPlus className="size-4" />
+                          <span>{t('overview.addProfileToStart')}</span>
                         </span>
-                      </span>
-                    </GlassButton>
-                  ) : (
-                    <GlassActionButton
-                      size="lg"
-                      material="tinted"
-                      resetKey={vpn.state}
-                      resetAfter={900}
-                      disabled={isBusy}
-                      icon={
-                        isBusy ? (
-                          <Loader2 className="size-4 animate-spin" />
-                        ) : (
-                          <Power className="size-4" />
-                        )
-                      }
-                      pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
-                      successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
-                      className={
-                        isConnected
-                          ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
-                          : 'bg-neutral-900 text-white dark:bg-[#EFE7DA] dark:text-neutral-950'
-                      }
-                      onAction={onToggleVpn}
-                    >
-                      {vpn.state === 'STARTING'
-                        ? t('vpn.starting')
-                        : vpn.state === 'STOPPING'
-                          ? t('vpn.stopping')
-                          : isConnected
-                            ? t('vpn.disconnect')
-                            : t('vpn.connect')}
-                    </GlassActionButton>
-                  )}
+                      </GlassButton>
+                    ) : (
+                      <GlassButton
+                        size="lg"
+                        material={isBusy ? 'clear' : 'tinted'}
+                        disabled={isBusy}
+                        data-overview-vpn-cta={vpn.state}
+                        className={`w-full min-[720px]:w-auto min-[720px]:min-w-[200px] ${
+                          isBusy
+                            ? ''
+                            : isConnected
+                              ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                              : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                        }`}
+                        onClick={() => void onToggleVpn()}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          {isBusy ? (
+                            <Loader2 className="size-4 animate-spin" />
+                          ) : (
+                            <Power className="size-4" />
+                          )}
+                          <span>
+                            {vpn.state === 'STARTING'
+                              ? t('vpn.starting')
+                              : vpn.state === 'STOPPING'
+                                ? t('vpn.stopping')
+                                : isConnected
+                                  ? t('vpn.disconnect')
+                                  : t('vpn.connect')}
+                          </span>
+                        </span>
+                      </GlassButton>
+                    )}
+                  </div>
 
-                  <div className="flex items-center gap-2 text-xs text-[var(--prisme-ink-muted)]">
-                    <Shield className="size-4 shrink-0" style={{ color: accentHex }} />
+                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-subtle)]">
+                    <Shield className="size-3.5 shrink-0" style={{ color: accentHex }} />
                     <span>
-                      TUN <strong className="font-semibold text-[var(--prisme-ink)]">{tunMtu}</strong> MTU
+                      TUN{' '}
+                      <span className="font-mono font-medium text-[var(--prisme-ink-muted)]">
+                        {tunMtu}
+                      </span>{' '}
+                      MTU
                     </span>
                   </div>
                 </div>
 
-                <div className="flex flex-col gap-2 border-t border-[var(--prisme-border)] pt-3.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-[var(--prisme-ink-muted)]">{t('vpn.routingMode')}</span>
-                    <span className="font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
-                      config.patch · seq #{general.seq}
+                {/* Right Column: Full-Width Routing GlassTabs + Unfolded Live Speed Sparkline */}
+                <div className="flex min-w-0 flex-col gap-3 border-t border-[var(--prisme-border)] pt-3.5 min-[720px]:border-t-0 min-[720px]:border-l min-[720px]:pt-0 min-[720px]:pl-5">
+                  <div className="flex flex-col gap-2">
+                    <span className="text-xs font-medium text-[var(--prisme-ink-muted)]">
+                      {t('vpn.routingMode')}
                     </span>
+                    <div className="w-full">
+                      <GlassTabs<TunnelMode>
+                        aria-label={t('vpn.routingMode')}
+                        size="lg"
+                        className="flex w-full [&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-2.5 sm:[&>button]:px-4 [&>[role='radio']]:min-w-0 [&>[role='radio']]:flex-1"
+                        value={general.mode}
+                        onValueChange={(next) => {
+                          if (next) void onChangeMode(next)
+                        }}
+                        options={[
+                          { value: 'rule', label: t('vpn.mode.rule') },
+                          { value: 'global', label: t('vpn.mode.global') },
+                          { value: 'direct', label: t('vpn.mode.direct') },
+                        ]}
+                      />
+                    </div>
                   </div>
-                  <div className="w-fit max-w-full">
-                    <GlassTabs<TunnelMode>
-                      aria-label={t('vpn.routingMode')}
-                      size="lg"
-                      value={general.mode}
-                      onValueChange={(next) => {
-                        if (next) void onChangeMode(next)
-                      }}
-                      options={[
-                        { value: 'rule', label: t('vpn.mode.rule') },
-                        { value: 'global', label: t('vpn.mode.global') },
-                        { value: 'direct', label: t('vpn.mode.direct') },
-                      ]}
-                    />
-                  </div>
+
+                  {embedThroughputInHero && (
+                    <div className="hidden border-t border-[var(--prisme-border)] pt-3 min-[720px]:block">
+                      <LiveThroughputSlot
+                        accentHex={accentHex}
+                        compact
+                        embedded
+                        active={isWideViewport}
+                        fallbackTraffic={traffic}
+                        fallbackHistory={trafficHistory}
+                      />
+                    </div>
+                  )}
                 </div>
-              </>
+              </div>
             )
           )}
 
@@ -1336,18 +1617,19 @@ export function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'p-5'} ${editBottomPad}`}
         >
           {renderEditChrome(widget)}
           {wrapEditableBody(
             widget.id,
             'flex flex-1 flex-col justify-between',
-            <TrafficSparkline
-              history={trafficHistory}
-              current={traffic}
+            <LiveThroughputSlot
               accentHex={accentHex}
               compact={isHalf}
               embedded
+              active={!embedThroughputInHero || !isWideViewport}
+              fallbackTraffic={traffic}
+              fallbackHistory={trafficHistory}
             />
           )}
           {renderCornerResizeHandle(widget)}
@@ -1360,7 +1642,7 @@ export function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2 rounded-[22px] p-3.5' : 'gap-4 rounded-[26px] p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2 p-3.5' : 'gap-4 p-5'} ${editBottomPad}`}
         >
           {renderEditChrome(widget)}
 
@@ -1368,7 +1650,13 @@ export function OverviewView({
             widget.id,
             `flex flex-1 flex-col justify-between ${isHalf ? 'gap-2' : 'gap-4'}`,
             isHalf ? (
-              <div className="flex h-full flex-col justify-between gap-2">
+              <div
+                className={`flex h-full flex-col justify-between gap-2 ${
+                  promotedAtWide
+                    ? 'min-[720px]:flex-row min-[720px]:items-center min-[720px]:gap-4'
+                    : ''
+                }`}
+              >
                 <button
                   type="button"
                   data-probe-detail-trigger=""
@@ -1376,9 +1664,17 @@ export function OverviewView({
                   onClick={() => {
                     if (!editing) setProbeDialogOpen(true)
                   }}
-                  className="group flex flex-1 cursor-pointer flex-col justify-between gap-2 rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--prisme-accent)]"
+                  className={`group flex flex-1 cursor-pointer flex-col justify-between gap-2 rounded-[var(--r-inset)] text-left transition-transform duration-150 active:scale-[0.97] outline-none focus-visible:ring-2 focus-visible:ring-[var(--prisme-accent)] ${
+                    promotedAtWide
+                      ? 'min-[720px]:flex-row min-[720px]:items-center min-[720px]:gap-3.5'
+                      : ''
+                  }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
+                  <div
+                    className={`flex items-center justify-between gap-1 ${
+                      promotedAtWide ? 'min-[720px]:flex-col min-[720px]:items-start min-[720px]:gap-1' : ''
+                    }`}
+                  >
                     <h2 className="truncate text-xs font-semibold tracking-tight">
                       {t('overview.widget.probe')}
                     </h2>
@@ -1391,7 +1687,11 @@ export function OverviewView({
                     </span>
                   </div>
 
-                  <div className="bento-subpanel flex flex-col gap-0.5 rounded-xl px-2.5 py-2 transition-colors group-hover:border-[var(--prisme-border-strong)]">
+                  <div
+                    className={`bento-subpanel flex flex-col gap-0.5 rounded-[var(--r-inset)] px-2.5 py-2 transition-colors group-hover:border-[var(--prisme-border-strong)] ${
+                      promotedAtWide ? 'min-[720px]:min-w-0 min-[720px]:flex-1' : ''
+                    }`}
+                  >
                     <p className="truncate font-mono text-xs font-semibold">
                       {ipSummary ? ipSummary.ip : '—'}
                     </p>
@@ -1403,23 +1703,27 @@ export function OverviewView({
                     {typeof ipSummary?.delayMs === 'number' && (
                       <p
                         data-probe-cold-latency=""
-                        className="truncate font-mono text-[10px] tabular-nums text-[var(--prisme-ink-subtle)]"
+                        className="truncate text-[10px] tabular-nums text-[var(--prisme-ink-subtle)]"
                       >
                         {t('overview.coldProbeLabel')} · {ipSummary.delayMs}ms
                       </p>
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-1 text-[11px]">
-                    <span className="inline-flex min-w-0 items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
-                      <CheckCircle2 className="size-3.5 shrink-0" />
-                      <span className="truncate tabular-nums">
-                        {probedCount > 0 ? `${unlockedCount}/${displayServices.length}` : '—'}
+                  <div className={`flex items-center gap-1 text-[11px] ${promotedAtWide ? 'min-[720px]:shrink-0' : ''}`}>
+                    {probedCount > 0 ? (
+                      <span className="inline-flex min-w-0 items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="size-3.5 shrink-0" />
+                        <span className="truncate tabular-nums">
+                          {unlockedCount}/{displayServices.length} {t('overview.unlockedShort')}
+                        </span>
                       </span>
-                    </span>
-                    <span className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
-                      {t('overview.unlockedShort')}
-                    </span>
+                    ) : (
+                      <span className="inline-flex min-w-0 items-center gap-1 font-medium text-[var(--prisme-ink-muted)]">
+                        <Globe className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)]" />
+                        <span className="truncate">{t('common.notProbed')}</span>
+                      </span>
+                    )}
                   </div>
                 </button>
 
@@ -1435,7 +1739,11 @@ export function OverviewView({
                       onProbeServices()
                     }
                   }}
-                  className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-2.5 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] disabled:opacity-60 dark:hover:bg-white/[0.08]"
+                  className={`inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-2.5 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:opacity-60 dark:hover:bg-white/[0.08] ${
+                    promotedAtWide
+                      ? 'min-[720px]:w-auto min-[720px]:min-w-[140px] min-[720px]:shrink-0 min-[720px]:px-5'
+                      : ''
+                  }`}
                 >
                   <RefreshCw className={`size-3.5 shrink-0 ${busyProbe ? 'animate-spin' : ''}`} />
                   <span className="truncate">
@@ -1458,7 +1766,7 @@ export function OverviewView({
                         onClick={() => {
                           if (!editing) setProbeDialogOpen(true)
                         }}
-                        className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-[var(--prisme-border)] px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                        className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-[var(--prisme-border)] px-2 py-0.5 text-[11px] font-medium transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                         style={{ color: accentHex }}
                       >
                         <span>{t('overview.detailsHint')}</span>
@@ -1485,10 +1793,10 @@ export function OverviewView({
                   </div>
                 </div>
 
-                <div className="bento-subpanel flex items-center justify-between gap-3 rounded-2xl px-3.5 py-3">
+                <div className="bento-subpanel flex items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-3">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <div
-                      className="grid size-9 shrink-0 place-items-center rounded-xl border border-[var(--prisme-border)]"
+                      className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)]"
                       style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                     >
                       <Globe2 className="size-4" />
@@ -1505,7 +1813,7 @@ export function OverviewView({
                   {ipSummary?.meta && (
                     <span
                       data-probe-cold-latency=""
-                      className="max-w-[52%] truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]"
+                      className="max-w-[52%] truncate text-[11px] tabular-nums text-[var(--prisme-ink-subtle)]"
                     >
                       {[ipSummary.cc, ipSummary.org].filter(Boolean).join(' · ')}
                       {typeof ipSummary.delayMs === 'number'
@@ -1517,14 +1825,17 @@ export function OverviewView({
 
                 <div className="grid max-h-60 grid-cols-2 gap-2 overflow-y-auto pr-0.5 sm:grid-cols-3">
                   {displayServices.map((item) => {
-                    const ok = item.status === 'available'
+                    const ok = item.probed && item.status === 'available'
+                    const pending = !item.probed
                     return (
                       <div
                         key={item.name}
-                        className="bento-subpanel flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5"
+                        className="bento-subpanel flex items-center justify-between gap-2 rounded-[var(--r-tile)] px-3 py-2.5"
                       >
                         <div className="flex min-w-0 items-center gap-2">
-                          {ok ? (
+                          {pending ? (
+                            <Globe className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)]" />
+                          ) : ok ? (
                             <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           ) : (
                             <XCircle className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -1532,13 +1843,14 @@ export function OverviewView({
                           <div className="min-w-0">
                             <p className="truncate text-xs font-medium">{formatServiceName(item.name)}</p>
                             <p className="truncate text-[11px] text-[var(--prisme-ink-muted)]">
-                              {item.region ? `${item.region} · ` : ''}
-                              {item.status}
+                              {pending
+                                ? t('common.notProbed')
+                                : `${item.region ? `${item.region} · ` : ''}${formatProbeStatusLabel(item.status, t)}`}
                             </p>
                           </div>
                         </div>
                         {typeof item.delay === 'number' && item.delay > 0 ? (
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
+                          <span className="shrink-0 text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
                             {item.delay}ms
                           </span>
                         ) : (
@@ -1561,39 +1873,104 @@ export function OverviewView({
       return (
         <section
           style={editOutline}
-          className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'} ${editBottomPad}`}
+          className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'p-3.5' : 'px-4 py-3.5'} ${editBottomPad}`}
         >
           {renderEditChrome(widget)}
           {wrapEditableBody(
             widget.id,
             'flex flex-1 flex-col justify-between',
-            <CompanionStage
-              activePack={activePack}
-              vpnState={vpn.state}
-              accentHex={accentHex}
-              isDark={isDark}
-              traffic={traffic}
-              activeDelayMs={activeDelayMs}
-              activeNodeName={activeNodeName}
-              favoriteNodes={favoriteNodes}
-              fastestAltNode={fastestAltNode}
-              aiEnabled={aiEnabled}
-              compact={isHalf}
-              embedded
-              onOpenStudio={onOpenStudio}
-              onToggleVpn={onToggleVpn}
-              onQuickProbe={() => {
-                if (onQuickProbe) {
-                  onQuickProbe()
-                } else {
-                  onProbeOutboundIp()
-                  onProbeServices()
-                }
-              }}
-              onReleaseMemory={onReleaseMemory}
-              onSwitchNode={onSwitchNode}
-              onOpenAiChat={onOpenAiChat}
-            />
+            hasPackVisual ? (
+              <LiveCompanionStageSlot
+                fallbackTraffic={traffic}
+                activePack={activePack}
+                vpnState={vpn.state}
+                accentHex={accentHex}
+                isDark={isDark}
+                reducedEffects={prefs.reducedEffects}
+                mode={general.mode}
+                selectableGroupNow={selectableGroupNow}
+                activeDelayMs={activeDelayMs}
+                activeNodeName={activeNodeName}
+                favoriteNodes={favoriteNodes}
+                fastestAltNode={fastestAltNode}
+                aiEnabled={aiEnabled}
+                compact={isHalf}
+                embedded
+                onOpenStudio={onOpenStudio}
+                onToggleVpn={onToggleVpn}
+                onQuickProbe={() => {
+                  if (onQuickProbe) {
+                    onQuickProbe()
+                  } else {
+                    onProbeOutboundIp()
+                    onProbeServices()
+                  }
+                }}
+                onReleaseMemory={onReleaseMemory}
+                onSwitchNode={onSwitchNode}
+                onOpenAiChat={onOpenAiChat}
+              />
+            ) : (
+              <div
+                className={`flex gap-2.5 ${
+                  isHalf
+                    ? 'flex-col justify-between'
+                    : 'flex-wrap items-center justify-between'
+                }`}
+              >
+                <div
+                  className={`flex min-w-0 flex-1 items-center gap-2.5 ${
+                    isHalf ? '' : 'min-w-[180px]'
+                  }`}
+                >
+                  <div
+                    className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)]"
+                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                  >
+                    <Compass className="size-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="truncate text-xs font-semibold tracking-tight text-[var(--prisme-ink)]">
+                      {t('overview.widget.companion')}
+                    </h2>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
+                      {t('stage.neutralDesc')}
+                    </p>
+                  </div>
+                </div>
+
+                <div className={`flex shrink-0 items-center gap-1.5 ${isHalf ? 'w-full' : 'ml-auto'}`}>
+                  {aiEnabled && onOpenAiChat && (
+                    <button
+                      type="button"
+                      data-companion-ai-btn=""
+                      aria-label={t('companion.aiOpen')}
+                      onClick={onOpenAiChat}
+                      className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                      style={{
+                        borderColor: accentHex,
+                        backgroundColor: 'var(--prisme-accent-soft)',
+                        color: accentHex,
+                      }}
+                    >
+                      <Sparkles className="size-3.5 shrink-0" />
+                      <span>{isHalf ? 'AI' : t('nav.companion.short')}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onOpenStudio}
+                    className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
+                      isHalf ? 'flex-1' : ''
+                    }`}
+                  >
+                    <span className="truncate">{t('stage.openStudio')}</span>
+                    <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)]" />
+                  </button>
+                </div>
+              </div>
+            )
           )}
           {renderCornerResizeHandle(widget)}
         </section>
@@ -1603,7 +1980,7 @@ export function OverviewView({
     return (
       <section
         style={editOutline}
-        className={`bento-panel relative flex h-full flex-col justify-between ${isHalf ? 'gap-2.5 rounded-[22px] p-3.5' : 'gap-3.5 rounded-[26px] p-5'} ${editBottomPad}`}
+        className={`bento-panel relative flex h-full flex-col justify-between rounded-[var(--r-panel)] ${isHalf ? 'gap-2.5 p-3.5' : 'gap-3.5 p-5'} ${editBottomPad}`}
       >
         {renderEditChrome(widget)}
 
@@ -1620,40 +1997,40 @@ export function OverviewView({
                   type="button"
                   aria-label={t('overview.trimPool')}
                   onClick={() => void onReleaseMemory()}
-                  className="inline-flex min-h-[36px] min-w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                  className="inline-flex min-h-[36px] min-w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-transform duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                 >
                   <Trash2 className="size-3.5" />
                 </button>
               </div>
 
               <div className="grid grid-cols-2 gap-1.5">
-                <div className="bento-subpanel rounded-xl p-2">
+                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
                   <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
                     {processMem?.multiProcess ? ':vpn' : 'RSS'}
                   </p>
-                  <p className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums">
+                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
                     {formatBytes(vpnPssBytes)}
                   </p>
                 </div>
-                <div className="bento-subpanel rounded-xl p-2">
+                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
                   <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
                     {t('overview.activeFlows')}
                   </p>
-                  <p className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums">
+                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
                     {openConns}
                   </p>
                 </div>
-                <div className="bento-subpanel rounded-xl p-2">
+                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
                   <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">DNS</p>
-                  <p className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums">
+                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
                     {dnsUsed}
                   </p>
                 </div>
-                <div className="bento-subpanel rounded-xl p-2">
+                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
                   <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
                     {t('overview.ruleTable')}
                   </p>
-                  <p className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums">
+                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
                     {stats?.rules?.mainCount ?? rulesCount}
                   </p>
                 </div>
@@ -1678,7 +2055,7 @@ export function OverviewView({
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                <div className="bento-subpanel rounded-2xl p-3">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Cpu className="size-3.5 shrink-0" style={{ color: accentHex }} />
                     <span className="truncate">
@@ -1693,7 +2070,7 @@ export function OverviewView({
                   </p>
                 </div>
 
-                <div className="bento-subpanel rounded-2xl p-3">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Network className="size-3.5 shrink-0" style={{ color: accentHex }} />
                     <span className="truncate">{t('overview.activeFlows')}</span>
@@ -1704,7 +2081,7 @@ export function OverviewView({
                   </p>
                 </div>
 
-                <div className="bento-subpanel rounded-2xl p-3">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Database className="size-3.5 shrink-0" style={{ color: accentHex }} />
                     <span className="truncate">{t('overview.dnsCache')}</span>
@@ -1717,7 +2094,7 @@ export function OverviewView({
                   </p>
                 </div>
 
-                <div className="bento-subpanel rounded-2xl p-3">
+                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Activity className="size-3.5 shrink-0" style={{ color: accentHex }} />
                     <span className="truncate">{t('overview.tunPackets')}</span>
@@ -1732,12 +2109,12 @@ export function OverviewView({
                 </div>
               </div>
 
-              <div className="bento-subpanel flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-xs">
+              <div className="bento-subpanel flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] px-3.5 py-2.5 text-xs">
                 <span className="flex items-center gap-1.5 text-[var(--prisme-ink-muted)]">
                   <HardDrive className="size-3.5" />
                   {t('overview.ruleTable')}
                 </span>
-                <span className="font-mono text-[11px] tabular-nums">
+                <span className="text-[11px] tabular-nums">
                   {stats?.rules?.mainCount ?? rulesCount} {t('overview.rulesCount')} ·{' '}
                   {formatBytes(stats?.rules?.mainTableBytes ?? 0)}
                 </span>
@@ -1753,8 +2130,8 @@ export function OverviewView({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Slim Overview Layout Edit Bar (single-row left-pill + right-button in normal mode at all widths!) */}
-      {editing ? (
+      {/* Slim Overview Layout Edit Bar (shown ONLY while actively editing; normal entry is at page footer) */}
+      {editing && (
         <div
           data-overview-topbar="edit"
           className="flex flex-col gap-2 min-[560px]:flex-row min-[560px]:items-center min-[560px]:justify-between"
@@ -1773,7 +2150,7 @@ export function OverviewView({
                 setResizeState(null)
                 onResetHomeLayout()
               }}
-              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
             >
               <RotateCcw className="size-3.5 shrink-0" />
               <span>{t('overview.resetLayout')}</span>
@@ -1788,7 +2165,7 @@ export function OverviewView({
                 setResizeState(null)
                 setEditing(false)
               }}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-colors"
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,colors] duration-150 active:scale-[0.97]"
               style={{
                 borderColor: accentHex,
                 backgroundColor: 'var(--prisme-accent-soft)',
@@ -1799,57 +2176,6 @@ export function OverviewView({
               <span>{t('overview.editDone')}</span>
             </button>
           </div>
-        </div>
-      ) : (
-        <div
-          data-overview-topbar="view"
-          className="flex items-center justify-between gap-2"
-        >
-          <div className="min-w-0 flex-1">
-            <span
-              data-overview-node-pill=""
-              title={t('overview.nodeDelayTitle')}
-              className="inline-flex min-h-[44px] max-w-full items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-panel)] px-3 text-xs text-[var(--prisme-ink-muted)]"
-            >
-              <Radio className="size-3.5 shrink-0" style={{ color: accentHex }} />
-              <span className="min-w-0 truncate font-medium text-[var(--prisme-ink)]">
-                {activeNodeName}
-              </span>
-              {typeof activeDelayMs === 'number' && activeDelayMs !== 0 && (
-                <span
-                  data-overview-node-delay=""
-                  className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                    latencyTone(activeDelayMs).className
-                  }`}
-                >
-                  {activeDelayMs === -1
-                    ? t('proxies.timeout')
-                    : activeDelayMs < 0
-                      ? t('proxies.error')
-                      : `${activeDelayMs}ms`}
-                </span>
-              )}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            data-edit-layout-toggle="off"
-            onClick={() => {
-              finishCardDrag(false)
-              resizeRef.current = null
-              setResizeState(null)
-              setEditing(true)
-            }}
-            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
-            style={{
-              borderColor: 'var(--prisme-border-strong)',
-              color: 'var(--prisme-ink)',
-            }}
-          >
-            <SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
-            <span>{t('overview.editLayout')}</span>
-          </button>
         </div>
       )}
 
@@ -1863,6 +2189,9 @@ export function OverviewView({
           const isDraggingThis = draggingId === widget.id
           const effectiveColSpan =
             resizeState?.id === widget.id ? resizeState.previewSize : widget.size
+          const hideThroughputAtWide = embedThroughputInHero && widget.id === 'throughput'
+          const promoteOrphanHalfAtWide =
+            embedThroughputInHero && effectiveColSpan === 'half' && promotedWideHalfIds.has(widget.id)
           return (
             <div
               key={widget.id}
@@ -1878,21 +2207,47 @@ export function OverviewView({
               onContextMenu={(e) => {
                 if (editing) e.preventDefault()
               }}
-              className={`min-w-0 rounded-[26px] data-[drop-target=true]:ring-2 data-[drop-target=true]:ring-[var(--prisme-accent)] data-[drop-target=true]:ring-offset-2 data-[drop-target=true]:ring-offset-transparent data-[grid-dragging=true]:[contain:layout_style] ${
-                effectiveColSpan === 'half' ? 'col-span-1' : 'col-span-2'
-              } ${isDraggingThis ? 'touch-none opacity-95' : ''}`}
+              className={`min-w-0 rounded-[var(--r-panel)] data-[drop-target=true]:ring-2 data-[drop-target=true]:ring-[var(--prisme-accent)] data-[drop-target=true]:ring-offset-2 data-[drop-target=true]:ring-offset-transparent data-[grid-dragging=true]:[contain:layout_style] ${
+                effectiveColSpan === 'half'
+                  ? promoteOrphanHalfAtWide
+                    ? 'col-span-1 min-[720px]:col-span-2'
+                    : 'col-span-1'
+                  : 'col-span-2'
+              } ${hideThroughputAtWide ? 'min-[720px]:hidden' : ''} ${
+                isDraggingThis ? 'touch-none opacity-95' : ''
+              }`}
             >
-              {renderWidgetBody(widget)}
+              {renderWidgetBody(widget, promoteOrphanHalfAtWide)}
             </div>
           )
         })}
       </div>
 
+      {/* Quiet Footer Layout Edit Entry */}
+      {!editing && (
+        <div className="flex justify-center pt-0.5">
+          <button
+            type="button"
+            data-edit-layout-toggle="off"
+            onClick={() => {
+              finishCardDrag(false)
+              resizeRef.current = null
+              setResizeState(null)
+              setEditing(true)
+            }}
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full px-4 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+          >
+            <SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
+            <span>{t('overview.editLayout')}</span>
+          </button>
+        </div>
+      )}
+
       {/* Hidden cards restore tray (visible in edit mode when any card is hidden) */}
       {editing && hiddenWidgets.length > 0 && (
         <section
           data-hidden-widgets-tray=""
-          className="bento-panel flex flex-col gap-2.5 rounded-[22px] border-dashed p-4"
+          className="bento-panel flex flex-col gap-2.5 rounded-[var(--r-panel)] border-dashed p-4"
         >
           <p className="text-xs font-semibold text-[var(--prisme-ink-muted)]">
             {t('overview.hiddenCards')} ({hiddenWidgets.length})
@@ -1903,7 +2258,7 @@ export function OverviewView({
                 key={w.id}
                 type="button"
                 onClick={() => onChangeHomeLayout((prev) => setWidgetVisible(prev, w.id, true))}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3.5 text-xs font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3.5 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
               >
                 <Eye className="size-3.5 shrink-0" style={{ color: accentHex }} />
                 <span>
@@ -1929,7 +2284,7 @@ export function OverviewView({
               </GlassDialogDescription>
             </div>
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums"
               style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
             >
               {probedCount > 0 ? `${unlockedCount}/${displayServices.length}` : `0/${displayServices.length}`}
@@ -1937,11 +2292,11 @@ export function OverviewView({
           </div>
 
           {/* 1. Outbound IP & ASN/Org + Re-check */}
-          <div className="bento-subpanel flex flex-col gap-2.5 rounded-2xl p-3">
+          <div className="bento-subpanel flex flex-col gap-2.5 rounded-[var(--r-tile)] p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2.5">
                 <div
-                  className="grid size-9 shrink-0 place-items-center rounded-xl border border-[var(--prisme-border)]"
+                  className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)]"
                   style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                 >
                   <Globe2 className="size-4" />
@@ -1959,7 +2314,7 @@ export function OverviewView({
                 type="button"
                 disabled={probingIp}
                 onClick={onProbeOutboundIp}
-                className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.05] disabled:opacity-55 dark:hover:bg-white/[0.1]"
+                className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:opacity-55 dark:hover:bg-white/[0.1]"
               >
                 <RefreshCw className={probingIp ? 'size-3.5 animate-spin' : 'size-3.5'} />
                 <span>{probingIp ? t('overview.checking') : t('overview.checkIp')}</span>
@@ -1984,7 +2339,7 @@ export function OverviewView({
                 {typeof ipSummary.delayMs === 'number' && (
                   <span
                     data-probe-modal-cold-latency=""
-                    className="ml-auto shrink-0 font-mono tabular-nums text-[var(--prisme-ink-subtle)]"
+                    className="ml-auto shrink-0 tabular-nums text-[var(--prisme-ink-subtle)]"
                   >
                     {t('overview.coldProbeLabel')} · {ipSummary.delayMs}ms
                   </span>
@@ -2002,7 +2357,7 @@ export function OverviewView({
               type="button"
               disabled={probingServices}
               onClick={onProbeServices}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.05] disabled:opacity-55 dark:hover:bg-white/[0.1]"
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:opacity-55 dark:hover:bg-white/[0.1]"
             >
               <RefreshCw className={probingServices ? 'size-3.5 animate-spin' : 'size-3.5'} />
               <span>{probingServices ? t('overview.checking') : t('stage.probeAll')}</span>
@@ -2020,7 +2375,7 @@ export function OverviewView({
                 <div
                   key={item.name}
                   data-probe-service-item={item.name}
-                  className="bento-subpanel flex items-center justify-between gap-2 rounded-2xl px-3 py-2"
+                  className="bento-subpanel flex items-center justify-between gap-2 rounded-[var(--r-tile)] px-3 py-2"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     {pending ? (
@@ -2035,16 +2390,16 @@ export function OverviewView({
                       <p className="truncate text-[11px] text-[var(--prisme-ink-muted)]">
                         {pending
                           ? t('overview.probePending')
-                          : `${item.region ? `${item.region} · ` : ''}${item.status}`}
+                          : `${item.region ? `${item.region} · ` : ''}${formatProbeStatusLabel(item.status, t)}`}
                       </p>
                     </div>
                   </div>
                   {typeof item.delay === 'number' && item.delay > 0 ? (
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
+                    <span className="shrink-0 text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
                       {item.delay}ms
                     </span>
                   ) : (
-                    <span className="shrink-0 font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
+                    <span className="shrink-0 text-[11px] text-[var(--prisme-ink-subtle)]">
                       —
                     </span>
                   )}
@@ -2060,4 +2415,4 @@ export function OverviewView({
       </GlassDialog>
     </div>
   )
-}
+})

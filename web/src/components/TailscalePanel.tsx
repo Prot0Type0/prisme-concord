@@ -119,9 +119,11 @@ export function TailscalePanel({
   const { t } = useI18n()
   const [mesh, setMesh] = useState<MeshStatus>(EMPTY_MESH_STATUS)
   const [refreshing, setRefreshing] = useState(false)
+  const [togglingMesh, setTogglingMesh] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const onRefreshStatsRef = useRef(onRefreshStats)
   onRefreshStatsRef.current = onRefreshStats
+  const pingEpochRef = useRef(0)
 
   // Advanced form drafts
   const [draftHostname, setDraftHostname] = useState(vpnSettings.tailscaleHostname)
@@ -133,6 +135,7 @@ export function TailscalePanel({
   const [pingingPeer, setPingingPeer] = useState<Record<string, boolean>>({})
   const [pingResults, setPingResults] = useState<Record<string, MeshPingResult & { error?: string }>>({})
   const [busyAuthAction, setBusyAuthAction] = useState(false)
+  const busyAuthActionRef = useRef(false)
 
   // Custom Headscale OAuth confirmation dialog
   const [pendingCustomOAuth, setPendingCustomOAuth] = useState<{
@@ -151,24 +154,37 @@ export function TailscalePanel({
 
   // Subscribe to `mesh.watch` only while visible AND Tailscale is enabled (prevents Keep-Alive stream leaks)
   useEffect(() => {
+    pingEpochRef.current += 1
     if (!vpnSettings.tailscaleEnabled) {
       setMesh(EMPTY_MESH_STATUS)
       setPingResults({})
+      setPingingPeer({})
+      setPendingCustomOAuth(null)
       return
     }
-    if (!isActive) return
+    if (!isActive) {
+      setPingingPeer({})
+      setPendingCustomOAuth(null)
+      return
+    }
     let active = true
+    let receivedStreamEvent = false
     const unsub = concordRpc.subscribeMesh((next) => {
-      if (active) setMesh(next)
+      if (!active) return
+      receivedStreamEvent = true
+      setMesh(next)
     })
     void concordRpc
       .getMeshStatus()
       .then((snap) => {
-        if (active && snap) setMesh(snap)
+        if (active && !receivedStreamEvent && snap) setMesh(snap)
       })
       .catch(() => {})
     return () => {
       active = false
+      pingEpochRef.current += 1
+      setPingingPeer({})
+      setPendingCustomOAuth(null)
       unsub()
     }
   }, [isActive, vpnSettings.tailscaleEnabled])
@@ -204,55 +220,65 @@ export function TailscalePanel({
     return list
   }, [proxyGroups.groups, vpnSettings.tailscaleDialerProxy, t])
 
+  const isMeshDirty =
+    draftHostname.trim() !== vpnSettings.tailscaleHostname ||
+    draftControlUrl.trim() !== vpnSettings.tailscaleControlUrl ||
+    draftAuthKey.trim().length > 0
+
   const validateMeshTextDrafts = (): {
     ok: boolean
     cleanHost: string
     cleanCtrl: string
     dirty: boolean
+    controlUrlDirty: boolean
   } => {
     const cleanHost = draftHostname.trim()
     const cleanCtrl = draftControlUrl.trim()
-    const dirty =
-      cleanHost !== vpnSettings.tailscaleHostname || cleanCtrl !== vpnSettings.tailscaleControlUrl
+    const controlUrlDirty = cleanCtrl !== vpnSettings.tailscaleControlUrl
+    const dirty = cleanHost !== vpnSettings.tailscaleHostname || controlUrlDirty
     if (cleanHost.length > 63) {
-      notifyError('Hostname must be 63 characters or fewer.')
-      return { ok: false, cleanHost, cleanCtrl, dirty }
+      notifyError(t('errors.invalidHostname'))
+      return { ok: false, cleanHost, cleanCtrl, dirty, controlUrlDirty }
     }
     if (cleanCtrl) {
       if (cleanCtrl.includes('@')) {
-        notifyError('Control URL must not include credentials.')
-        return { ok: false, cleanHost, cleanCtrl, dirty }
+        notifyError(t('errors.invalidControlUrl'))
+        return { ok: false, cleanHost, cleanCtrl, dirty, controlUrlDirty }
       }
       try {
         const u = new URL(cleanCtrl)
         if (u.protocol !== 'https:' || u.username || u.password) {
-          notifyError('Custom control URL must use https:// without userinfo.')
-          return { ok: false, cleanHost, cleanCtrl, dirty }
+          notifyError(t('errors.invalidControlUrl'))
+          return { ok: false, cleanHost, cleanCtrl, dirty, controlUrlDirty }
         }
       } catch {
-        notifyError('Invalid custom control URL.')
-        return { ok: false, cleanHost, cleanCtrl, dirty }
+        notifyError(t('errors.invalidControlUrl'))
+        return { ok: false, cleanHost, cleanCtrl, dirty, controlUrlDirty }
       }
     }
-    return { ok: true, cleanHost, cleanCtrl, dirty }
+    return { ok: true, cleanHost, cleanCtrl, dirty, controlUrlDirty }
   }
 
-  const commitDirtyMeshTextConfig = async (): Promise<{ ok: boolean; controlUrl: string }> => {
+  const commitDirtyMeshTextConfig = async (): Promise<{
+    ok: boolean
+    controlUrl: string
+    controlUrlChanged: boolean
+  }> => {
     const check = validateMeshTextDrafts()
     if (!check.ok) {
-      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl }
+      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl, controlUrlChanged: false }
     }
     if (!check.dirty) {
-      return { ok: true, controlUrl: vpnSettings.tailscaleControlUrl }
+      return { ok: true, controlUrl: vpnSettings.tailscaleControlUrl, controlUrlChanged: false }
     }
     const saved = await onUpdateVpnSettings({
       tailscaleHostname: check.cleanHost,
       tailscaleControlUrl: check.cleanCtrl,
     })
     if (saved === false) {
-      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl }
+      return { ok: false, controlUrl: vpnSettings.tailscaleControlUrl, controlUrlChanged: false }
     }
-    return { ok: true, controlUrl: check.cleanCtrl }
+    return { ok: true, controlUrl: check.cleanCtrl, controlUrlChanged: check.controlUrlDirty }
   }
 
   const handleRefreshStatus = async () => {
@@ -262,32 +288,54 @@ export function TailscalePanel({
       setMesh(snap)
       onRefreshStatsRef.current()
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : 'mesh.status failed')
+      notifyError(t('errors.meshStatusFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
     } finally {
       setRefreshing(false)
     }
   }
 
   const handleOpenOAuthUrl = async (rawUrl: string) => {
-    const committed = await commitDirtyMeshTextConfig()
-    if (!committed.ok) return
-    const check = validateExternalUrl(rawUrl, committed.controlUrl)
-    if (!check.ok || !check.normalizedUrl || !check.host) {
-      notifyError(check.error || 'Blocked unverified OAuth URL')
-      return
-    }
-    if (check.kind === 'tailscale-custom') {
-      setPendingCustomOAuth({
-        url: check.normalizedUrl,
-        host: check.host,
-        controlUrl: committed.controlUrl,
+    if (busyAuthActionRef.current) return
+    busyAuthActionRef.current = true
+    setBusyAuthAction(true)
+    try {
+      const committed = await commitDirtyMeshTextConfig()
+      if (!committed.ok) return
+      // If control server changed, never open the stale pre-change OAuth link; regenerate for the new server.
+      if (committed.controlUrlChanged) {
+        notifyInfo(t('tailscale.unsavedControlUrlHint'))
+        try {
+          await concordRpc.meshLogin()
+        } catch (err) {
+          notifyError(t('errors.meshLoginFailed'), {
+            description: err instanceof Error ? err.message : undefined,
+          })
+        }
+        return
+      }
+      const check = validateExternalUrl(rawUrl, committed.controlUrl)
+      if (!check.ok || !check.normalizedUrl || !check.host) {
+        notifyError(t('errors.oauthBlocked'), { description: check.error })
+        return
+      }
+      if (check.kind === 'tailscale-custom') {
+        setPendingCustomOAuth({
+          url: check.normalizedUrl,
+          host: check.host,
+          controlUrl: committed.controlUrl,
+        })
+        return
+      }
+      const res = concordRpc.openExternalUrl(check.normalizedUrl, {
+        customControlUrl: committed.controlUrl,
       })
-      return
+      if (!res.ok) notifyError(t('errors.openBrowserFailed'), { description: res.error })
+    } finally {
+      busyAuthActionRef.current = false
+      setBusyAuthAction(false)
     }
-    const res = concordRpc.openExternalUrl(check.normalizedUrl, {
-      customControlUrl: committed.controlUrl,
-    })
-    if (!res.ok) notifyError(res.error || 'Unable to open browser')
   }
 
   const handleConfirmCustomOAuth = () => {
@@ -297,7 +345,7 @@ export function TailscalePanel({
     const res = concordRpc.openExternalUrl(target, {
       customControlUrl: controlUrl,
     })
-    if (!res.ok) notifyError(res.error || 'Unable to open browser')
+    if (!res.ok) notifyError(t('errors.openBrowserFailed'), { description: res.error })
   }
 
   const handleSaveAuthKey = async (keyToSave: string): Promise<boolean> => {
@@ -305,7 +353,7 @@ export function TailscalePanel({
     try {
       const res = await concordRpc.setTailscaleAuthKey(keyToSave)
       if (!res.ok) {
-        notifyError(res.error || 'Failed to update auth key')
+        notifyError(t('errors.authKeyFailed'), { description: res.error })
         return false
       }
       setDraftAuthKey('')
@@ -320,73 +368,98 @@ export function TailscalePanel({
   }
 
   const handleNewLoginLink = async () => {
-    if (draftAuthKey.trim()) {
-      const keyOk = await handleSaveAuthKey(draftAuthKey)
-      if (!keyOk) return
-    }
-    const committed = await commitDirtyMeshTextConfig()
-    if (!committed.ok) return
+    if (busyAuthActionRef.current) return
+    busyAuthActionRef.current = true
     setBusyAuthAction(true)
     try {
+      if (draftAuthKey.trim()) {
+        const keyOk = await handleSaveAuthKey(draftAuthKey)
+        if (!keyOk) return
+      }
+      const committed = await commitDirtyMeshTextConfig()
+      if (!committed.ok) return
       await concordRpc.meshLogin()
       notifyInfo(t('tailscale.authWaiting'))
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : 'mesh.login failed')
+      notifyError(t('errors.meshLoginFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
     } finally {
+      busyAuthActionRef.current = false
       setBusyAuthAction(false)
     }
   }
 
   const handleLogout = async () => {
+    if (busyAuthActionRef.current) return
+    busyAuthActionRef.current = true
     setBusyAuthAction(true)
     try {
       await concordRpc.meshLogout()
       onRefreshVpnSettings()
       notifyInfo(t('tailscale.loggedOut'))
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : 'mesh.logout failed')
+      notifyError(t('errors.meshLogoutFailed'), {
+        description: err instanceof Error ? err.message : undefined,
+      })
     } finally {
+      busyAuthActionRef.current = false
       setBusyAuthAction(false)
     }
   }
 
-  const handleSaveMeshTextConfig = () => {
+  const handleSaveMeshTextConfig = async () => {
     const check = validateMeshTextDrafts()
     if (!check.ok) return
-    void onUpdateVpnSettings({
-      tailscaleHostname: check.cleanHost,
-      tailscaleControlUrl: check.cleanCtrl,
-    })
+    if (draftAuthKey.trim()) {
+      const keyOk = await handleSaveAuthKey(draftAuthKey)
+      if (!keyOk) return
+    }
+    if (check.dirty) {
+      await onUpdateVpnSettings({
+        tailscaleHostname: check.cleanHost,
+        tailscaleControlUrl: check.cleanCtrl,
+      })
+    }
   }
 
   const handleToggleTailscaleEnabled = async (checked: boolean) => {
-    if (checked) {
-      const check = validateMeshTextDrafts()
-      if (!check.ok) return
-      if (draftAuthKey.trim()) {
-        const keyOk = await handleSaveAuthKey(draftAuthKey)
-        if (!keyOk) return
+    if (togglingMesh) return
+    setTogglingMesh(true)
+    try {
+      if (checked) {
+        const check = validateMeshTextDrafts()
+        if (!check.ok) return
+        if (draftAuthKey.trim()) {
+          const keyOk = await handleSaveAuthKey(draftAuthKey)
+          if (!keyOk) return
+        }
+        if (check.dirty) {
+          await onUpdateVpnSettings({
+            tailscaleHostname: check.cleanHost,
+            tailscaleControlUrl: check.cleanCtrl,
+            tailscaleEnabled: true,
+          })
+          return
+        }
       }
-      if (check.dirty) {
-        await onUpdateVpnSettings({
-          tailscaleHostname: check.cleanHost,
-          tailscaleControlUrl: check.cleanCtrl,
-          tailscaleEnabled: true,
-        })
-        return
-      }
+      await onUpdateVpnSettings({ tailscaleEnabled: checked })
+    } finally {
+      setTogglingMesh(false)
     }
-    await onUpdateVpnSettings({ tailscaleEnabled: checked })
   }
 
   const handlePingPeer = async (peer: MeshPeer) => {
     const addr = peer.addrs[0]
     if (!addr) return
+    const epoch = pingEpochRef.current
     setPingingPeer((prev) => ({ ...prev, [peer.id]: true }))
     try {
       const res = await concordRpc.meshPing(addr, 3000)
+      if (epoch !== pingEpochRef.current) return
       setPingResults((prev) => ({ ...prev, [peer.id]: res }))
     } catch (err) {
+      if (epoch !== pingEpochRef.current) return
       setPingResults((prev) => ({
         ...prev,
         [peer.id]: {
@@ -397,14 +470,32 @@ export function TailscalePanel({
         },
       }))
     } finally {
-      setPingingPeer((prev) => ({ ...prev, [peer.id]: false }))
+      if (epoch === pingEpochRef.current) {
+        setPingingPeer((prev) => ({ ...prev, [peer.id]: false }))
+      }
     }
   }
 
-  const handleToggleExitNode = (peer: MeshPeer) => {
-    const active = isPeerActiveExitNode(peer, mesh, vpnSettings.tailscaleExitNode)
-    const nextValue = active ? '' : peer.addrs[0] || peer.name
-    onUpdateVpnSettings({ tailscaleExitNode: nextValue })
+  const handleToggleExitNode = async (peer: MeshPeer) => {
+    if (togglingMesh) return
+    setTogglingMesh(true)
+    try {
+      const active = isPeerActiveExitNode(peer, mesh, vpnSettings.tailscaleExitNode)
+      const nextValue = active ? '' : peer.addrs[0] || peer.name
+      await onUpdateVpnSettings({ tailscaleExitNode: nextValue })
+    } finally {
+      setTogglingMesh(false)
+    }
+  }
+
+  const handleClearExitNode = async () => {
+    if (togglingMesh) return
+    setTogglingMesh(true)
+    try {
+      await onUpdateVpnSettings({ tailscaleExitNode: '' })
+    } finally {
+      setTogglingMesh(false)
+    }
   }
 
   const badge = STATE_BADGE_STYLE[mesh.state] ?? STATE_BADGE_STYLE.stopped
@@ -427,7 +518,7 @@ export function TailscalePanel({
               <Network className="size-4 shrink-0" style={{ color: accentHex }} />
               <span>{t('tailscale.title')}</span>
             </h2>
-            <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+            <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
               {t('tailscale.sub')}
             </p>
           </div>
@@ -437,7 +528,7 @@ export function TailscalePanel({
               data-tailscale-state={mesh.state}
               className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${badge.tone}`}
             >
-              <span className={`size-2 rounded-full ${badge.dot}`} />
+              <span data-glass-skip="" className={`size-2 rounded-full ${badge.dot}`} />
               <span>{t(`tailscale.state.${mesh.state}` as MessageKey)}</span>
             </span>
 
@@ -452,13 +543,16 @@ export function TailscalePanel({
                   : t('tailscale.memUnloaded')}
             </span>
 
-            <GlassPillButton
-              size="sm"
-              icon={<RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
-              onClick={() => void handleRefreshStatus()}
-            >
-              {t('tailscale.refresh')}
-            </GlassPillButton>
+            {vpnSettings.tailscaleEnabled && (
+              <GlassPillButton
+                size="sm"
+                disabled={refreshing || togglingMesh}
+                icon={<RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                onClick={() => void handleRefreshStatus()}
+              >
+                {t('tailscale.refresh')}
+              </GlassPillButton>
+            )}
           </div>
         </div>
 
@@ -467,8 +561,9 @@ export function TailscalePanel({
             label={t('tailscale.enable')}
             description={t('tailscale.enableDesc')}
             color={accentHex}
+            disabled={togglingMesh}
             checked={vpnSettings.tailscaleEnabled}
-            onChange={handleToggleTailscaleEnabled}
+            onChange={(checked) => void handleToggleTailscaleEnabled(checked)}
           />
         </div>
 
@@ -492,15 +587,20 @@ export function TailscalePanel({
         )}
 
         {!vpnSettings.tailscaleEnabled && (
-          <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)]">
+          <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
             {t('tailscale.disabledHint')}
           </p>
         )}
       </section>
 
-      {/* 2. Authentication / OAuth & Collapsible Advanced Settings */}
-      <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-        {/* Login & Auth Card */}
+      {/* 2. Authentication / OAuth (progressive disclosure: only shown when enabled) & Collapsible Advanced Settings */}
+      <div
+        className={`grid grid-cols-1 gap-4 ${
+          vpnSettings.tailscaleEnabled ? 'min-[720px]:grid-cols-2' : ''
+        }`}
+      >
+        {/* Login & Auth Card (hidden when Tailscale is disabled) */}
+        {vpnSettings.tailscaleEnabled && (
         <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 text-sm font-semibold">
@@ -518,164 +618,168 @@ export function TailscalePanel({
             )}
           </div>
 
-          {vpnSettings.tailscaleEnabled ? (
-            <>
-              {(mesh.state === 'needsLogin' || mesh.login.state !== 'idle') && (
-                <div
-                  data-tailscale-oauth-box=""
-                  className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5"
-                >
-                  {mesh.login.state === 'fetching' && (
-                    <p className="text-xs text-[var(--prisme-ink-muted)]">
-                      {t('tailscale.authWaiting')}
-                    </p>
-                  )}
-
-                  {mesh.login.state === 'failed' && (
-                    <p className="text-xs text-rose-700 dark:text-rose-300">
-                      {t('tailscale.authFailed')}: {mesh.login.error}
-                    </p>
-                  )}
-
-                  {mesh.login.state === 'ready' && (
-                    <>
-                      <p className="text-xs text-[var(--prisme-ink)]">{t('tailscale.authReady')}</p>
-                      <p className="truncate rounded-xl bg-black/[0.04] px-2.5 py-2 font-mono text-[11px] text-[var(--prisme-ink-muted)] dark:bg-white/[0.06]">
-                        {mesh.login.url}
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        <GlassPillButton
-                          size="md"
-                          tone="accent"
-                          accentHex={accentHex}
-                          icon={<ExternalLink className="size-4" />}
-                          onClick={() => {
-                            if (mesh.login.state === 'ready') handleOpenOAuthUrl(mesh.login.url)
-                          }}
-                        >
-                          {t('tailscale.openBrowser')}
-                        </GlassPillButton>
-                        <GlassPillButton
-                          size="md"
-                          disabled={busyAuthAction}
-                          onClick={() => void handleNewLoginLink()}
-                        >
-                          {t('tailscale.newLink')}
-                        </GlassPillButton>
-                      </div>
-                    </>
-                  )}
-
-                  {mesh.login.state !== 'ready' && (
-                    <div>
-                      <GlassPillButton
-                        size="md"
-                        disabled={busyAuthAction}
-                        onClick={() => void handleNewLoginLink()}
-                      >
-                        {t('tailscale.newLink')}
-                      </GlassPillButton>
-                    </div>
-                  )}
-                </div>
+          {(mesh.state === 'needsLogin' || mesh.login.state !== 'idle') && (
+            <div
+              data-tailscale-oauth-box=""
+              className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5"
+            >
+              {mesh.login.state === 'fetching' && (
+                <p className="text-xs text-[var(--prisme-ink-muted)]">
+                  {t('tailscale.authWaiting')}
+                </p>
               )}
 
-              {(mesh.state === 'running' || mesh.state === 'needsApproval') && (
-                <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-[11px] text-[var(--prisme-ink-muted)]">
-                        {t('tailscale.tailnet')}
-                      </p>
-                      <p className="truncate text-sm font-semibold">
-                        {mesh.name || 'tailscale'}
-                      </p>
-                    </div>
-                    <GlassPillButton
-                      size="sm"
-                      disabled={busyAuthAction}
-                      icon={<LogOut className="size-3.5" />}
-                      onClick={() => void handleLogout()}
-                    >
-                      {t('tailscale.logout')}
-                    </GlassPillButton>
-                  </div>
-
-                  {mesh.own && (
-                    <div className="flex flex-col gap-1 border-t border-[var(--prisme-border)] pt-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium">
-                          {t('tailscale.thisDevice')}: {mesh.own.name}
-                        </span>
-                        <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
-                          {mesh.own.os || 'android'}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {mesh.own.addrs.map((ip) => (
-                          <span
-                            key={ip}
-                            className="rounded-lg bg-black/[0.04] px-2 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/[0.07]"
-                          >
-                            {ip}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+              {mesh.login.state === 'failed' && (
+                <p className="text-xs text-rose-700 dark:text-rose-300">
+                  {t('tailscale.authFailed')}: {mesh.login.error}
+                </p>
               )}
 
-              {/* Active Exit Node Summary + LAN Allow toggle */}
-              <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-[11px] text-[var(--prisme-ink-muted)]">
-                      {t('tailscale.activeExitNode')}
-                    </p>
-                    <p className="truncate text-xs font-semibold">
-                      {activeExitPeer
-                        ? `${activeExitPeer.name} (${activeExitPeer.addrs[0] || activeExitPeer.id})`
-                        : vpnSettings.tailscaleExitNode
-                          ? vpnSettings.tailscaleExitNode
-                          : t('tailscale.noExitNode')}
-                    </p>
-                  </div>
-                  {(activeExitPeer || vpnSettings.tailscaleExitNode) && (
+              {mesh.login.state === 'ready' && (
+                <>
+                  <p className="text-xs text-[var(--prisme-ink)]">{t('tailscale.authReady')}</p>
+                  <p className="truncate rounded-xl bg-black/[0.04] px-2.5 py-2 font-mono text-[11px] text-[var(--prisme-ink-muted)] dark:bg-white/[0.06]">
+                    {mesh.login.url}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
                     <GlassPillButton
-                      size="sm"
-                      onClick={() => onUpdateVpnSettings({ tailscaleExitNode: '' })}
+                      size="md"
+                      tone="accent"
+                      accentHex={accentHex}
+                      disabled={busyAuthAction || togglingMesh}
+                      icon={<ExternalLink className="size-4" />}
+                      onClick={() => {
+                        if (mesh.login.state === 'ready') void handleOpenOAuthUrl(mesh.login.url)
+                      }}
                     >
-                      {t('tailscale.clearExitNode')}
+                      {t('tailscale.openBrowser')}
                     </GlassPillButton>
-                  )}
-                </div>
+                    <GlassPillButton
+                      size="md"
+                      disabled={busyAuthAction || togglingMesh}
+                      onClick={() => void handleNewLoginLink()}
+                    >
+                      {t('tailscale.newLink')}
+                    </GlassPillButton>
+                  </div>
+                </>
+              )}
 
-                <GlassToggle
-                  label={t('tailscale.exitAllowLan')}
-                  description={t('tailscale.exitAllowLanDesc')}
-                  color={accentHex}
-                  checked={vpnSettings.tailscaleExitNodeAllowLan}
-                  onChange={(checked) =>
-                    onUpdateVpnSettings({ tailscaleExitNodeAllowLan: checked })
-                  }
-                />
-              </div>
-            </>
-          ) : (
-            <div className="bento-subpanel rounded-2xl p-4 text-xs text-[var(--prisme-ink-muted)]">
-              {t('tailscale.memUnloaded')}
+              {mesh.login.state !== 'ready' && (
+                <div>
+                  <GlassPillButton
+                    size="md"
+                    disabled={busyAuthAction || togglingMesh}
+                    onClick={() => void handleNewLoginLink()}
+                  >
+                    {t('tailscale.newLink')}
+                  </GlassPillButton>
+                </div>
+              )}
             </div>
           )}
+
+          {(mesh.state === 'running' || mesh.state === 'needsApproval') && (
+            <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-[var(--prisme-ink-muted)]">
+                    {t('tailscale.tailnet')}
+                  </p>
+                  <p className="truncate text-sm font-semibold">
+                    {mesh.name || 'tailscale'}
+                  </p>
+                </div>
+                <GlassPillButton
+                  size="sm"
+                  disabled={busyAuthAction || togglingMesh}
+                  icon={<LogOut className="size-3.5" />}
+                  onClick={() => void handleLogout()}
+                >
+                  {t('tailscale.logout')}
+                </GlassPillButton>
+              </div>
+
+              {mesh.own && (
+                <div className="flex flex-col gap-1 border-t border-[var(--prisme-border)] pt-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">
+                      {t('tailscale.thisDevice')}: {mesh.own.name}
+                    </span>
+                    <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
+                      {mesh.own.os || 'android'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {mesh.own.addrs.map((ip) => (
+                      <span
+                        key={ip}
+                        className="rounded-lg bg-black/[0.04] px-2 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/[0.07]"
+                      >
+                        {ip}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Active Exit Node Summary + LAN Allow toggle */}
+          <div className="bento-subpanel flex flex-col gap-3 rounded-2xl p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] text-[var(--prisme-ink-muted)]">
+                  {t('tailscale.activeExitNode')}
+                </p>
+                <p className="truncate text-xs font-semibold">
+                  {activeExitPeer
+                    ? `${activeExitPeer.name} (${activeExitPeer.addrs[0] || activeExitPeer.id})`
+                    : vpnSettings.tailscaleExitNode
+                      ? vpnSettings.tailscaleExitNode
+                      : t('tailscale.noExitNode')}
+                </p>
+              </div>
+              {(activeExitPeer || vpnSettings.tailscaleExitNode) && (
+                <GlassPillButton
+                  size="sm"
+                  disabled={togglingMesh}
+                  onClick={() => void handleClearExitNode()}
+                >
+                  {t('tailscale.clearExitNode')}
+                </GlassPillButton>
+              )}
+            </div>
+
+            <GlassToggle
+              label={t('tailscale.exitAllowLan')}
+              description={t('tailscale.exitAllowLanDesc')}
+              color={accentHex}
+              disabled={togglingMesh}
+              checked={vpnSettings.tailscaleExitNodeAllowLan}
+              onChange={(checked) =>
+                onUpdateVpnSettings({ tailscaleExitNodeAllowLan: checked })
+              }
+            />
+          </div>
         </section>
+        )}
 
         {/* Collapsible Advanced Settings Card */}
         <section className="bento-panel flex flex-col gap-3.5 rounded-[26px] p-5">
           <div className="flex flex-col gap-3 min-[480px]:flex-row min-[480px]:items-center min-[480px]:justify-between">
             <div className="min-w-0">
-              <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <h3 className="flex flex-wrap items-center gap-2 text-sm font-semibold">
                 <SlidersHorizontal className="size-4 shrink-0" style={{ color: accentHex }} />
                 <span>{t('tailscale.advancedTitle')}</span>
+                {isMeshDirty && (
+                  <span
+                    data-tailscale-dirty=""
+                    className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                  >
+                    {t('common.unsaved')}
+                  </span>
+                )}
               </h3>
               <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
                 {t('tailscale.advancedSub')}
@@ -787,10 +891,21 @@ export function TailscalePanel({
                   />
                 </div>
 
-                <div>
-                  <GlassPillButton size="sm" onClick={handleSaveMeshTextConfig}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <GlassPillButton
+                    size="sm"
+                    tone={isMeshDirty ? 'accent' : 'default'}
+                    accentHex={accentHex}
+                    disabled={togglingMesh || savingAuthKey}
+                    onClick={() => void handleSaveMeshTextConfig()}
+                  >
                     {t('tailscale.saveConfig')}
                   </GlassPillButton>
+                  {isMeshDirty && (
+                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t('common.unsaved')}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -813,6 +928,7 @@ export function TailscalePanel({
                   label={t('tailscale.acceptRoutes')}
                   description={t('tailscale.acceptRoutesDesc')}
                   color={accentHex}
+                  disabled={togglingMesh}
                   checked={vpnSettings.tailscaleAcceptRoutes}
                   onChange={(checked) => onUpdateVpnSettings({ tailscaleAcceptRoutes: checked })}
                 />
@@ -820,6 +936,7 @@ export function TailscalePanel({
                   label={t('tailscale.ephemeral')}
                   description={t('tailscale.ephemeralDesc')}
                   color={accentHex}
+                  disabled={togglingMesh}
                   checked={vpnSettings.tailscaleEphemeral}
                   onChange={(checked) => onUpdateVpnSettings({ tailscaleEphemeral: checked })}
                 />
@@ -984,8 +1101,9 @@ export function TailscalePanel({
                             type="button"
                             data-tailscale-exit={peer.id}
                             aria-pressed={isExit}
-                            onClick={() => handleToggleExitNode(peer)}
-                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
+                            disabled={togglingMesh}
+                            onClick={() => void handleToggleExitNode(peer)}
+                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
                             style={
                               isExit
                                 ? {

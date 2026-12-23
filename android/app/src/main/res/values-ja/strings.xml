@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Prisme Concord</string>
+    <string name="qs_tile_label">Prisme VPN</string>
+    <string name="qs_tile_status_off">オフ</string>
+    <string name="qs_tile_status_error">エラー</string>
+    <string name="vpn_channel_name">VPN サービス</string>
+    <string name="vpn_channel_description">Concord VPN トンネル接続中に表示される常駐通知です。</string>
+    <string name="vpn_notif_starting">トンネルを開始中…</string>
+    <string name="vpn_notif_connected">接続済み</string>
+    <string name="vpn_notif_stopping">トンネルを停止中…</string>
+    <string name="vpn_action_disconnect">切断</string>
+</resources>

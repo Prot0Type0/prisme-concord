@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { selectWallpaperForViewport } from '@/lib/pack-loader'
 import type { InstalledPack } from '@/lib/types'
 
@@ -20,17 +20,58 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
     w: typeof window !== 'undefined' ? window.innerWidth : 900,
     h: typeof window !== 'undefined' ? window.innerHeight : 840,
   }))
+  const lastNotifiedWallpaperRef = useRef<string | null>(null)
 
   useEffect(() => {
     const onResize = () => {
+      const nextW = window.innerWidth
+      const nextH = window.innerHeight
+      setViewport((prev) => {
+        // Ignore pure vertical shrink while width stays constant (soft keyboard opening on mobile/fold)
+        // so wallpaper aspect selection never flickers between mobile and fold artwork.
+        if (Math.abs(nextW - prev.w) < 2) {
+          if (nextH > prev.h) {
+            return { w: prev.w, h: nextH }
+          }
+          return prev
+        }
+        return { w: nextW, h: nextH }
+      })
+    }
+    const onOrientationChange = () => {
       setViewport({ w: window.innerWidth, h: window.innerHeight })
     }
     window.addEventListener('resize', onResize, { passive: true })
-    return () => window.removeEventListener('resize', onResize)
+    window.addEventListener('orientationchange', onOrientationChange, { passive: true })
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('orientationchange', onOrientationChange)
+    }
   }, [])
 
   const wallpaperUrl = selectWallpaperForViewport(activePack, viewport.w, viewport.h, isDark)
+  const hasWallpaper = Boolean(wallpaperUrl)
   const fallbackOpacity = Math.max(0, Math.min(1, intensity / 100))
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.body) return
+    document.body.dataset.wallpaper = hasWallpaper ? 'on' : 'off'
+    if (!hasWallpaper) {
+      lastNotifiedWallpaperRef.current = null
+    }
+    return () => {
+      if (document.body) {
+        document.body.dataset.wallpaper = 'off'
+      }
+    }
+  }, [hasWallpaper])
+
+  const handleWallpaperLoad = () => {
+    if (!wallpaperUrl || lastNotifiedWallpaperRef.current === wallpaperUrl) return
+    lastNotifiedWallpaperRef.current = wallpaperUrl
+    // Trigger a single background snapshot refresh for Clear Liquid Glass hosts once artwork decodes.
+    window.dispatchEvent(new Event('resize'))
+  }
 
   return (
     <div
@@ -44,6 +85,7 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
             src={wallpaperUrl}
             alt=""
             decoding="async"
+            onLoad={handleWallpaperLoad}
             data-optical-wallpaper-img=""
             className="h-full w-full object-cover object-center"
             style={{ opacity: `var(--prisme-wallpaper-opacity, ${fallbackOpacity})` }}
@@ -53,8 +95,8 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
             className="absolute inset-0"
             style={{
               background: isDark
-                ? 'linear-gradient(180deg, rgba(11,14,20,var(--prisme-scrim-top,0.08)) 0%, rgba(11,14,20,var(--prisme-scrim-mid,0.12)) 55%, rgba(11,14,20,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)'
-                : 'linear-gradient(180deg, rgba(244,239,230,var(--prisme-scrim-top,0.08)) 0%, rgba(244,239,230,var(--prisme-scrim-mid,0.12)) 55%, rgba(244,239,230,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)',
+                ? 'linear-gradient(180deg, rgba(11,14,20,var(--prisme-scrim-top,0.18)) 0%, rgba(11,14,20,var(--prisme-scrim-mid,0.12)) 55%, rgba(11,14,20,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)'
+                : 'linear-gradient(180deg, rgba(239,232,220,var(--prisme-scrim-top,0.18)) 0%, rgba(239,232,220,var(--prisme-scrim-mid,0.12)) 55%, rgba(239,232,220,var(--prisme-scrim-bottom,0.20)) 82%, var(--prisme-bg) 100%)',
             }}
           />
         </div>
@@ -71,7 +113,7 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({ isDark, intensity
               : `radial-gradient(60% 46% at 15% 6%, color-mix(in srgb, ${accentHex} 28%, transparent) 0%, transparent 72%),
                  radial-gradient(54% 44% at 85% 10%, rgba(186, 152, 118, 0.28) 0%, transparent 70%),
                  radial-gradient(44% 34% at 52% 38%, rgba(132, 162, 208, 0.18) 0%, transparent 72%),
-                 linear-gradient(180deg, #fbf7f0 0%, #f5efe5 52%, #f4efe6 100%)`,
+                 linear-gradient(180deg, #faf5ec 0%, #f2ebe0 52%, #efe8dc 100%)`,
           }}
         >
           {/* Optical prism discs & hairline grid that clear Liquid Glass lenses refract smoothly */}

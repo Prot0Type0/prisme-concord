@@ -1,5 +1,6 @@
 package dev.prisme.concord
 
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -26,7 +27,10 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * UI-process JS <-> Kotlin bridge exposed as `window.PrismeConcordBridge`.
@@ -40,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class PrismeConcordBridge(
     private val context: Context,
-    private val webView: WebView,
+    initialWebView: WebView,
     private val ipcClient: VpnIpcClient,
     private val host: HostActions,
 ) {
@@ -55,9 +59,18 @@ class PrismeConcordBridge(
 
     private val app = context.applicationContext as PrismeApp
     private val packManager = app.packManager
+    private val webViewRef = AtomicReference(initialWebView)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lastDeliveredIpcGeneration = AtomicInteger(0)
+    private val cachedVpnSettingsJson = AtomicReference<String?>(null)
+    private val cachedProfilesJson = AtomicReference<String?>(null)
+    private val cachedBypassPackagesJson = AtomicReference<String?>(null)
+    private val pendingDeepLinkJson = AtomicReference<String?>(null)
+    private val pendingOpenTab = AtomicReference<String?>(null)
+
+    @Volatile
+    private var inFlightIpcGeneration: Int = 0
 
     @Volatile
     private var destroyed = false
@@ -67,6 +80,14 @@ class PrismeConcordBridge(
 
     @Volatile
     var safeBottomDp: Int = 0
+
+    fun attachWebView(newWebView: WebView) {
+        webViewRef.set(newWebView)
+        lastDeliveredIpcGeneration.set(0)
+        mainHandler.post { inFlightIpcGeneration = 0 }
+    }
+
+    fun wasInitialReadyObserved(): Boolean = lastDeliveredIpcGeneration.get() > 0
 
     fun onRpcMessageFromVpn(rawJson: String) {
         val quoted = quoteJsString(rawJson)
@@ -81,17 +102,9 @@ class PrismeConcordBridge(
     }
 
     fun onIpcReconnected(generation: Int) {
-        if (generation > 0) {
-            var shouldEmit = false
-            while (true) {
-                val cur = lastDeliveredIpcGeneration.get()
-                if (generation <= cur) break
-                if (lastDeliveredIpcGeneration.compareAndSet(cur, generation)) {
-                    shouldEmit = true
-                    break
-                }
-            }
-            if (!shouldEmit) return
+        if (destroyed) return
+        if (generation > 0 && generation <= lastDeliveredIpcGeneration.get()) {
+            return
         }
         val payload = JSONObject()
             .put("ready", true)
@@ -100,12 +113,98 @@ class PrismeConcordBridge(
             .put("reason", "ipc_reconnected")
             .toString()
         val quoted = quoteJsString(payload)
-        val js = "if(typeof window.__prismeIpcReconnected==='function'){window.__prismeIpcReconnected($quoted);}"
-        evaluateJsSafe(js)
+        val js = "(function(){if(typeof window.__prismeIpcReconnected==='function'){window.__prismeIpcReconnected($quoted);return true;}return false;})();"
+        mainHandler.post {
+            if (destroyed) return@post
+            if (generation > 0 && (generation <= lastDeliveredIpcGeneration.get() || generation <= inFlightIpcGeneration)) {
+                return@post
+            }
+            if (generation > 0) {
+                inFlightIpcGeneration = generation
+            }
+            runCatching {
+                webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
+                    if (generation > 0 && inFlightIpcGeneration == generation) {
+                        inFlightIpcGeneration = 0
+                    }
+                    if (!destroyed && rawResult?.trim() == "true" && generation > 0) {
+                        lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, generation) }
+                    }
+                }
+            }.onFailure {
+                if (generation > 0 && inFlightIpcGeneration == generation) {
+                    inFlightIpcGeneration = 0
+                }
+            }
+        }
+    }
+
+    fun deliverOrQueueDeepLink(url: String, name: String) {
+        val payload = JSONObject()
+            .put("url", url)
+            .put("name", name)
+            .toString()
+        pendingDeepLinkJson.set(payload)
+        tryPushPendingDeepLink()
+    }
+
+    fun deliverOrQueueOpenTab(tab: String) {
+        pendingOpenTab.set(tab)
+        tryPushPendingOpenTab()
+    }
+
+    fun flushPendingUiIntents() {
+        tryPushPendingOpenTab()
+        tryPushPendingDeepLink()
+    }
+
+    fun invalidateProfilesCache() {
+        cachedProfilesJson.set(null)
+    }
+
+    private fun tryPushPendingDeepLink() {
+        if (destroyed) return
+        mainHandler.post {
+            if (destroyed) return@post
+            val json = pendingDeepLinkJson.getAndSet(null) ?: return@post
+            val quoted = quoteJsString(json)
+            val js = "(function(){if(typeof window.__prismeDeepLink==='function'){window.__prismeDeepLink($quoted);return true;}return false;})();"
+            val dispatched = runCatching {
+                webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
+                    if (!destroyed && rawResult?.trim() != "true") {
+                        pendingDeepLinkJson.compareAndSet(null, json)
+                    }
+                }
+            }.isSuccess
+            if (!dispatched) {
+                pendingDeepLinkJson.compareAndSet(null, json)
+            }
+        }
+    }
+
+    private fun tryPushPendingOpenTab() {
+        if (destroyed) return
+        mainHandler.post {
+            if (destroyed) return@post
+            val tab = pendingOpenTab.getAndSet(null) ?: return@post
+            val quoted = quoteJsString(tab)
+            val js = "(function(){if(typeof window.__prismeOpenTab==='function'){window.__prismeOpenTab($quoted);return true;}return false;})();"
+            val dispatched = runCatching {
+                webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
+                    if (!destroyed && rawResult?.trim() != "true") {
+                        pendingOpenTab.compareAndSet(null, tab)
+                    }
+                }
+            }.isSuccess
+            if (!dispatched) {
+                pendingOpenTab.compareAndSet(null, tab)
+            }
+        }
     }
 
     fun resetWebRpcSession() {
         lastDeliveredIpcGeneration.set(0)
+        mainHandler.post { inFlightIpcGeneration = 0 }
         ipcClient.sendRpcReset()
     }
 
@@ -121,8 +220,14 @@ class PrismeConcordBridge(
             (function(){
               var r = document.documentElement;
               if (r && r.style) {
-                r.style.setProperty('--safe-top', '${topDp}px');
-                r.style.setProperty('--safe-bottom', '${bottomDp}px');
+                var topVal = '${topDp}px';
+                var botVal = '${bottomDp}px';
+                if (r.style.getPropertyValue('--safe-top') !== topVal) {
+                  r.style.setProperty('--safe-top', topVal);
+                }
+                if (r.style.getPropertyValue('--safe-bottom') !== botVal) {
+                  r.style.setProperty('--safe-bottom', botVal);
+                }
               }
               if (typeof window.__prismeInsets === 'function') {
                 window.__prismeInsets($topDp, $bottomDp);
@@ -148,7 +253,7 @@ class PrismeConcordBridge(
         if (destroyed) return
         mainHandler.post {
             if (!destroyed) {
-                runCatching { webView.evaluateJavascript(script, null) }
+                runCatching { webViewRef.get().evaluateJavascript(script, null) }
             }
         }
     }
@@ -161,7 +266,9 @@ class PrismeConcordBridge(
 
     @JavascriptInterface
     fun getBridgeInfo(): String {
-        val status = runCatching { ipcClient.callCtlSync("getStatus", timeoutMs = 4_000L) }.getOrNull()
+        val status = runCatching {
+            ipcClient.callCtlSync("getStatus", timeoutMs = 4_000L, connectTimeoutMs = 1_500L)
+        }.getOrNull()
         val vpn = status?.optJSONObject("vpn") ?: ipcClient.cachedVpnState.get()
         if (status?.optJSONObject("vpn") != null) {
             ipcClient.cachedVpnState.set(vpn)
@@ -170,7 +277,7 @@ class PrismeConcordBridge(
         val coreError = status?.optNullableString("coreError") ?: ipcClient.cachedCoreError
         val activeProfileId = status?.optNullableString("activeProfileId")
             ?: vpn.optNullableString("activeProfileId")
-        val gen = ipcClient.lastReadyGeneration
+        val gen = if (rpcReady) ipcClient.lastReadyGeneration else 0
         if (rpcReady && gen > 0) {
             lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, gen) }
         }
@@ -191,13 +298,85 @@ class PrismeConcordBridge(
     }
 
     @JavascriptInterface
+    fun consumePendingDeepLink(): String {
+        return pendingDeepLinkJson.getAndSet(null) ?: ""
+    }
+
+    @JavascriptInterface
+    fun consumePendingOpenTab(): String {
+        return pendingOpenTab.getAndSet(null) ?: ""
+    }
+
+    /**
+     * Reads plain clipboard text while the Activity is in the foreground (bounded to 16 KiB UTF-8).
+     * Runs on the Main thread using the Activity [context] so Android 8.x `ClipboardManager`
+     * creation never fails on Chromium's non-Looper `JavaBridge` thread and Android 14+ display
+     * focus matches the Activity window. Returns `""` when backgrounded, empty, or unavailable.
+     */
+    @JavascriptInterface
+    fun readClipboardText(): String {
+        if (destroyed || !host.isForeground()) {
+            return ""
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardTextOnMainThread()
+        }
+        val result = AtomicReference("")
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            try {
+                result.set(readClipboardTextOnMainThread())
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) {
+            return ""
+        }
+        return try {
+            if (latch.await(CLIPBOARD_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                result.get()
+            } else {
+                Log.w(TAG, "readClipboardText timed out waiting for main thread")
+                ""
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            ""
+        }
+    }
+
+    private fun readClipboardTextOnMainThread(): String {
+        if (destroyed || !host.isForeground()) {
+            return ""
+        }
+        return try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return ""
+            if (!clipboard.hasPrimaryClip()) return ""
+            val clip = clipboard.primaryClip ?: return ""
+            if (clip.itemCount <= 0) return ""
+            val item = clip.getItemAt(0) ?: return ""
+            val raw = item.text?.toString()
+                ?: item.uri?.toString()
+                ?: return ""
+            truncateUtf8(raw, MAX_CLIPBOARD_BYTES)
+        } catch (t: Throwable) {
+            Log.w(TAG, "readClipboardText failed: ${t.message}")
+            ""
+        }
+    }
+
+    @JavascriptInterface
     fun sendRpc(rawJson: String): String {
         return ipcClient.sendRpcSync(rawJson)
     }
 
     @JavascriptInterface
     fun getVpnState(): String {
-        val status = runCatching { ipcClient.callCtlSync("getStatus", timeoutMs = 2_500L) }.getOrNull()
+        val status = runCatching {
+            ipcClient.callCtlSync("getStatus", timeoutMs = 2_500L, connectTimeoutMs = 1_200L)
+        }.getOrNull()
         val vpn = status?.optJSONObject("vpn") ?: ipcClient.cachedVpnState.get()
         if (status?.optJSONObject("vpn") != null) {
             ipcClient.cachedVpnState.set(vpn)
@@ -217,7 +396,7 @@ class PrismeConcordBridge(
     @JavascriptInterface
     fun stopVpn() {
         bridgeScope.launch {
-            val sent = runCatching { ipcClient.callCtl("stopVpn", timeoutMs = 4_000L) }.isSuccess
+            val sent = runCatchingNonCancellation { ipcClient.callCtl("stopVpn", timeoutMs = 4_000L) }.isSuccess
             if (!sent) {
                 PrismeVpnService.requestStop(app)
             }
@@ -236,9 +415,9 @@ class PrismeConcordBridge(
     @JavascriptInterface
     fun restartVpn() {
         val state = ipcClient.cachedVpnState.get().optNullableString("state") ?: "OFF"
-        if (state == "CONNECTED" && VpnService.prepare(app) == null) {
+        if ((state == "CONNECTED" || state == "STARTING") && VpnService.prepare(app) == null) {
             bridgeScope.launch {
-                val sent = runCatching { ipcClient.callCtl("restartVpn", timeoutMs = 5_000L) }.isSuccess
+                val sent = runCatchingNonCancellation { ipcClient.callCtl("restartVpn", timeoutMs = 5_000L) }.isSuccess
                 if (!sent && !destroyed && !ipcClient.isPaused() && !ipcClient.isClosed() && host.isForeground()) {
                     runCatching { PrismeVpnService.requestRestart(app) }
                         .onFailure { Log.w(TAG, "Fallback requestRestart skipped: ${it.message}") }
@@ -252,10 +431,18 @@ class PrismeConcordBridge(
     @JavascriptInterface
     fun listProfiles(): String {
         return try {
-            val res = ipcClient.callCtlSync("listProfiles", timeoutMs = 5_000L)
-            (res.optJSONArray("profiles") ?: JSONArray()).toString()
-        } catch (_: Throwable) {
-            "[]"
+            val res = ipcClient.callCtlSync("listProfiles", timeoutMs = 5_000L, connectTimeoutMs = 1_200L)
+            val json = (res.optJSONArray("profiles") ?: JSONArray()).toString()
+            cachedProfilesJson.set(json)
+            json
+        } catch (t: Throwable) {
+            cachedProfilesJson.get() ?: JSONObject()
+                .put("ok", false)
+                .put("transient", true)
+                .put("code", "ipc_connecting")
+                .put("error", t.message ?: "VPN core IPC is connecting")
+                .put("profiles", JSONArray())
+                .toString()
         }
     }
 
@@ -268,6 +455,7 @@ class PrismeConcordBridge(
                     JSONObject().put("name", name).put("url", url),
                     timeoutMs = 45_000L,
                 )
+                cachedProfilesJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
                 completeAsyncCallback(
@@ -287,6 +475,7 @@ class PrismeConcordBridge(
                 JSONObject().put("name", name).put("yaml", yaml).put("sourceType", "yaml"),
                 timeoutMs = 15_000L,
             )
+            cachedProfilesJson.set(null)
             JSONObject()
                 .put("ok", true)
                 .put("profile", res.optJSONObject("profile"))
@@ -312,6 +501,7 @@ class PrismeConcordBridge(
     fun selectProfile(id: String): String {
         return try {
             val res = ipcClient.callCtlSync("selectProfile", JSONObject().put("id", id), timeoutMs = 8_000L)
+            cachedProfilesJson.set(null)
             JSONObject()
                 .put("ok", true)
                 .put("profile", res.optJSONObject("profile"))
@@ -329,6 +519,7 @@ class PrismeConcordBridge(
         bridgeScope.launch {
             try {
                 val res = ipcClient.callCtl("refreshProfile", JSONObject().put("id", id), timeoutMs = 45_000L)
+                cachedProfilesJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
                 completeAsyncCallback(
@@ -344,7 +535,11 @@ class PrismeConcordBridge(
     fun deleteProfile(id: String): String {
         return try {
             val res = ipcClient.callCtlSync("deleteProfile", JSONObject().put("id", id), timeoutMs = 6_000L)
-            JSONObject().put("ok", res.optBoolean("ok", false)).toString()
+            val removed = res.optBoolean("ok", false)
+            if (removed) {
+                cachedProfilesJson.set(null)
+            }
+            JSONObject().put("ok", removed).toString()
         } catch (t: Throwable) {
             JSONObject()
                 .put("ok", false)
@@ -361,6 +556,7 @@ class PrismeConcordBridge(
                 val installed = pm.getInstalledApplications(PackageManager.GET_META_DATA)
                 val bypassedArr = ipcClient.callCtl("getBypassPackages", timeoutMs = 4_000L)
                     .optJSONArray("packages") ?: JSONArray()
+                cachedBypassPackagesJson.set(bypassedArr.toString())
                 val bypassed = HashSet<String>(bypassedArr.length())
                 for (i in 0 until bypassedArr.length()) {
                     if (!bypassedArr.isNull(i)) {
@@ -411,10 +607,18 @@ class PrismeConcordBridge(
     @JavascriptInterface
     fun getBypassPackages(): String {
         return try {
-            val res = ipcClient.callCtlSync("getBypassPackages", timeoutMs = 4_000L)
-            (res.optJSONArray("packages") ?: JSONArray()).toString()
-        } catch (_: Throwable) {
-            "[]"
+            val res = ipcClient.callCtlSync("getBypassPackages", timeoutMs = 4_000L, connectTimeoutMs = 1_200L)
+            val json = (res.optJSONArray("packages") ?: JSONArray()).toString()
+            cachedBypassPackagesJson.set(json)
+            json
+        } catch (t: Throwable) {
+            cachedBypassPackagesJson.get() ?: JSONObject()
+                .put("ok", false)
+                .put("transient", true)
+                .put("code", "ipc_connecting")
+                .put("error", t.message ?: "VPN core IPC is connecting")
+                .put("packages", JSONArray())
+                .toString()
         }
     }
 
@@ -428,11 +632,15 @@ class PrismeConcordBridge(
                 val pkg = arr.optString(i).trim()
                 if (pkg.isNotEmpty()) cleaned.put(pkg)
             }
-            ipcClient.callCtlSync(
+            val res = ipcClient.callCtlSync(
                 "setBypassPackages",
                 JSONObject().put("packages", cleaned),
                 timeoutMs = 6_000L,
-            ).toString()
+            )
+            if (res.optBoolean("ok", false)) {
+                cachedBypassPackagesJson.set(cleaned.toString())
+            }
+            res.toString()
         } catch (t: Throwable) {
             JSONObject()
                 .put("ok", false)
@@ -444,10 +652,19 @@ class PrismeConcordBridge(
     @JavascriptInterface
     fun getVpnSettings(): String {
         return try {
-            val res = ipcClient.callCtlSync("getVpnSettings", timeoutMs = 4_000L)
-            (res.optJSONObject("settings") ?: VpnSettings().toJson()).toString()
-        } catch (_: Throwable) {
-            VpnSettings().toJson().toString()
+            val res = ipcClient.callCtlSync("getVpnSettings", timeoutMs = 4_000L, connectTimeoutMs = 1_200L)
+            val settingsObj = res.optJSONObject("settings")
+                ?: throw IllegalStateException("Missing settings payload from :vpn")
+            val json = settingsObj.toString()
+            cachedVpnSettingsJson.set(json)
+            json
+        } catch (t: Throwable) {
+            cachedVpnSettingsJson.get() ?: JSONObject()
+                .put("ok", false)
+                .put("transient", true)
+                .put("code", "ipc_connecting")
+                .put("error", t.message ?: "VPN core IPC is connecting")
+                .toString()
         }
     }
 
@@ -455,11 +672,14 @@ class PrismeConcordBridge(
     fun updateVpnSettings(partialJson: String): String {
         return try {
             val patch = JSONObject(partialJson)
-            ipcClient.callCtlSync(
+            val res = ipcClient.callCtlSync(
                 "updateVpnSettings",
                 JSONObject().put("settings", patch),
                 timeoutMs = 15_000L,
-            ).toString()
+            )
+            val updated = res.optJSONObject("settings")
+            cachedVpnSettingsJson.set(updated?.toString())
+            res.toString()
         } catch (t: Throwable) {
             JSONObject()
                 .put("ok", false)
@@ -478,6 +698,8 @@ class PrismeConcordBridge(
                     JSONObject().put("settings", patch),
                     timeoutMs = 185_000L,
                 )
+                val updated = res.optJSONObject("settings")
+                cachedVpnSettingsJson.set(updated?.toString())
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
                 completeAsyncCallback(
@@ -509,7 +731,7 @@ class PrismeConcordBridge(
         bridgeScope.launch {
             try {
                 val uiMem = VpnIpcProtocol.collectCurrentProcessMemory(includeGraphics = true)
-                val vpnMem = runCatching {
+                val vpnMem = runCatchingNonCancellation {
                     ipcClient.callCtl("getVpnMemory", timeoutMs = 3_000L)
                 }.getOrElse {
                     fallbackVpnMemoryJson()
@@ -766,31 +988,35 @@ class PrismeConcordBridge(
     fun checkForUpdatesAsync(reqId: String) {
         bridgeScope.launch {
             try {
-                val connected = ipcClient.awaitConnected(3_500L)
-                val result = if (connected) {
-                    ipcClient.callCtl(
-                        "checkForUpdates",
+                // Fail-closed: never fall back to direct UI-process HTTP/DNS requests because
+                // this package UID is excluded from TUN; always route via :vpn IPC.
+                val connected = ipcClient.awaitConnected(5_000L)
+                if (!connected) {
+                    completeAsyncCallback(
+                        reqId,
+                        false,
                         JSONObject()
-                            .put("currentVersion", BuildConfig.VERSION_NAME)
-                            .put("githubRepo", BuildConfig.GITHUB_REPO),
-                        timeoutMs = 45_000L,
+                            .put("transient", true)
+                            .put("code", "ipc_connecting")
+                            .put("error", "VPN core IPC is connecting; please retry update check shortly"),
                     )
-                } else {
-                    val vpnState = ipcClient.cachedVpnState.get().optNullableString("state") ?: "OFF"
-                    if (vpnState == "CONNECTED" || vpnState == "STARTING") {
-                        throw IllegalStateException("VPN IPC disconnected while tunnel is active")
-                    }
-                    GitHubReleaseChecker.checkLatestRelease(
-                        currentVersion = BuildConfig.VERSION_NAME,
-                        rawGithubRepo = BuildConfig.GITHUB_REPO,
-                    )
+                    return@launch
                 }
+                val result = ipcClient.callCtl(
+                    "checkForUpdates",
+                    JSONObject()
+                        .put("currentVersion", BuildConfig.VERSION_NAME)
+                        .put("githubRepo", BuildConfig.GITHUB_REPO),
+                    timeoutMs = 45_000L,
+                )
                 completeAsyncCallback(reqId, true, result)
             } catch (t: Throwable) {
                 completeAsyncCallback(
                     reqId,
                     false,
-                    JSONObject().put("error", t.message ?: "Failed to check for updates"),
+                    JSONObject()
+                        .put("transient", !ipcClient.isConnected())
+                        .put("error", t.message ?: "Failed to check for updates"),
                 )
             }
         }
@@ -805,6 +1031,7 @@ class PrismeConcordBridge(
                     JSONObject().put("key", key),
                     timeoutMs = 45_000L,
                 )
+                cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
                 completeAsyncCallback(
@@ -825,6 +1052,7 @@ class PrismeConcordBridge(
                     JSONObject().put("key", key),
                     timeoutMs = 10_000L,
                 )
+                cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
                 completeAsyncCallback(
@@ -923,5 +1151,30 @@ class PrismeConcordBridge(
         private const val TAG = "PrismeConcordBridge"
         private const val MAX_CERT_PEM_CHARS = 65_536
         private const val MAX_PREFS_EXPORT_CHARS = 2 * 1024 * 1024
+        private const val MAX_CLIPBOARD_BYTES = 16 * 1024
+        private const val CLIPBOARD_READ_TIMEOUT_MS = 500L
+
+        internal fun truncateUtf8(text: String, maxBytes: Int): String {
+            if (text.isEmpty() || maxBytes <= 0) return ""
+            if (text.length * 4 <= maxBytes) return text
+            val sb = StringBuilder(minOf(text.length, maxBytes))
+            var usedBytes = 0
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                val utf8Len = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (usedBytes + utf8Len > maxBytes) break
+                sb.append(text, i, i + charCount)
+                usedBytes += utf8Len
+                i += charCount
+            }
+            return sb.toString()
+        }
     }
 }

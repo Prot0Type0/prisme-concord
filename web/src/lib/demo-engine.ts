@@ -104,7 +104,7 @@ export function sanitizeVpnSettingsPatch(raw: unknown): Partial<VpnSettings> {
     out.testTimeoutMs = Math.max(1000, Math.min(30_000, Math.round(src.testTimeoutMs)))
   }
   if (typeof src.testConcurrency === 'number' && Number.isFinite(src.testConcurrency)) {
-    out.testConcurrency = Math.max(1, Math.min(24, Math.round(src.testConcurrency)))
+    out.testConcurrency = Math.max(1, Math.min(32, Math.round(src.testConcurrency)))
   }
   if (typeof src.logLevel === 'string' && VALID_LOG_LEVELS.has(src.logLevel as LogLevel)) {
     out.logLevel = src.logLevel as LogLevel
@@ -164,6 +164,64 @@ export function sanitizeVpnSettingsPatch(raw: unknown): Partial<VpnSettings> {
   }
 
   return out
+}
+
+/**
+ * Validates and sanitizes an explicit user/RPC VpnSettings update patch.
+ * Unlike `sanitizeVpnSettingsPatch` (which silently strips corrupted fields when recovering
+ * persisted JSON), this rejects invalid `mixedPort` values (outside 0 or 1024..65535),
+ * invalid Tailscale/AI fields, and empty patches so callers never receive a false-positive save.
+ */
+export function validateVpnSettingsPatch(
+  raw: unknown
+): { ok: true; patch: Partial<VpnSettings> } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Invalid settings patch.' }
+  }
+  const src = raw as Record<string, unknown>
+
+  if (Object.prototype.hasOwnProperty.call(src, 'mixedPort') && src.mixedPort !== undefined) {
+    if (typeof src.mixedPort !== 'number' || !Number.isFinite(src.mixedPort)) {
+      return { ok: false, error: 'Mixed port must be 0 or between 1024 and 65535.' }
+    }
+    const port = Math.round(src.mixedPort)
+    if (port !== 0 && (port < 1024 || port > 65535)) {
+      return { ok: false, error: 'Mixed port must be 0 or between 1024 and 65535.' }
+    }
+  }
+
+  if (
+    typeof src.tailscaleDialerProxy === 'string' &&
+    src.tailscaleDialerProxy.trim().toUpperCase() === 'TAILSCALE'
+  ) {
+    return { ok: false, error: 'TAILSCALE cannot be used as its own dialer proxy.' }
+  }
+  if (typeof src.tailscaleHostname === 'string' && src.tailscaleHostname.trim().length > 63) {
+    return { ok: false, error: 'Tailscale hostname must be 63 characters or fewer.' }
+  }
+  if (typeof src.tailscaleControlUrl === 'string' && src.tailscaleControlUrl.trim().length > 0) {
+    const ctrl = src.tailscaleControlUrl.trim()
+    if (ctrl.includes('@')) {
+      return { ok: false, error: 'Control URL must not contain credentials.' }
+    }
+    try {
+      const u = new URL(ctrl)
+      if (u.protocol !== 'https:' || u.username || u.password) {
+        return { ok: false, error: 'Custom control URL must use https:// without userinfo.' }
+      }
+    } catch {
+      return { ok: false, error: 'Invalid custom control URL.' }
+    }
+  }
+  if (typeof src.aiSystemPrompt === 'string' && src.aiSystemPrompt.length > 800) {
+    return { ok: false, error: 'AI system prompt must be 800 characters or fewer.' }
+  }
+
+  const sanitized = sanitizeVpnSettingsPatch(src)
+  if (Object.keys(sanitized).length === 0) {
+    return { ok: false, error: 'Settings patch contains no valid fields.' }
+  }
+  return { ok: true, patch: sanitized }
 }
 
 const INITIAL_PROFILES: ProfileRecord[] = [
@@ -757,18 +815,16 @@ export class DemoConcordEngine {
   }
 
   updateVpnSettings(patch: Partial<VpnSettings>): { ok: boolean; settings: VpnSettings; restartRequired: boolean; error?: string } {
-    if (
-      typeof patch.tailscaleDialerProxy === 'string' &&
-      patch.tailscaleDialerProxy.trim().toUpperCase() === 'TAILSCALE'
-    ) {
+    const validated = validateVpnSettingsPatch(patch)
+    if (!validated.ok) {
       return {
         ok: false,
         settings: { ...this.vpnSettings },
         restartRequired: false,
-        error: 'TAILSCALE cannot be used as its own dialer-proxy.',
+        error: validated.error,
       }
     }
-    const sanitizedPatch = sanitizeVpnSettingsPatch(patch)
+    const sanitizedPatch = validated.patch
     const providerChanged =
       sanitizedPatch.aiProvider !== undefined &&
       sanitizedPatch.aiProvider !== this.vpnSettings.aiProvider
@@ -1630,12 +1686,18 @@ export class DemoConcordEngine {
   }
 
   deleteProfile(id: string): { ok: boolean; error?: string } {
-    if (this.profiles.length <= 1) {
-      return { ok: false, error: 'At least one profile must remain installed.' }
+    const existed = this.profiles.some((p) => p.id === id)
+    if (!existed) {
+      return { ok: false, error: 'Profile not found.' }
     }
     this.profiles = this.profiles.filter((p) => p.id !== id)
     if (this.vpnState.activeProfileId === id) {
       this.vpnState.activeProfileId = this.profiles[0]?.id ?? null
+      if (!this.vpnState.activeProfileId && this.vpnState.state === 'CONNECTED') {
+        this.vpnState = { ...this.vpnState, state: 'OFF', error: null, uptimeSec: 0 }
+        this.general.tun.enable = false
+        this.connections = []
+      }
       try {
         if (this.vpnState.activeProfileId) {
           localStorage.setItem(DEMO_STORAGE_ACTIVE, this.vpnState.activeProfileId)

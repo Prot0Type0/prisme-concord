@@ -802,6 +802,16 @@ export interface NativePrismeBridge {
   // v7 Bridge Contract: Native preferences JSON export & async settings apply
   exportPreferencesJson?: (jsonText: string) => string
   updateVpnSettingsAsync?: (reqId: string, partialJson: string) => void
+  // v8 Bridge Contract: Deep Link & Open Tab pending queues
+  consumePendingDeepLink?: () => string
+  consumePendingOpenTab?: () => string
+  // v9 Bridge Contract: Foreground-only native clipboard read
+  readClipboardText?: () => string
+}
+
+export interface DeepLinkPayload {
+  url: string
+  name?: string
 }
 
 declare global {
@@ -812,5 +822,8 @@ declare global {
     __prismeBridgeCallback?: (reqId: string, ok: boolean, payloadJson: string) => void
     __prismeInsets?: (topPx: number, bottomPx: number) => void
     __prismeIpcReconnected?: (infoJson: string) => void
+    __prismeDeepLink?: (payloadJson: string) => void
+    __prismeOpenTab?: (tabName: string) => void
+    __prismeHandleBack?: () => boolean
   }
 }

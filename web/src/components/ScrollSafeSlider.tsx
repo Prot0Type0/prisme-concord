@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Minus, Plus } from 'lucide-react'
+import { useOptionalI18n } from '@/lib/i18n'
 
 export type ScrollSafeGestureLock = 'pending' | 'horizontal' | 'vertical'
 
@@ -64,6 +65,7 @@ export function ScrollSafeSlider({
   onChange,
   disabled = false,
 }: ScrollSafeSliderProps) {
+  const i18n = useOptionalI18n()
   const trackRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{
     pointerId: number
@@ -74,6 +76,13 @@ export function ScrollSafeSlider({
     lock: ScrollSafeGestureLock
   } | null>(null)
   const [dragging, setDragging] = useState(false)
+
+  useEffect(() => {
+    if (disabled && dragRef.current) {
+      dragRef.current = null
+      setDragging(false)
+    }
+  }, [disabled])
 
   const span = Math.max(1e-6, max - min)
   const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100))
@@ -90,6 +99,8 @@ export function ScrollSafeSlider({
     startedOnThumb: boolean
   ) => {
     if (disabled || (e.pointerType === 'mouse' && e.button !== 0)) return
+    // Multi-touch guard: ignore secondary pointers while a drag gesture is already active.
+    if (dragRef.current !== null) return
     dragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -111,6 +122,10 @@ export function ScrollSafeSlider({
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const st = dragRef.current
     if (!st || st.pointerId !== e.pointerId) return
+    if (disabled) {
+      endDrag(e)
+      return
+    }
     if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
       endDrag(e)
       return
@@ -203,14 +218,14 @@ export function ScrollSafeSlider({
         <button
           type="button"
           disabled={disabled || value <= min}
-          aria-label={`${label} −`}
+          aria-label={`${label} ${i18n?.t('a11y.decrease') ?? '−'}`}
           onClick={() => stepBy(-1)}
-          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
+          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
         >
           <Minus className="size-4" />
         </button>
 
-        {/* Track area: touch-pan-y lets vertical scrolls pass smoothly; single tap never jumps */}
+        {/* Track area: touch-pan-y lets vertical scrolls pass smoothly; locks to touch-none while dragging */}
         <div
           ref={trackRef}
           data-slider-track=""
@@ -227,7 +242,9 @@ export function ScrollSafeSlider({
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
           onLostPointerCapture={endDrag}
-          className="relative flex h-11 min-w-0 flex-1 touch-pan-y items-center select-none"
+          className={`relative flex h-11 min-w-0 flex-1 items-center select-none ${
+            dragging ? 'touch-none' : 'touch-pan-y'
+          }`}
         >
           <div className="relative h-2 w-full overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.12]">
             <div
@@ -274,9 +291,9 @@ export function ScrollSafeSlider({
         <button
           type="button"
           disabled={disabled || value >= max}
-          aria-label={`${label} +`}
+          aria-label={`${label} ${i18n?.t('a11y.increase') ?? '+'}`}
           onClick={() => stepBy(1)}
-          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
+          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
         >
           <Plus className="size-4" />
         </button>

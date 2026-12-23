@@ -29,6 +29,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ MAX_PACK_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_SINGLE_FILE_BYTES = 16 * 1024 * 1024        # 16 MiB
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024            # 1 MiB
 MAX_ENTRY_COUNT = 160                           # Web + Android universal cap
+MAX_RAW_ZIP_ENTRIES = 600                       # Aligned with web/src/lib/pack-loader.ts & Android PackManager
 
 SAFE_PACK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -320,6 +322,55 @@ def check_allowed_extension(rel_path: str) -> None:
             f"Disallowed file extension {ext!r} for {rel_path!r}. "
             f"Allowed: {sorted(ALLOWED_EXTS)}"
         )
+
+
+def is_ignored_archive_metadata(raw_path: str) -> bool:
+    """Return True for macOS Finder / AppleDouble metadata entries skipped by Android PackManager."""
+    segments = [seg for seg in raw_path.split("/") if seg]
+    if not segments:
+        return False
+    if "__MACOSX" in segments:
+        return True
+    leaf = segments[-1]
+    return leaf == ".DS_Store" or leaf.startswith("._")
+
+
+def strip_single_top_level_dir(
+    raw_payload: dict[str, bytes], top_level_segments: set[str]
+) -> dict[str, bytes]:
+    """Unwrap archives whose contents live under a single top-level folder containing pack.json."""
+    if "pack.json" in raw_payload:
+        return raw_payload
+    if len(top_level_segments) == 1:
+        top_dir = next(iter(top_level_segments))
+        prefix = f"{top_dir}/"
+        if f"{prefix}pack.json" in raw_payload and all(k.startswith(prefix) for k in raw_payload):
+            return {k[len(prefix):]: v for k, v in raw_payload.items()}
+    return raw_payload
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_bounded_bytes(path: Path, max_bytes: int, label: str) -> bytes:
+    """Check `st_size` before reading file bytes into memory to prevent OOM on oversized inputs."""
+    limit_desc = (
+        "1 MiB"
+        if max_bytes == MAX_MANIFEST_BYTES
+        else f"{max_bytes // (1024 * 1024)} MiB"
+    )
+    st = path.stat()
+    if st.st_size > max_bytes:
+        raise PackError(f"{label} ({st.st_size} bytes) exceeds {limit_desc} limit.")
+    data = path.read_bytes()
+    if len(data) > max_bytes:
+        raise PackError(f"{label} ({len(data)} bytes) exceeds {limit_desc} limit.")
+    return data
 
 
 def validate_theme_hint(value: Any, ctx: str) -> None:
@@ -622,12 +673,29 @@ def validate_rig_manifest(
             if not isinstance(overrides, dict):
                 raise PackError(f"{rig_rel_path}: variant {vid!r} 'overrides' must be an object.")
             for target_id, ov in overrides.items():
+                if not isinstance(target_id, str) or target_id not in seen_ids:
+                    raise PackError(
+                        f"{rig_rel_path}: variant {vid!r} override references unknown layer id {target_id!r}."
+                    )
                 if ov is None:
                     continue
                 if isinstance(ov, str):
                     resolve_layer_ref(ov, f"{rig_rel_path}: variant {vid!r}.{target_id}")
-                elif isinstance(ov, dict) and (ov.get("file") or ov.get("src")):
-                    resolve_layer_ref(ov.get("file") or ov.get("src"), f"{rig_rel_path}: variant {vid!r}.{target_id}")
+                elif isinstance(ov, dict):
+                    raw_ov_ref = ov.get("file") if ov.get("file") is not None else ov.get("src")
+                    if raw_ov_ref is not None and not isinstance(raw_ov_ref, str):
+                        raise PackError(
+                            f"{rig_rel_path}: variant {vid!r} override for {target_id!r} has non-string file reference."
+                        )
+                    if isinstance(raw_ov_ref, str) and raw_ov_ref.strip():
+                        resolve_layer_ref(
+                            raw_ov_ref.strip(),
+                            f"{rig_rel_path}: variant {vid!r}.{target_id}",
+                        )
+                else:
+                    raise PackError(
+                        f"{rig_rel_path}: variant {vid!r} override for {target_id!r} must be a string, object, or null."
+                    )
 
     validate_dialogues(rig.get("dialogues"), f"{rig_rel_path}: dialogues")
     validate_interaction(rig.get("interaction"), f"{rig_rel_path}: interaction")
@@ -728,6 +796,8 @@ IMAGE_EXT_PRIORITY = {".webp": 0, ".avif": 1, ".jpg": 2, ".jpeg": 3, ".png": 4, 
 
 def discover_wallpapers(wallpapers_dir: Path) -> dict[str, Path]:
     found: dict[str, Path] = {}
+    if wallpapers_dir.is_symlink():
+        raise PackError(f"Symlink wallpapers directory rejected: {wallpapers_dir}")
     if not wallpapers_dir.is_dir():
         raise PackError(f"Wallpapers directory not found: {wallpapers_dir}")
     images = sorted(
@@ -748,6 +818,8 @@ def discover_wallpapers(wallpapers_dir: Path) -> dict[str, Path]:
 
 def discover_sprites(sprites_dir: Path) -> dict[str, Path]:
     found: dict[str, Path] = {}
+    if sprites_dir.is_symlink():
+        raise PackError(f"Symlink sprites directory rejected: {sprites_dir}")
     if not sprites_dir.is_dir():
         raise PackError(f"Sprites directory not found: {sprites_dir}")
     images = sorted(
@@ -767,19 +839,32 @@ def discover_sprites(sprites_dir: Path) -> dict[str, Path]:
 
 
 def load_prepared_directory(input_dir: Path) -> dict[str, bytes]:
+    if input_dir.is_symlink():
+        raise PackError(f"Symlinks are forbidden inside packs: {input_dir}")
     if not input_dir.is_dir():
         raise PackError(f"Input directory not found: {input_dir}")
     root = input_dir.resolve()
     payload: dict[str, bytes] = {}
+    total_bytes = 0
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise PackError(f"Symlinks are forbidden inside packs: {path}")
         if not path.is_file():
             continue
+        if len(payload) >= MAX_ENTRY_COUNT:
+            raise PackError(f"Pack exceeds limit of {MAX_ENTRY_COUNT} files.")
         rel = path.relative_to(root).as_posix()
         clean = validate_rel_path(rel)
         check_allowed_extension(clean)
-        data = path.read_bytes()
+        is_json = clean.lower().endswith(".json")
+        max_b = MAX_MANIFEST_BYTES if is_json else MAX_SINGLE_FILE_BYTES
+        label = f"Manifest {clean!r}" if is_json else f"File {clean!r}"
+        data = read_bounded_bytes(path, max_b, label)
+        total_bytes += len(data)
+        if total_bytes > MAX_PACK_UNCOMPRESSED_BYTES:
+            raise PackError(
+                f"Total uncompressed pack size ({total_bytes} bytes) exceeds 64 MiB limit."
+            )
         payload[clean] = data
     if "pack.json" not in payload:
         raise PackError(f"pack.json missing at root of {input_dir}")
@@ -804,6 +889,8 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
         explicit = getattr(args, cli_slug.replace("-", "_"), None)
         if explicit:
             p = Path(explicit)
+            if p.is_symlink():
+                raise PackError(f"Symlink wallpaper rejected for --{cli_slug}: {p}")
             if not p.is_file():
                 raise PackError(f"Wallpaper file not found for --{cli_slug}: {p}")
             detected_wp[slot_key] = p
@@ -812,10 +899,12 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
         src = detected_wp.get(slot_key)
         if not src:
             continue
+        if src.is_symlink():
+            raise PackError(f"Symlink wallpaper rejected for {slot_key}: {src}")
         ext = src.suffix.lower()
         check_allowed_extension(src.name)
         dest_rel = f"wallpapers/{cli_slug}{ext}"
-        payload[dest_rel] = src.read_bytes()
+        payload[dest_rel] = read_bounded_bytes(src, MAX_SINGLE_FILE_BYTES, f"File {dest_rel!r}")
         wallpapers_map[slot_key] = dest_rel
 
     companion_obj: dict[str, Any] = {}
@@ -824,11 +913,19 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
 
     rig_dict: dict[str, Any] | None = None
     if args.live2d_dir:
-        l2d_dir = Path(args.live2d_dir).resolve()
+        raw_l2d_dir = Path(args.live2d_dir)
+        if raw_l2d_dir.is_symlink():
+            raise PackError(f"Symlink --live2d-dir rejected: {raw_l2d_dir}")
+        l2d_dir = raw_l2d_dir.resolve()
         manifest_file = l2d_dir / "manifest.json"
+        if manifest_file.is_symlink():
+            raise PackError(f"Symlink manifest.json rejected in --live2d-dir: {manifest_file}")
         if not manifest_file.is_file():
             raise PackError(f"manifest.json not found in --live2d-dir: {l2d_dir}")
-        raw_rig = json.loads(manifest_file.read_text(encoding="utf-8"))
+        raw_manifest_bytes = read_bounded_bytes(
+            manifest_file, MAX_MANIFEST_BYTES, "Manifest 'companion/manifest.json'"
+        )
+        raw_rig = json.loads(raw_manifest_bytes.decode("utf-8"))
         if isinstance(raw_rig.get("layers"), list):
             rig_dict = raw_rig
             rig_dict.setdefault("schemaVersion", SCHEMA_VERSION)
@@ -843,7 +940,8 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
                     raise PackError(f"Live2D asset missing inside {l2d_dir}: {rel}")
                 check_allowed_extension(src_path.name)
                 dest_rel = rel if rel.startswith("companion/") else f"companion/{rel}"
-                payload[dest_rel] = src_path.read_bytes()
+                max_b = MAX_MANIFEST_BYTES if dest_rel.lower().endswith(".json") else MAX_SINGLE_FILE_BYTES
+                payload[dest_rel] = read_bounded_bytes(src_path, max_b, f"File {dest_rel!r}")
 
             for layer in rig_dict["layers"]:
                 copy_rig_asset(layer.get("file") or layer.get("src") or "")
@@ -858,7 +956,9 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
         elif isinstance(raw_rig.get("layers"), dict):
             rig_dict, layer_files = convert_legacy_rig_manifest(raw_rig, l2d_dir)
             for dest_rel, src_path in layer_files.items():
-                payload[dest_rel] = src_path.read_bytes()
+                payload[dest_rel] = read_bounded_bytes(
+                    src_path, MAX_SINGLE_FILE_BYTES, f"File {dest_rel!r}"
+                )
         else:
             raise PackError(f"Unrecognized manifest.json format in {l2d_dir}")
 
@@ -875,23 +975,51 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
             vid, vdir_str = spec.split("=", 1)
             if not SAFE_PACK_ID_RE.match(vid):
                 raise PackError(f"Invalid variant id {vid!r}.")
-            vdir = Path(vdir_str).resolve()
+            raw_vdir = Path(vdir_str)
+            if raw_vdir.is_symlink():
+                raise PackError(f"Symlink variant directory rejected for {vid!r}: {raw_vdir}")
+            vdir = raw_vdir.resolve()
             if not vdir.is_dir():
                 raise PackError(f"Variant directory not found: {vdir}")
             overrides: dict[str, Any] = {}
             vjson = vdir / "variant.json"
             v_theme_hint: str | None = None
+            if vjson.is_symlink():
+                raise PackError(f"Symlink variant.json rejected in variant {vid!r}: {vjson}")
             if vjson.is_file():
-                vmeta = json.loads(vjson.read_text(encoding="utf-8"))
+                vjson_bytes = read_bounded_bytes(
+                    vjson, MAX_MANIFEST_BYTES, f"Variant {vid!r} variant.json"
+                )
+                vmeta = json.loads(vjson_bytes.decode("utf-8"))
                 label = str(vmeta.get("label") or vid)
                 if "themeHint" in vmeta and vmeta["themeHint"] is not None:
                     validate_theme_hint(vmeta["themeHint"], f"variant {vid!r}")
                     v_theme_hint = vmeta["themeHint"]
+                variant_dest_sources: dict[str, Path] = {}
                 for lid, ov in (vmeta.get("overrides") or {}).items():
                     if ov is None:
                         overrides[lid] = None
                         continue
-                    fname = ov if isinstance(ov, str) else (ov.get("file") or ov.get("src") or "")
+                    if isinstance(ov, str):
+                        fname = ov
+                    elif isinstance(ov, dict):
+                        raw_ref = ov.get("file") if ov.get("file") is not None else ov.get("src")
+                        if isinstance(raw_ref, str):
+                            raw_ref = raw_ref.strip()
+                        if raw_ref is None or raw_ref == "":
+                            overrides[lid] = {
+                                k: v for k, v in ov.items() if k not in ("file", "src")
+                            }
+                            continue
+                        if not isinstance(raw_ref, str):
+                            raise PackError(
+                                f"Variant {vid!r} override for {lid!r} has non-string file reference."
+                            )
+                        fname = raw_ref
+                    else:
+                        raise PackError(
+                            f"Variant {vid!r} override for {lid!r} must be a string, object, or null."
+                        )
                     clean = validate_rel_path(fname)
                     raw_src = vdir / clean
                     if raw_src.is_symlink():
@@ -901,7 +1029,18 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
                         raise PackError(f"Variant {vid!r} file missing or outside {vdir}: {clean}")
                     check_allowed_extension(src_p.name)
                     dest_in_comp = f"variants/{vid}/{Path(clean).name}"
-                    payload[f"companion/{dest_in_comp}"] = src_p.read_bytes()
+                    prev_src = variant_dest_sources.get(dest_in_comp)
+                    if prev_src is not None and prev_src != src_p:
+                        prev_rel = prev_src.relative_to(vdir).as_posix()
+                        raise PackError(
+                            f"Colliding destination filename in variant {vid!r}: "
+                            f"{clean!r} conflicts with {prev_rel!r} -> {dest_in_comp!r}"
+                        )
+                    variant_dest_sources[dest_in_comp] = src_p
+                    dest_zip_path = f"companion/{dest_in_comp}"
+                    payload[dest_zip_path] = read_bounded_bytes(
+                        src_p, MAX_SINGLE_FILE_BYTES, f"File {dest_zip_path!r}"
+                    )
                     overrides[lid] = (
                         dest_in_comp
                         if isinstance(ov, str)
@@ -915,14 +1054,19 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
                     if layer_ref:
                         by_filename[Path(layer_ref).name] = layer["id"]
                 for p in sorted(vdir.iterdir()):
-                    if p.is_symlink() or not p.is_file() or p.suffix.lower() not in ALLOWED_EXTS - {".json"}:
+                    if p.is_symlink():
+                        raise PackError(f"Symlink asset rejected inside variant {vid!r}: {p}")
+                    if not p.is_file() or p.suffix.lower() not in ALLOWED_EXTS - {".json"}:
                         continue
                     resolved_p = p.resolve()
                     if not resolved_p.is_relative_to(vdir):
                         raise PackError(f"Variant {vid!r} file escapes directory: {p}")
                     target_lid = by_filename.get(p.name) or p.stem
                     dest_in_comp = f"variants/{vid}/{p.name}"
-                    payload[f"companion/{dest_in_comp}"] = resolved_p.read_bytes()
+                    dest_zip_path = f"companion/{dest_in_comp}"
+                    payload[dest_zip_path] = read_bounded_bytes(
+                        resolved_p, MAX_SINGLE_FILE_BYTES, f"File {dest_zip_path!r}"
+                    )
                     overrides[target_lid] = dest_in_comp
             v_entry: dict[str, Any] = {"label": label, "overrides": overrides}
             if v_theme_hint is not None:
@@ -951,11 +1095,11 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
     dialogues_obj: dict[str, Any] | None = None
     if args.dialogues:
         dpath = Path(args.dialogues)
+        if dpath.is_symlink():
+            raise PackError(f"Symlink dialogues JSON rejected: {dpath}")
         if not dpath.is_file():
             raise PackError(f"Dialogues JSON file not found: {dpath}")
-        raw_bytes = dpath.read_bytes()
-        if len(raw_bytes) > MAX_MANIFEST_BYTES:
-            raise PackError(f"Dialogues JSON ({len(raw_bytes)} bytes) exceeds 1 MiB limit.")
+        raw_bytes = read_bounded_bytes(dpath, MAX_MANIFEST_BYTES, "Dialogues JSON")
         try:
             dialogues_obj = json.loads(raw_bytes.decode("utf-8"))
         except UnicodeDecodeError as exc:
@@ -1023,16 +1167,22 @@ def assemble_from_args(args: argparse.Namespace) -> dict[str, bytes]:
         for mood, src_p in discover_sprites(Path(args.sprites_dir)).items():
             ext = src_p.suffix.lower()
             dest_rel = f"companion/sprites/{mood}{ext}"
-            payload[dest_rel] = src_p.read_bytes()
+            payload[dest_rel] = read_bounded_bytes(
+                src_p, MAX_SINGLE_FILE_BYTES, f"File {dest_rel!r}"
+            )
             mood_sprites[mood] = dest_rel
 
     if args.fallback_sprite:
         fb = Path(args.fallback_sprite)
+        if fb.is_symlink():
+            raise PackError(f"Symlink fallback sprite rejected: {fb}")
         if not fb.is_file():
             raise PackError(f"Fallback sprite not found: {fb}")
         check_allowed_extension(fb.name)
         dest_rel = f"companion/sprites/fallback{fb.suffix.lower()}"
-        payload[dest_rel] = fb.read_bytes()
+        payload[dest_rel] = read_bounded_bytes(
+            fb, MAX_SINGLE_FILE_BYTES, f"File {dest_rel!r}"
+        )
         companion_obj["fallbackSprite"] = dest_rel
     elif "idle" in mood_sprites:
         companion_obj["fallbackSprite"] = mood_sprites["idle"]
@@ -1112,44 +1262,71 @@ def validate_payload(payload: dict[str, bytes]) -> dict[str, Any]:
 
 def write_deterministic_zip(payload: dict[str, bytes], out_path: Path) -> str:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for rel in sorted(payload.keys()):
-            info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
-            info.compress_type = (
-                zipfile.ZIP_STORED
-                if Path(rel).suffix.lower() in {".webp", ".png", ".jpg", ".jpeg", ".avif"}
-                else zipfile.ZIP_DEFLATED
-            )
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, payload[rel])
-    return hashlib.sha256(out_path.read_bytes()).hexdigest()
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+        dir=str(out_path.parent),
+    )
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(
+            tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
+        ) as zf:
+            for rel in sorted(payload.keys()):
+                info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
+                info.compress_type = (
+                    zipfile.ZIP_STORED
+                    if Path(rel).suffix.lower() in {".webp", ".png", ".jpg", ".jpeg", ".avif"}
+                    else zipfile.ZIP_DEFLATED
+                )
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, payload[rel])
+        digest = sha256_file(tmp_path)
+        os.replace(tmp_path, out_path)
+        return digest
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def verify_zip_archive(zip_path: Path) -> dict[str, Any]:
+    if zip_path.is_symlink():
+        raise PackError(f"Symlink zip archive rejected: {zip_path}")
     if not zip_path.is_file():
         raise PackError(f"Zip archive not found: {zip_path}")
-    payload: dict[str, bytes] = {}
+    raw_payload: dict[str, bytes] = {}
+    top_level_segments: set[str] = set()
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = zf.infolist()
-        if len(infos) > 512:
-            raise PackError(f"Archive raw entry count ({len(infos)}) exceeds 512.")
+        if len(infos) > MAX_RAW_ZIP_ENTRIES:
+            raise PackError(
+                f"Archive raw entry count ({len(infos)}) exceeds {MAX_RAW_ZIP_ENTRIES}."
+            )
         file_count = 0
         total = 0
         for info in infos:
-            # Reject POSIX symlinks encoded in external_attr.
+            # Reject POSIX symlinks encoded in external_attr before any metadata skip.
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
                 raise PackError(f"Symlink zip entry rejected: {info.filename!r}")
+            clean = validate_rel_path(info.filename, allow_dir=info.is_dir())
+            if is_ignored_archive_metadata(clean):
+                continue
+            top_level_segments.add(clean.split("/", 1)[0])
             if info.is_dir():
-                validate_rel_path(info.filename, allow_dir=True)
                 continue
             file_count += 1
             if file_count > MAX_ENTRY_COUNT:
                 raise PackError(f"Archive file count ({file_count}) exceeds {MAX_ENTRY_COUNT}.")
-            clean = validate_rel_path(info.filename)
             check_allowed_extension(clean)
-            if clean in payload:
+            if clean in raw_payload:
                 raise PackError(f"Duplicate archive entry: {clean!r}")
+            is_json = clean.lower().endswith(".json")
+            entry_limit = MAX_MANIFEST_BYTES if is_json else MAX_SINGLE_FILE_BYTES
             with zf.open(info, "r") as fp:
                 chunks: list[bytes] = []
                 entry_size = 0
@@ -1159,15 +1336,17 @@ def verify_zip_archive(zip_path: Path) -> dict[str, Any]:
                         break
                     entry_size += len(chunk)
                     total += len(chunk)
-                    if entry_size > MAX_SINGLE_FILE_BYTES:
-                        raise PackError(f"Entry {clean!r} exceeds 16 MiB uncompressed limit.")
+                    if entry_size > entry_limit:
+                        limit_label = "1 MiB manifest" if is_json else "16 MiB uncompressed"
+                        raise PackError(f"Entry {clean!r} exceeds {limit_label} limit.")
                     if total > MAX_PACK_UNCOMPRESSED_BYTES:
                         raise PackError("Archive exceeds 64 MiB total uncompressed limit.")
                     chunks.append(chunk)
-                payload[clean] = b"".join(chunks)
+                raw_payload[clean] = b"".join(chunks)
+    payload = strip_single_top_level_dir(raw_payload, top_level_segments)
     summary = validate_payload(payload)
     summary["compressedBytes"] = zip_path.stat().st_size
-    summary["sha256"] = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    summary["sha256"] = sha256_file(zip_path)
     return summary
 
 

@@ -8,11 +8,14 @@ temporary directories (zero committed binary fixtures or `.zip` artifacts).
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import warnings
 import zipfile
 from pathlib import Path
@@ -681,6 +684,366 @@ class CompanionPackCliTests(unittest.TestCase):
         rc, err = run_cli("--verify-only", str(bad_ph_zip))
         self.assertEqual(rc, 1)
         self.assertIn("must be a string", err.get("error", ""))
+
+    def test_verify_single_top_level_folder_and_macosx_exclusion(self) -> None:
+        # Finder-style archive with single top-level directory + __MACOSX / .DS_Store / AppleDouble
+        wrapped_zip = self.work / "finder_wrapped.zip"
+        with zipfile.ZipFile(wrapped_zip, "w") as zf:
+            zf.writestr("my-pack-folder/", "")
+            zf.writestr("my-pack-folder/.DS_Store", b"\x00\x00\x00\x01Bud1")
+            zf.writestr("__MACOSX/", "")
+            zf.writestr("__MACOSX/my-pack-folder/._pack.json", b"\x00\x05\x16\x07")
+            zf.writestr(
+                "my-pack-folder/pack.json",
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "finder-pack",
+                        "name": "Finder Wrapped Pack",
+                        "wallpapers": {"desktopDay": "wallpapers/desktop-day.webp"},
+                        "companion": {"live2dManifest": "companion/manifest.json"},
+                    }
+                ),
+            )
+            zf.writestr("my-pack-folder/wallpapers/desktop-day.webp", DUMMY_WEBP)
+            zf.writestr("my-pack-folder/companion/layers/body.webp", DUMMY_WEBP)
+            zf.writestr(
+                "my-pack-folder/companion/manifest.json",
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "renderer": "soft-mesh-v1",
+                        "layers": [{"id": "body", "file": "layers/body.webp", "z": 10}],
+                    }
+                ),
+            )
+
+        rc, res = run_cli("--verify-only", str(wrapped_zip))
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["id"], "finder-pack")
+        self.assertEqual(res["files"], 4)
+
+        # Multi-folder archive without root pack.json must still be rejected
+        multi_zip = self.work / "multi_top.zip"
+        with zipfile.ZipFile(multi_zip, "w") as zf:
+            zf.writestr(
+                "folderA/pack.json",
+                json.dumps({"schemaVersion": 1, "id": "folder-a", "name": "A"}),
+            )
+            zf.writestr("folderB/extra.webp", DUMMY_WEBP)
+        rc, err = run_cli("--verify-only", str(multi_zip))
+        self.assertEqual(rc, 1)
+        self.assertIn("pack.json", err.get("error", ""))
+
+        # Zip-Slip traversal inside __MACOSX metadata entry must still be rejected
+        slip_meta_zip = self.work / "slip_macosx.zip"
+        with zipfile.ZipFile(slip_meta_zip, "w") as zf:
+            zf.writestr("pack.json", json.dumps({"schemaVersion": 1, "id": "ok", "name": "ok"}))
+            zf.writestr("../__MACOSX/.DS_Store", b"x")
+        rc, err = run_cli("--verify-only", str(slip_meta_zip))
+        self.assertEqual(rc, 1)
+        self.assertIn("traversal", err.get("error", "").lower())
+
+    def test_cli_symlink_rejection_for_wallpaper_dialogues_and_fallback_sprite(self) -> None:
+        real_img = self.work / "real.webp"
+        write_bytes(real_img, DUMMY_WEBP)
+        real_dlg = self.work / "real_dlg.json"
+        write_json(real_dlg, {"connected": ["Online."]})
+
+        link_img = self.work / "sym_img.webp"
+        link_dlg = self.work / "sym_dlg.json"
+        can_create_symlinks = True
+        try:
+            os.symlink(real_img, link_img)
+            os.symlink(real_dlg, link_dlg)
+        except (OSError, NotImplementedError):
+            can_create_symlinks = False
+
+        if can_create_symlinks:
+            for flag, target in [
+                ("--desktop-day", str(link_img)),
+                ("--dialogues", str(link_dlg)),
+                ("--fallback-sprite", str(link_img)),
+            ]:
+                rc, err = run_cli(
+                    "--id", "sym-cli",
+                    "--name", "Sym CLI",
+                    flag, target,
+                    "--output", str(self.work / "sym_out.zip"),
+                )
+                self.assertEqual(rc, 1, f"{flag} symlink must be rejected")
+                self.assertIn("Symlink", err.get("error", ""))
+        else:
+            # Unprivileged Windows fallback: load module directly and mock is_symlink on target path
+            spec = importlib.util.spec_from_file_location("build_companion_pack", CLI)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            orig_is_symlink = Path.is_symlink
+
+            for flag, target_path in [
+                ("--desktop-day", real_img),
+                ("--dialogues", real_dlg),
+                ("--fallback-sprite", real_img),
+            ]:
+                def fake_is_symlink(p: Path, _target: Path = target_path) -> bool:
+                    if p == _target:
+                        return True
+                    return orig_is_symlink(p)
+
+                with unittest.mock.patch.object(Path, "is_symlink", fake_is_symlink):
+                    parser = mod.build_arg_parser()
+                    parsed = parser.parse_args(
+                        [
+                            "--id", "sym-cli",
+                            "--name", "Sym CLI",
+                            flag, str(target_path),
+                            "--output", str(self.work / "sym_out.zip"),
+                        ]
+                    )
+                    with self.assertRaisesRegex(mod.PackError, "Symlink"):
+                        mod.assemble_from_args(parsed)
+
+    def test_variant_collision_unknown_override_id_size_precheck_and_atomic_write(self) -> None:
+        l2d_dir = self.work / "rig_base"
+        write_bytes(l2d_dir / "layers/wing_l.webp", DUMMY_WEBP)
+        write_bytes(l2d_dir / "layers/wing_r.webp", DUMMY_WEBP)
+        write_json(
+            l2d_dir / "manifest.json",
+            {
+                "schemaVersion": 1,
+                "renderer": "soft-mesh-v1",
+                "layers": [
+                    {"id": "appendage-left", "file": "layers/wing_l.webp", "z": 10},
+                    {"id": "appendage-right", "file": "layers/wing_r.webp", "z": 11},
+                ],
+            },
+        )
+
+        # 1. Colliding filenames from different subdirectories inside variant.json
+        var_collide = self.work / "var_collide"
+        write_bytes(var_collide / "left/wing.webp", DUMMY_WEBP)
+        write_bytes(var_collide / "right/wing.webp", DUMMY_PNG)
+        write_json(
+            var_collide / "variant.json",
+            {
+                "label": "Collide",
+                "overrides": {
+                    "appendage-left": "left/wing.webp",
+                    "appendage-right": "right/wing.webp",
+                },
+            },
+        )
+        rc, err = run_cli(
+            "--id", "collide-test",
+            "--name", "Collide Test",
+            "--live2d-dir", str(l2d_dir),
+            "--variant", f"alt={var_collide}",
+            "--output", str(self.work / "collide.zip"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Colliding destination filename", err.get("error", ""))
+
+        # 2. Unknown override layer ID rejected during build and --verify-only
+        var_bad_id = self.work / "var_bad_id"
+        write_bytes(var_bad_id / "wing_extra.webp", DUMMY_WEBP)
+        write_json(
+            var_bad_id / "variant.json",
+            {
+                "label": "Bad Layer ID",
+                "overrides": {"nonexistent-layer": "wing_extra.webp"},
+            },
+        )
+        rc, err = run_cli(
+            "--id", "bad-override-id",
+            "--name", "Bad Override ID",
+            "--live2d-dir", str(l2d_dir),
+            "--variant", f"alt={var_bad_id}",
+            "--output", str(self.work / "bad_override.zip"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown layer id", err.get("error", ""))
+
+        bad_ov_zip = self.work / "bad_ov_verify.zip"
+        with zipfile.ZipFile(bad_ov_zip, "w") as zf:
+            zf.writestr(
+                "pack.json",
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "bad-ov-zip",
+                        "name": "Bad OV Zip",
+                        "companion": {"live2dManifest": "companion/manifest.json"},
+                    }
+                ),
+            )
+            zf.writestr("companion/body.webp", DUMMY_WEBP)
+            zf.writestr(
+                "companion/manifest.json",
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "renderer": "soft-mesh-v1",
+                        "layers": [{"id": "body", "file": "body.webp", "z": 10}],
+                        "variants": {
+                            "night": {"label": "Night", "overrides": {"ghost-layer": None}}
+                        },
+                    }
+                ),
+            )
+        rc, err = run_cli("--verify-only", str(bad_ov_zip))
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown layer id", err.get("error", ""))
+
+        # 3. Pre-read st_size limit check (> 16 MiB single asset & > 1 MiB JSON)
+        huge_img = self.work / "huge.webp"
+        with huge_img.open("wb") as fp:
+            fp.seek(16 * 1024 * 1024 + 1)
+            fp.write(b"\x00")
+        rc, err = run_cli(
+            "--id", "huge-img",
+            "--name", "Huge Img",
+            "--desktop-day", str(huge_img),
+            "--output", str(self.work / "huge.zip"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("16 MiB", err.get("error", ""))
+
+        # 4. Atomic output write: existing zip survives failed build and no .tmp files remain
+        atomic_out = self.work / "atomic" / "pack.zip"
+        rc_ok, res_ok = run_cli(
+            "--id", "atomic-ok",
+            "--name", "Atomic OK",
+            "--live2d-dir", str(l2d_dir),
+            "--output", str(atomic_out),
+        )
+        self.assertEqual(rc_ok, 0, res_ok)
+        original_bytes = atomic_out.read_bytes()
+        self.assertEqual(list(atomic_out.parent.glob(".*.tmp")), [])
+
+        rc_fail, _ = run_cli(
+            "--id", "atomic-fail",
+            "--name", "Atomic Fail",
+            "--desktop-day", str(huge_img),
+            "--output", str(atomic_out),
+        )
+        self.assertEqual(rc_fail, 1)
+        self.assertEqual(atomic_out.read_bytes(), original_bytes)
+        self.assertEqual(list(atomic_out.parent.glob(".*.tmp")), [])
+
+    def test_variant_dict_override_without_file_and_raw_zip_entry_cap_600(self) -> None:
+        l2d_dir = self.work / "rig_opacity_base"
+        write_bytes(l2d_dir / "layers/body.webp", DUMMY_WEBP)
+        write_bytes(l2d_dir / "layers/crest.webp", DUMMY_WEBP)
+        write_json(
+            l2d_dir / "manifest.json",
+            {
+                "schemaVersion": 1,
+                "renderer": "soft-mesh-v1",
+                "layers": [
+                    {"id": "body", "file": "layers/body.webp", "z": 10},
+                    {"id": "crest", "file": "layers/crest.webp", "z": 20},
+                ],
+            },
+        )
+
+        # variant.json with opacity/uv-only dict override (no file/src) must not crash validate_rel_path("")
+        var_dim = self.work / "var_dim"
+        write_bytes(var_dim / "body_night.webp", DUMMY_WEBP)
+        write_json(
+            var_dim / "variant.json",
+            {
+                "label": "Night Dim",
+                "themeHint": "dark",
+                "overrides": {
+                    "body": {"file": "body_night.webp", "opacity": 0.92},
+                    "crest": {"opacity": 0.35, "uv": [0.1, 0.1, 0.9, 0.9]},
+                },
+            },
+        )
+        out_zip = self.work / "out" / "opacity_only.zip"
+        rc, res = run_cli(
+            "--id", "opacity-override-pack",
+            "--name", "Opacity Override Pack",
+            "--live2d-dir", str(l2d_dir),
+            "--variant", f"night={var_dim}",
+            "--output", str(out_zip),
+        )
+        self.assertEqual(rc, 0, res)
+        with zipfile.ZipFile(out_zip) as zf:
+            rig = json.loads(zf.read("companion/manifest.json"))
+            night_ov = rig["variants"]["night"]["overrides"]
+            self.assertEqual(
+                night_ov["body"],
+                {"opacity": 0.92, "file": "variants/night/body_night.webp"},
+            )
+            self.assertEqual(
+                night_ov["crest"],
+                {"opacity": 0.35, "uv": [0.1, 0.1, 0.9, 0.9]},
+            )
+            self.assertNotIn("file", night_ov["crest"])
+            self.assertNotIn("src", night_ov["crest"])
+
+        # Raw zip entry limit aligned with web/src/lib/pack-loader.ts (600):
+        # 560 raw entries (1 pack.json + 559 ignored __MACOSX metadata entries) succeeds, 601 fails.
+        ok_600_zip = self.work / "raw_560.zip"
+        with zipfile.ZipFile(ok_600_zip, "w") as zf:
+            zf.writestr("pack.json", json.dumps({"schemaVersion": 1, "id": "raw-ok", "name": "Raw OK"}))
+            for idx in range(559):
+                zf.writestr(f"__MACOSX/._meta_{idx}.webp", b"\x00\x05\x16\x07")
+        rc_ok600, res_ok600 = run_cli("--verify-only", str(ok_600_zip))
+        self.assertEqual(rc_ok600, 0, res_ok600)
+
+        over_600_zip = self.work / "raw_601.zip"
+        with zipfile.ZipFile(over_600_zip, "w") as zf:
+            zf.writestr("pack.json", json.dumps({"schemaVersion": 1, "id": "raw-over", "name": "Raw Over"}))
+            for idx in range(600):
+                zf.writestr(f"__MACOSX/._meta_{idx}.webp", b"\x00\x05\x16\x07")
+        rc_over, err_over = run_cli("--verify-only", str(over_600_zip))
+        self.assertEqual(rc_over, 1)
+        self.assertIn("600", err_over.get("error", ""))
+
+    def test_fetch_geodb_accepts_123_byte_0x7b_geosite_entry_and_rejects_newline_json(self) -> None:
+        fetch_script = REPO_ROOT / "scripts" / "fetch-geodb.py"
+        spec = importlib.util.spec_from_file_location("fetch_geodb", fetch_script)
+        assert spec is not None and spec.loader is not None
+        fetch_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fetch_mod)
+
+        def encode_varint(val: int) -> bytes:
+            out = bytearray()
+            while val > 0x7F:
+                out.append((val & 0x7F) | 0x80)
+                val >>= 7
+            out.append(val)
+            return bytes(out)
+
+        # Build a valid GeoSiteEntry whose exact encoded byte length is 123 (0x7B == ord('{')):
+        # entry = [0x0A, 0x02, b'c', b'n'] (4 B) + [0x12, 0x75] (2 B) + [0x12, 0x73, <115 B>] (117 B) = 123 B
+        domain_msg_1 = b"\x12" + encode_varint(115) + (b"a" * 115)
+        entry_123 = b"\x0a\x02cn\x12" + encode_varint(len(domain_msg_1)) + domain_msg_1
+        self.assertEqual(len(entry_123), 0x7B)
+
+        domain_msg_2 = b"\x12" + encode_varint(1400) + (b"b" * 1400)
+        entry_2 = b"\x0a\x07private\x12" + encode_varint(len(domain_msg_2)) + domain_msg_2
+        geosite_0x7b = (
+            b"\x0a" + encode_varint(len(entry_123)) + entry_123
+            + b"\x0a" + encode_varint(len(entry_2)) + entry_2
+        )
+        self.assertEqual(geosite_0x7b[:3], b"\x0a\x7b\x0a")
+
+        valid_dat = self.work / "GeoSite.dat"
+        write_bytes(valid_dat, geosite_0x7b)
+        fetch_mod.validate_geodb_file(valid_dat, "GeoSite.dat")
+
+        for idx, bad_payload in enumerate([
+            b'\n{"error":1,"detail":"' + (b"x" * 1500) + b'"}',
+            b'\n{\n"error":1,"detail":"' + (b"x" * 1500) + b'"}',
+        ]):
+            bad_dat = self.work / f"bad_{idx}_GeoSite.dat"
+            write_bytes(bad_dat, bad_payload)
+            with self.assertRaises(RuntimeError):
+                fetch_mod.validate_geodb_file(bad_dat, "GeoSite.dat")
 
 
 if __name__ == "__main__":

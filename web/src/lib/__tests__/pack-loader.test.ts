@@ -315,4 +315,40 @@ describe('pack-loader streaming unzip & security', () => {
     const line = pickCompanionDialogue(pack.live2dRig?.dialogues, 'connected', 'en', 'fallback')
     expect(line).toBe('Hi there')
   })
+
+  it('ignores __MACOSX/ and ._* metadata without counting toward file limits and unwraps single top-level folder zips', () => {
+    const manifest = {
+      schemaVersion: 1,
+      id: 'wrapped-pack',
+      name: 'Wrapped Pack',
+      companion: {
+        displayName: 'Wrapped',
+        live2dManifest: 'companion/manifest.json',
+      },
+    }
+    const rig = {
+      schemaVersion: 1,
+      renderer: 'soft-mesh-v1',
+      layers: [{ id: 'body', file: 'layers/body.png', z: 10 }],
+    }
+    const zipped = zipSync({
+      '__MACOSX/._pack.json': new Uint8Array([0, 5, 22, 7]),
+      '__MACOSX/my-pack/._body.png': new Uint8Array([0, 5, 22, 7]),
+      'my-pack/.DS_Store': new Uint8Array([1, 2, 3]),
+      'my-pack/._hidden.png': new Uint8Array([1, 2, 3]),
+      'my-pack/pack.json': strToU8(JSON.stringify(manifest)),
+      'my-pack/companion/manifest.json': strToU8(JSON.stringify(rig)),
+      'my-pack/companion/layers/body.png': new Uint8Array([137, 80, 78, 71]),
+    })
+
+    // Only 3 real files exist; macOS metadata entries must not trip maxFiles=3
+    const extracted = extractPackZipBytes(zipped, { maxFiles: 3 })
+    expect(extracted.size).toBe(3)
+    expect(extracted.has('pack.json')).toBe(true)
+    expect(extracted.has('companion/layers/body.png')).toBe(true)
+
+    const pack = parsePackZipBytes(zipped, { maxFiles: 3 })
+    expect(pack.id).toBe('wrapped-pack')
+    expect(pack.live2dRig?.layers).toHaveLength(1)
+  })
 })

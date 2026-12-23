@@ -93,6 +93,7 @@ class ExternalUrlValidatorTest {
             "https://github.com:8443/org/repo",
             "https://github.com/org/repo\nLocation: evil",
             "https://github.com/org\\repo",
+            "https://[::1%250]:443/Prot0Type0/prisme-concord",
         )
         for (url in rejectedUrls) {
             assertFalse("Should reject $url", ExternalUrlValidator.isAllowed(url))
@@ -115,7 +116,7 @@ class ExternalUrlValidatorTest {
     }
 
     @Test
-    fun hardensControlUrlAndSelectsArm64CompatibleReleaseApk() {
+    fun hardensControlUrlAgainstZoneIdAndSelectsArm64CompatibleReleaseApk() {
         assertEquals("https://hs.example.com:8443", ExternalUrlValidator.normalizeControlUrl("https://hs.example.com:8443/"))
         for (badControl in listOf(
             "https://hs.example.com?token=1",
@@ -123,45 +124,81 @@ class ExternalUrlValidatorTest {
             "https://localhost:8443",
             "https://localhost.",
             "https://127.0.0.1:8443",
+            "https://[::1]:8443",
+            "https://[::1%250]:8443",
+            "https://[fd00::1%25wlan0]:8443",
+            "https://[2001:db8::1]:8443",
+            "https://[2001:2::1]:8443",
+            "https://[2001:0::1]:8443",
+            "https://999.999.999.999:8443",
             "https://169.254.169.254",
             "https://metadata.google.internal.",
             "https://10.0.0.1:8443",
             "https://0177.0.0.1",
         )) {
             assertNull("Must reject unsafe controlUrl: $badControl", ExternalUrlValidator.normalizeControlUrl(badControl))
+            assertNull(
+                "Unsafe custom controlUrl must never unlock normalizeAllowedUrl: $badControl",
+                ExternalUrlValidator.normalizeAllowedUrl("$badControl/register/abc", allowedCustomOriginUrl = badControl),
+            )
         }
 
-        val x86Only = org.json.JSONArray()
+        val incompatibleArchAssets = org.json.JSONArray()
             .put(
                 org.json.JSONObject()
-                    .put("name", "prisme-concord-v0.2.10-x86_64-debug.apk")
-                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/x86_64.apk"),
+                    .put("name", "prisme-concord-v0.3.0-x86_64-debug.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/x86_64.apk"),
             )
             .put(
                 org.json.JSONObject()
-                    .put("name", "prisme-concord-v0.2.10-armeabi-v7a.apk")
-                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/armeabi.apk"),
+                    .put("name", "prisme-concord-v0.3.0-i686.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/i686.apk"),
             )
-        assertNull(GitHubReleaseChecker.selectPreferredApkUrl(x86Only))
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-armeabi-v7a.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/armeabi.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-armv7.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/armv7.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-arm-v7a.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/arm-v7a.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-arm32.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/arm32.apk"),
+            )
+            .put(
+                org.json.JSONObject()
+                    .put("name", "prisme-concord-v0.3.0-riscv64.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/riscv64.apk"),
+            )
+        assertNull(GitHubReleaseChecker.selectPreferredApkUrl(incompatibleArchAssets))
 
         val mixed = org.json.JSONArray()
             .put(
                 org.json.JSONObject()
-                    .put("name", "prisme-concord-v0.2.10-x86_64.apk")
-                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/x86_64.apk"),
+                    .put("name", "prisme-concord-v0.3.0-x86_64.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/x86_64.apk"),
             )
             .put(
                 org.json.JSONObject()
-                    .put("name", "prisme-concord-v0.2.10-universal.apk")
-                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/universal.apk"),
+                    .put("name", "prisme-concord-v0.3.0-universal.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/universal.apk"),
             )
             .put(
                 org.json.JSONObject()
-                    .put("name", "prisme-concord-v0.2.10-arm64-debug.apk")
-                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/arm64.apk"),
+                    .put("name", "prisme-concord-v0.3.0-arm64-v8a.apk")
+                    .put("browser_download_url", "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/arm64.apk"),
             )
         assertEquals(
-            "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.2.10/arm64.apk",
+            "https://github.com/Prot0Type0/prisme-concord/releases/download/v0.3.0/arm64.apk",
             GitHubReleaseChecker.selectPreferredApkUrl(mixed),
         )
 

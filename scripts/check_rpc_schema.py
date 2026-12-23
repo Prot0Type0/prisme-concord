@@ -3,7 +3,8 @@
 Upstream Concord JSON-RPC 2.0 & C ABI contract drift checker.
 
 Verifies that every JSON-RPC method and key wire-format field relied upon by
-`web/src/lib/{concord-rpc.ts,types.ts}` and `android/.../{ConcordCore.kt,PrismeVpnService.kt}`
+`web/src/lib/{concord-rpc.ts,types.ts}` and
+`android/.../{ConcordCore.kt,PrismeVpnService.kt,VpnIpcServer.kt}`
 still matches `third_party/concord/schema/api.json`, and that `concord_abi.h`
 declares all 6 required C ABI symbols.
 
@@ -28,6 +29,9 @@ ANDROID_CORE_PATH = (
 ANDROID_VPN_PATH = (
     REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "dev" / "prisme" / "concord" / "PrismeVpnService.kt"
 )
+ANDROID_IPC_SERVER_PATH = (
+    REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "dev" / "prisme" / "concord" / "VpnIpcServer.kt"
+)
 ABI_HEADER_PATH = REPO_ROOT / "android" / "app" / "src" / "main" / "cpp" / "concord_abi.h"
 
 REQUIRED_C_ABI_SYMBOLS = (
@@ -44,8 +48,14 @@ REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
     "HelloParams": ("client", "protocol"),
     "HelloResult": ("protocol", "server", "methods", "limits"),
     "CoreInitParams": ("home", "sdkInt"),
+    "CoreStatsParams": ("view",),
+    "CoreStats": ("rss", "process", "connections", "dns", "rules", "tun", "runtime", "tailscale"),
     "SetPressureParams": ("level",),
+    "WarningList": ("warnings",),
+    "Warning": ("level", "code", "path", "message", "key", "subject"),
     "ConfigApplyParams": ("source",),
+    "ConfigApplyResult": ("warnings", "compose", "digest"),
+    "ComposeReport": ("inbounds", "removed", "hostEffects", "unresolved"),
     "ConfigComposeParams": ("compose", "options", "host", "tailscaleInbound"),
     "Options": (
         "delayTestTimeout",
@@ -56,7 +66,9 @@ REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
         "memoryReportOnly",
     ),
     "ConfigPatchParams": (
+        "mode",
         "allowLan",
+        "bindAddress",
         "mixedPort",
         "findProcessMode",
         "ipv6",
@@ -65,14 +77,131 @@ REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
         "tcpConcurrent",
         "options",
     ),
+    "ChangeSeq": ("seq",),
+    "GeneralState": (
+        "seq",
+        "port",
+        "socksPort",
+        "mixedPort",
+        "allowLan",
+        "bindAddress",
+        "mode",
+        "logLevel",
+        "ipv6",
+        "tcpConcurrent",
+        "unifiedDelay",
+        "findProcessMode",
+        "sniffing",
+        "tun",
+        "selections",
+        "fellBack",
+    ),
     "GeoUpdateParams": ("type",),
-    "TrafficWatchParams": ("intervalMs", "credit"),
+    "TrafficWatchParams": ("intervalMs", "onlyProxy", "changesOnly", "credit"),
     "Traffic": ("up", "down", "totalUp", "totalDown"),
-    "TunStartParams": ("source", "mtu", "dns"),
+    "TunStartParams": ("source", "mtu", "address", "dns"),
     "NetworkUpdateParams": ("dnsServers", "interfaceChanged"),
+    "ProxyWatchParams": ("credit",),
+    "ProxyGroups": ("order", "groups", "nodes"),
+    "ProxyDelta": ("order", "groups", "nodes", "removed"),
+    "GroupInfo": (
+        "name",
+        "type",
+        "now",
+        "all",
+        "testUrl",
+        "expectedStatus",
+        "fixed",
+        "hidden",
+        "icon",
+        "emptyFallback",
+    ),
+    "NodeInfo": ("name", "type", "provider"),
+    "ProxyStatesParams": ("names",),
+    "ProxyStates": ("proxies",),
+    "ProxyState": ("name", "udp", "alive", "history", "extra"),
+    "UrlHealth": ("url", "alive", "history"),
+    "DelayRecord": ("time", "delay"),
     "ProxySelectParams": ("group", "proxy"),
+    "ProxySelectResult": ("changed", "seq"),
+    "DelayTestParams": ("proxy", "url", "timeout", "expected"),
+    "DelayResult": ("name", "url", "value"),
+    "DelayRunParams": ("proxies", "url", "timeout", "concurrency", "expected", "credit"),
+    "ConnectionWatchParams": ("counters", "credit"),
+    "ConnectionSnapshot": ("connections",),
+    "ConnectionDelta": ("opened", "closed", "counters"),
+    "ConnectionInfo": (
+        "id",
+        "start",
+        "network",
+        "sourceIp",
+        "sourcePort",
+        "destinationIp",
+        "destinationPort",
+        "host",
+        "sniffHost",
+        "inboundType",
+        "dnsMode",
+        "uid",
+        "process",
+        "chains",
+        "rule",
+        "rulePayload",
+        "upload",
+        "download",
+        "mitm",
+    ),
+    "ConnectionCloseParams": ("ids", "all",),
+    "RuleList": ("rules",),
+    "RuleEntry": ("type", "payload", "target"),
+    "LogWatchParams": ("level", "ignoreLogLevel", "credit"),
+    "LogEntry": ("level", "time", "text"),
+    "DnsWatchParams": ("credit",),
+    "DnsEntry": (
+        "id",
+        "domain",
+        "type",
+        "initiator",
+        "upstream",
+        "cached",
+        "answers",
+        "rcode",
+        "error",
+        "delay",
+        "time",
+    ),
     "DnsQueryParams": ("name", "qtype"),
+    "DnsQueryResult": ("rcode", "answers", "authorities", "additionals"),
+    "DnsRecord": ("name", "rtype", "ttl", "data"),
+    "MitmCertificate": ("certificate",),
     "MitmCertificateInfo": ("pem", "fingerprint", "subject", "not-before", "not-after"),
+    "MitmModuleStatusList": ("modules",),
+    "MitmModuleStatus": (
+        "name",
+        "enabled",
+        "inForce",
+        "problem",
+        "off",
+        "resources",
+        "refusedRules",
+        "hostNetwork",
+    ),
+    "MitmFetchModuleParams": ("name",),
+    "MitmModuleReadParams": ("text",),
+    "MitmModuleView": (
+        "format",
+        "meta",
+        "off",
+        "resources",
+        "declaredScripts",
+        "asksConsent",
+        "issues",
+        "views",
+        "rules",
+        "ignored",
+    ),
+    "MitmQueryParams": ("filter", "limit"),
+    "MitmFilter": ("text",),
     "MitmExchangeSummary": (
         "id",
         "method",
@@ -87,13 +216,32 @@ REQUIRED_SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
     "MitmExchange": ("id", "request-size", "response-size"),
     "MitmQueryAnswer": ("capturing", "exchanges", "matched", "median-duration"),
     "MitmBodyParams": ("id", "response"),
-    "OutboundIp": ("url", "body", "delay", "chains", "epoch", "version", "route", "reused"),
+    "MitmScriptParams": ("name",),
+    "MitmScriptResult": ("result",),
+    "MitmScriptOutput": ("logs", "result", "error"),
+    "OutboundIpParams": ("proxy", "urls", "timeout", "reuse"),
+    "OutboundIp": ("url", "body", "delay", "chains", "error", "epoch", "version", "route", "reused"),
+    "ServicesParams": ("proxy", "names", "timeout"),
     "ServiceList": ("items",),
-    "ServiceItem": ("name", "status", "checkedAt", "epoch", "version"),
+    "ServiceItem": ("name", "status", "region", "ip", "delay", "chains", "checkedAt", "epoch", "version"),
     "MeshParams": ("network",),
     "MeshWatchParams": ("network", "credit"),
-    "MeshStatus": ("network", "state", "login", "name", "exitNode", "peers"),
-    "MeshPeer": ("id", "name", "dnsName", "addrs", "os", "online", "exitOption", "routes", "rx", "tx"),
+    "MeshExitNodeParams": ("network", "exitNode"),
+    "MeshStatus": ("network", "state", "login", "error", "name", "own", "exitNode", "peers"),
+    "MeshPeer": (
+        "id",
+        "name",
+        "dnsName",
+        "addrs",
+        "os",
+        "online",
+        "exitOption",
+        "lastSeen",
+        "keyExpiry",
+        "routes",
+        "rx",
+        "tx",
+    ),
     "MeshPingParams": ("network", "addr", "timeoutMs"),
     "MeshPingResult": ("latencyUs", "path", "via"),
     "TailscaleStats": ("goBytes",),
@@ -193,6 +341,11 @@ def extract_kt_rpc_calls(source: str) -> list[tuple[str, str]]:
         found.append((m.group(1), "unary_or_rpc"))
     for m in re.finditer(r'\.put\(\s*"method"\s*,\s*"([a-z]+\.[a-zA-Z]+)"', source):
         found.append((m.group(1), "unary_or_rpc"))
+    for m in re.finditer(
+        r'\bopt(?:Nullable)?String\(\s*"method"\s*\)\s*==\s*"([a-z]+\.[a-zA-Z]+)"',
+        source,
+    ):
+        found.append((m.group(1), "unary_or_rpc"))
     return found
 
 
@@ -231,12 +384,29 @@ def check_schema() -> tuple[list[str], dict[str, Any]]:
         if expected_variant not in apply_variants:
             errors.append(f"Upstream $defs.ApplySource missing variant {expected_variant!r}")
 
+    # Verify TunSource retains inherited handle branch used by Android VpnService.detachFd()
+    tun_source_props: set[str] = set()
+    for branch in defs.get("TunSource", {}).get("oneOf", []):
+        tun_source_props.update(branch.get("properties", {}).keys())
+    for expected_prop in ("kind", "handle"):
+        if expected_prop not in tun_source_props:
+            errors.append(f"Upstream $defs.TunSource missing property {expected_prop!r}")
+
+    # Verify DelayRunEvent retains result fields consumed by ConcordRpcClient.runDelayBatch
+    delay_event_props: set[str] = set()
+    for branch in defs.get("DelayRunEvent", {}).get("oneOf", []):
+        delay_event_props.update(branch.get("properties", {}).keys())
+    for expected_prop in ("type", "name", "url", "value"):
+        if expected_prop not in delay_event_props:
+            errors.append(f"Upstream $defs.DelayRunEvent missing property {expected_prop!r}")
+
     # 2. Validate invoked RPC methods across Web & Android sources
     checked_calls: dict[str, set[str]] = {}
     sources: list[tuple[Path, str]] = [
         (WEB_RPC_PATH, "ts"),
         (ANDROID_CORE_PATH, "kt"),
         (ANDROID_VPN_PATH, "kt"),
+        (ANDROID_IPC_SERVER_PATH, "kt"),
     ]
     for path, lang in sources:
         if not path.is_file():

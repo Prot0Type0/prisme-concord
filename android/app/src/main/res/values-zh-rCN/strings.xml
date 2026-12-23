@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Prisme Concord</string>
+    <string name="qs_tile_label">Prisme VPN</string>
+    <string name="qs_tile_status_off">已断开</string>
+    <string name="qs_tile_status_error">错误</string>
+    <string name="vpn_channel_name">VPN 服务</string>
+    <string name="vpn_channel_description">Concord VPN 隧道运行期间显示的常驻通知。</string>
+    <string name="vpn_notif_starting">正在启动隧道…</string>
+    <string name="vpn_notif_connected">已连接</string>
+    <string name="vpn_notif_stopping">正在停止隧道…</string>
+    <string name="vpn_action_disconnect">断开连接</string>
+</resources>
