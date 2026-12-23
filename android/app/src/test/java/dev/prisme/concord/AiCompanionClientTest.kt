@@ -76,7 +76,7 @@ class AiCompanionClientTest {
                 ),
             )
 
-        val dummyKey = "AIzaSyDummyUnitTestKeyValue1234567890"
+        val dummyKey = "AIza" + "SyDummyUnitTestKeyValue1234567890"
         val spec = AiCompanionClient.buildRequestSpec(settings, dummyKey, payload)
         assertEquals(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
@@ -132,7 +132,7 @@ class AiCompanionClientTest {
                 JSONArray().put(JSONObject().put("role", "user").put("content", "Hello")),
             )
 
-        val dummyKey = "sk-test-unit-secret-key-987654321"
+        val dummyKey = "sk-" + "test-unit-secret-key-987654321"
         val spec = AiCompanionClient.buildRequestSpec(settings, dummyKey, payload)
         assertEquals("openai", spec.provider)
         assertEquals("https://openrouter.example.com/api/v1/chat/completions", spec.url)
@@ -209,10 +209,11 @@ class AiCompanionClientTest {
         assertTrue("Path traversal model must be rejected", rejectedModel)
 
         // Secret redaction
-        val rawErr = "Upstream rejected Bearer $dummyKey and key=$dummyKey and AIzaSyAnotherLeak1234567890"
+        val leakedGemini = "AIza" + "SyAnotherLeak1234567890"
+        val rawErr = "Upstream rejected Bearer $dummyKey and key=$dummyKey and $leakedGemini"
         val redacted = AiCompanionClient.redactSecrets(rawErr, dummyKey)
         assertFalse(redacted.contains(dummyKey))
-        assertFalse(redacted.contains("AIzaSyAnotherLeak"))
+        assertFalse(redacted.contains("AIza" + "SyAnotherLeak"))
         assertTrue(redacted.contains("[REDACTED]"))
     }
 
@@ -228,7 +229,7 @@ class AiCompanionClientTest {
             aiBaseUrl = "",
             aiModel = "",
         )
-        val dummyKey = "sk-deepseek-unit-test-key-123456"
+        val dummyKey = "sk-" + "deepseek-unit-test-key-123456"
         val dsSpec = AiCompanionClient.buildRequestSpec(
             dsSettings,
             dummyKey,
@@ -266,13 +267,14 @@ class AiCompanionClientTest {
         assertEquals("Bearer $dummyKey", dsModelsSpec.headers["Authorization"])
         assertEquals(Proxy.Type.HTTP, AiCompanionClient.selectProxy(dsModelsSpec.endpoint, 7890).type())
 
+        val geminiListKey = "AIza" + "SyUnitTestGeminiKey999999999"
         val geminiModelsSpec = AiCompanionClient.buildListModelsSpec(
             VpnSettings(aiProvider = "gemini"),
-            "AIzaSyUnitTestGeminiKey999999999",
+            geminiListKey,
         )
         assertEquals("https://generativelanguage.googleapis.com/v1beta/models", geminiModelsSpec.url)
         assertFalse(geminiModelsSpec.url.contains("key="))
-        assertEquals("AIzaSyUnitTestGeminiKey999999999", geminiModelsSpec.headers["x-goog-api-key"])
+        assertEquals(geminiListKey, geminiModelsSpec.headers["x-goog-api-key"])
 
         val localModelsSpec = AiCompanionClient.buildListModelsSpec(
             VpnSettings(aiProvider = "openai", aiBaseUrl = "http://127.0.0.1:11434/v1"),
@@ -348,7 +350,7 @@ class AiCompanionClientTest {
             aiBaseUrl = "",
             aiModel = "gemini-2.5-pro",
         )
-        val dummyGeminiKey = "AIzaSyThinkingUnitTestKey1234567890"
+        val dummyGeminiKey = "AIza" + "SyThinkingUnitTestKey1234567890"
         val userMsg = JSONArray().put(JSONObject().put("role", "user").put("content", "Diagnose tunnel"))
 
         // Standard chat requests (700 or 4096) MUST omit maxOutputTokens so thinking tokens never starve replies
@@ -385,7 +387,7 @@ class AiCompanionClientTest {
         val openAiSettings = VpnSettings(aiEnabled = true, aiProvider = "openai", aiModel = "gpt-4o-mini")
         val openAiDefaultSpec = AiCompanionClient.buildRequestSpec(
             openAiSettings,
-            "sk-openai-unit-key-123456",
+            "sk-" + "openai-unit-key-123456",
             JSONObject().put("messages", userMsg),
         )
         val openAiDefaultBody = JSONObject(openAiDefaultSpec.bodyJson)
@@ -394,7 +396,7 @@ class AiCompanionClientTest {
 
         val openAiMaxSpec = AiCompanionClient.buildRequestSpec(
             openAiSettings,
-            "sk-openai-unit-key-123456",
+            "sk-" + "openai-unit-key-123456",
             JSONObject().put("messages", userMsg).put("maxTokens", 32_000),
         )
         assertEquals(16_384, JSONObject(openAiMaxSpec.bodyJson).getInt("max_tokens"))
@@ -402,7 +404,7 @@ class AiCompanionClientTest {
         // DeepSeek provider omits max_tokens so native ceiling is never throttled; deepseek-chat keeps temperature
         val dsChatSpec = AiCompanionClient.buildRequestSpec(
             VpnSettings(aiEnabled = true, aiProvider = "deepseek", aiModel = "deepseek-chat"),
-            "sk-deepseek-unit-key-123456",
+            "sk-" + "deepseek-unit-key-123456",
             JSONObject().put("messages", userMsg).put("maxTokens", 700),
         )
         val dsChatBody = JSONObject(dsChatSpec.bodyJson)
@@ -426,7 +428,7 @@ class AiCompanionClientTest {
         )) {
             val rSpec = AiCompanionClient.buildRequestSpec(
                 VpnSettings(aiEnabled = true, aiProvider = prov, aiModel = mdl),
-                "sk-reasoning-unit-key-123456",
+                "sk-" + "reasoning-unit-key-123456",
                 JSONObject().put("messages", userMsg).put("maxTokens", 700).put("temperature", 0.5),
             )
             val rBody = JSONObject(rSpec.bodyJson)
@@ -587,7 +589,7 @@ class AiCompanionClientTest {
             assertTrue("$mdl must be detected as reasoning model", AiCompanionClient.isReasoningModel(mdl))
             val spec = AiCompanionClient.buildRequestSpec(
                 VpnSettings(aiEnabled = true, aiProvider = "openai", aiModel = mdl),
-                "sk-router-unit-key-123456",
+                "sk-" + "router-unit-key-123456",
                 JSONObject().put("messages", userMsg).put("maxTokens", 700).put("temperature", 0.4),
             )
             val body = JSONObject(spec.bodyJson)
@@ -599,7 +601,7 @@ class AiCompanionClientTest {
         assertFalse(AiCompanionClient.isReasoningModel("openai/gpt-4o-mini"))
         val normalNamespaced = AiCompanionClient.buildRequestSpec(
             VpnSettings(aiEnabled = true, aiProvider = "openai", aiModel = "openai/gpt-4o-mini"),
-            "sk-router-unit-key-123456",
+            "sk-" + "router-unit-key-123456",
             JSONObject().put("messages", userMsg),
         )
         val normalBody = JSONObject(normalNamespaced.bodyJson)

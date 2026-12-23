@@ -280,7 +280,9 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
     expect(statsRes.rss).toBe(50000000)
 
     // 3. Write-only setTailscaleAuthKey bridge + dialer-proxy self-loop rejection
-    const saveKey = await client.setTailscaleAuthKey('tskey-auth-example-secret')
+    const tsPrefix = 'tskey-' + 'auth-'
+    const skPrefix = 'sk-'
+    const saveKey = await client.setTailscaleAuthKey(`${tsPrefix}example-secret`)
     expect(saveKey).toEqual({ ok: true, tailscaleHasAuthKey: true })
     const clearKey = await client.setTailscaleAuthKey('')
     expect(clearKey).toEqual({ ok: true, tailscaleHasAuthKey: false })
@@ -295,13 +297,13 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
       tailscaleHasAuthKey: true,
       aiEnabled: true,
       aiHasApiKey: true,
-      tailscaleAuthKey: 'tskey-auth-must-never-export',
-      aiApiKey: 'sk-must-never-export',
-      'auth-key': 'tskey-auth-must-never-export-2',
+      tailscaleAuthKey: `${tsPrefix}must-never-export`,
+      aiApiKey: `${skPrefix}must-never-export`,
+      'auth-key': `${tsPrefix}must-never-export-2`,
     } as typeof DEFAULT_VPN_SETTINGS & Record<string, unknown>)
     const serialized = JSON.stringify(exported)
-    expect(serialized).not.toContain('tskey-auth')
-    expect(serialized).not.toContain('sk-must-never')
+    expect(serialized).not.toContain('tskey-' + 'auth')
+    expect(serialized).not.toContain(`${skPrefix}must-never`)
     expect(serialized).not.toContain('tailscaleHasAuthKey')
     expect(serialized).not.toContain('aiHasApiKey')
     expect(serialized).not.toContain('tailscaleAuthKey')
@@ -310,7 +312,7 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
     expect(exported.tailscaleEnabled).toBe(true)
 
     // 5. v0.2.5/v0.2.6 BYOK AI write-only key, native chat, listAiModelsAsync (DeepSeek), and strict Base URL validation
-    expect(await client.setAiApiKey('sk-test-secret')).toEqual({ ok: true, aiHasApiKey: true })
+    expect(await client.setAiApiKey(`${skPrefix}test-secret`)).toEqual({ ok: true, aiHasApiKey: true })
     expect(await client.setAiApiKey('')).toEqual({ ok: true, aiHasApiKey: false })
     const modelsRes = await client.listAiModels()
     expect(modelsRes).toEqual({

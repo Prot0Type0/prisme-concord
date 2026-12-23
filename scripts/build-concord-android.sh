@@ -23,7 +23,14 @@ TARGET="${RUST_TARGET:-aarch64-linux-android}"
 CLANG_PREFIX="${CLANG_PREFIX:-aarch64-linux-android}"
 ABI="${ANDROID_ABI:-arm64-v8a}"
 
-NDK="${ANDROID_NDK_ROOT:-${ANDROID_SDK_ROOT:?Set ANDROID_SDK_ROOT}/ndk/$NDK_VERSION}"
+if [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" ]; then
+  NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+  NDK="$ANDROID_NDK_ROOT"
+else
+  echo "Android NDK $NDK_VERSION not found (set ANDROID_SDK_ROOT or ANDROID_NDK_ROOT)" >&2
+  exit 1
+fi
 HOST_PREBUILT="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/ | head -n 1)"
 CLANG="${HOST_PREBUILT}bin/${CLANG_PREFIX}${API}-clang"
 LLVM_READELF="${HOST_PREBUILT}bin/llvm-readelf"
@@ -85,16 +92,6 @@ if [ "$ONLY_TSNET" -eq 0 ]; then
   UNDER="${TARGET//-/_}"
   UPPER="$(echo "$UNDER" | tr '[:lower:]' '[:upper:]')"
 
-  # Prefer NDK-bundled libclang when present so bindgen matches the NDK headers.
-  if [ -z "${LIBCLANG_PATH:-}" ]; then
-    for cand in "${HOST_PREBUILT}lib64" "${HOST_PREBUILT}lib"; do
-      if compgen -G "$cand/libclang.so*" >/dev/null 2>&1 || compgen -G "$cand/libclang*.dylib" >/dev/null 2>&1; then
-        export LIBCLANG_PATH="$cand"
-        break
-      fi
-    done
-  fi
-
   TOOLCHAIN_FILE="$(mktemp /tmp/concord-android-toolchain-XXXXXX.cmake)"
   {
     printf 'set(ANDROID_ABI "%s")\n' "$ABI"
@@ -106,11 +103,9 @@ if [ "$ONLY_TSNET" -eq 0 ]; then
     printf 'include("%s")\n' "$NDK/build/cmake/android.toolchain.cmake"
   } > "$TOOLCHAIN_FILE"
 
-  CLANG_RESOURCE_INCLUDE="$(ls -d "${HOST_PREBUILT}lib/clang/"*/include 2>/dev/null | sort -V | tail -n 1 || true)"
+  # Match upstream third_party/concord/.github/actions/android-ndk:
+  # keep system libclang and pass only --sysroot and --target so NDK <stdint.h> resolves cleanly.
   BINDGEN_ARGS="--sysroot=${HOST_PREBUILT}sysroot --target=${CLANG_PREFIX}${API}"
-  if [ -n "$CLANG_RESOURCE_INCLUDE" ]; then
-    BINDGEN_ARGS="$BINDGEN_ARGS -isystem $CLANG_RESOURCE_INCLUDE"
-  fi
 
   export ANDROID_NDK_HOME="$NDK"
   export ANDROID_NDK_ROOT="$NDK"

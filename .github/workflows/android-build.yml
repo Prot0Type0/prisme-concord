@@ -20,7 +20,7 @@ jobs:
           submodules: recursive
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -65,6 +65,8 @@ jobs:
             "ndk;28.2.13676358" "cmake;3.31.6" "platforms;android-35" "build-tools;35.0.0" > /dev/null
 
       - name: Build libconcord.so & libconcord_tsnet.so (arm64-v8a)
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.2.13676358
         run: |
           chmod +x scripts/build-concord-android.sh
           ./scripts/build-concord-android.sh

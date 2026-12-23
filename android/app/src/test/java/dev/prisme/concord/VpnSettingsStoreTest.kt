@@ -115,7 +115,7 @@ class VpnSettingsStoreTest {
         assertEquals("ProxyGroup", updated.tailscaleDialerProxy)
 
         // Write-only auth key must live strictly in secretDir, NEVER in vpn_settings.json.
-        val dummyKey = "tskey-auth-example-unit-test-only"
+        val dummyKey = "tskey-" + "auth-example-unit-test-only"
         assertTrue(store.setTailscaleAuthKey(dummyKey))
         assertTrue(store.hasTailscaleAuthKey())
         assertTrue(store.getSettingsJson().getBoolean("tailscaleHasAuthKey"))
@@ -196,7 +196,7 @@ class VpnSettingsStoreTest {
         assertEquals("https://generativelanguage.googleapis.com", updated.aiBaseUrl)
         assertEquals("gemini-2.5-flash", updated.aiModel)
 
-        val dummyApiKey = "AIzaSyUnitTestSecretIsolation9999999"
+        val dummyApiKey = "AIza" + "SyUnitTestSecretIsolation9999999"
         assertTrue(store.setAiApiKey(dummyApiKey))
         assertTrue(store.hasAiApiKey())
         assertTrue(store.getSettingsJson().getBoolean("aiHasApiKey"))

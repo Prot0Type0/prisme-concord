@@ -8,14 +8,16 @@ import {
 
 describe('ai-actions sanitization and confirmation proposal parser', () => {
   it('scrubs secrets, API keys, tokens, UUIDs, query strings, IPv4, and compressed IPv6 from text', () => {
-    const dirty =
-      'Proxy 203.0.113.99 Bearer secretToken123456 sk-liveabcdef1234567890 AIzaSyDummyKey123456789012345 tskey-auth-abc123 uuid=550e8400-e29b-41d4-a716-446655440000 https://sub.example.com/get?token=abc tun=172.19.0.1 ts=100.64.0.10'
+    const fakeOpenAi = ['sk', 'liveabcdef1234567890'].join('-')
+    const fakeGemini = ['AIza', 'SyDummyKey123456789012345'].join('')
+    const fakeTs = ['tskey', 'auth', 'abc123'].join('-')
+    const dirty = `Proxy 203.0.113.99 Bearer secretToken123456 ${fakeOpenAi} ${fakeGemini} ${fakeTs} uuid=550e8400-e29b-41d4-a716-446655440000 https://sub.example.com/get?token=abc tun=172.19.0.1 ts=100.64.0.10`
     const clean = scrubSensitiveText(dirty)
     expect(clean).not.toContain('203.0.113.99')
     expect(clean).not.toContain('secretToken123456')
-    expect(clean).not.toContain('sk-liveabcdef')
-    expect(clean).not.toContain('AIzaSyDummyKey')
-    expect(clean).not.toContain('tskey-auth-abc123')
+    expect(clean).not.toContain(fakeOpenAi.slice(0, 12))
+    expect(clean).not.toContain(fakeGemini.slice(0, 14))
+    expect(clean).not.toContain(fakeTs)
     expect(clean).not.toContain('550e8400-e29b-41d4-a716-446655440000')
     expect(clean).not.toContain('token=abc')
     expect(clean).toContain('172.19.0.1')
