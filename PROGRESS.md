@@ -1,12 +1,12 @@
 # Prisme Concord — Engineering Progress (SSOT)
 
 ## Current Milestone
-**v0.4.0 (`versionCode = 14`) — TRUE 3-LEVEL LIQUID GLASS & FLOATING CAPSULE DOCK, 120HZ MOTION & FLCLASH-STYLE BENTO EDITOR, MEMORY/VRAM LIFECYCLE OVERHAUL, ZERO-KEY OFFLINE COMPANION & TRILINGUAL README REFRESH (VERIFIED LOCALLY; PUSHING TO MAIN / CI / RELEASE)**
+**v0.4.1 (`versionCode = 15`) — GALAXY Z FOLD 7 `360px` COVER-SCREEN POLISH (TRILINGUAL SETTINGS TABS, UNTRUNCATED HEADER TITLE & COMPACT JAPANESE 6-TAB DOCK) ON TOP OF PUBLISHED `v0.4.0` (`e44fb4f`, CI `#51446902753`, RELEASE `#51449339696`)**
 
 ## Architecture Decisions
 - **Official Public Repository**: `Prot0Type0/prisme-concord` (`https://github.com/Prot0Type0/prisme-concord`, `PUBLIC`, configurable for forks via `-PprismeGithubRepo=<owner/repo>`).
 - **License**: `GPL-3.0-or-later` (aligned with `third_party/concord`; GPL-3.0 §5(d) notice & OSS credits displayed in Settings).
-- **Package ID**: `dev.prisme.concord` (`versionCode = 14`, `versionName = "0.4.0"`; signed with permanent 4096-bit RSA release keystore `SHA-256: 20:40:60:B8:F1:59:F3:CC:BF:17:E4:79:74:7C:82:E6:D4:61:36:03:66:8F:85:F2:E1:02:05:C1:40:19:A3:5C`; always install via `--user 0` on multi-user/Dual-Messenger devices).
+- **Package ID**: `dev.prisme.concord` (`versionCode = 15`, `versionName = "0.4.1"`; signed with permanent 4096-bit RSA release keystore `SHA-256: 20:40:60:B8:F1:59:F3:CC:BF:17:E4:79:74:7C:82:E6:D4:61:36:03:66:8F:85:F2:E1:02:05:C1:40:19:A3:5C`; always install via `--user 0` on multi-user/Dual-Messenger devices).
 - **Multi-Process `:vpn` Architecture & Security Boundaries**:
   - `PrismeVpnService` & `PrismeTileService` run in isolated `android:process=":vpn"` (`PrismeApp.onCreate` gates native core loading strictly to `:vpn`).
   - UI ↔ `:vpn` communicate over app-private `Namespace.FILESYSTEM` Unix socket (`noBackupFilesDir/vpn.ipc.sock`, dir `0700`, socket `0600`, stale unlink on start) with **bidirectional `SO_PEERCRED` UID validation**, `20 MiB` frame cap, transactional rollback on live-apply failure, and reconnect generation signaling (`window.__prismeIpcReconnected`).
@@ -134,7 +134,11 @@
   - **Passed**: Web `tsc --noEmit` + Vitest + `vite build` (**9 suites / 67 tests**, 0 errors, unprefixed `backdrop-filter` verified in `dist/assets/*.css`), Python `test_pack_cli.py` (**12/12**) + `check_rpc_schema.py` (**80/80**), Android `testDebugUnitTest` + `compileReleaseKotlin` (**12 suites / 82 JUnit tests**, `-Werror` 0 warnings), Headless Chrome Light/Dark Phone/Fold/Desktop QA (`CONSOLE_ERRORS = 0`, `PAGE_ERRORS = 0`, `overflowX = false`, real `backdropFilter` blur & Lite Mode `none` verified, `9.5–15.2 MB` JS heap), boundaries untouched (`web/src/components/liquid-glass/`, `web/index.html`, `third_party/concord` 0 diff).
   - **Untested Locally**: `lintVitalRelease` hit transient Maven Central HTTP 429 on groovy POM fetch (full Release APK build + lint + 16 KB ELF + `zipalign -P 16` + `apksigner verify` validated on GitHub Actions `Android CI`); physical Galaxy Z Fold 7 / S25 Ultra field verification pending user wake-up.
 
+### Milestone 2.15 — v0.4.1 Galaxy Z Fold 7 `360px` Cover-Screen Polish (`versionCode = 15`)
+- [x] **Trilingual `360px` Settings Category Tabs (`SettingsView.tsx`, `i18n.tsx`)**: added `max-w-full overflow-hidden` clipping guards, `p-4 min-[430px]:p-5` header padding, and concise narrow-screen labels (`General | Network | Core | Look`, `常规 | 网络 | 内核 | 外观`, `一般 | 通信 | コア | 外観`) eliminating `Core & RAMAppearance` and `コア・省メモリ外観・パック` text collisions on `360px` screens while preserving full descriptive titles + icons at `>= 430px`.
+- [x] **Untruncated `360px` Header Brand & Japanese 6-Tab Dock (`App.tsx`, `GlassPopoverSelect.tsx`, `i18n.tsx`)**: tightened narrow-screen (`<400px`) header spacing and language switcher width (`88px` trigger with `>= 108px` popover menu) so `Prisme Concord` renders untruncated on `360px` screens across EN / zh-CN / ja, and shortened Japanese `nav.profiles.short` from `プロファイル` to `構成` for balanced 6-tab spacing (`717/717/717` aligned keys).
+
 ### Milestone 3 — Release & Field Verification
-- [x] Initial public `main` push (`c2cb99e`), `v0.2.8`, `v0.2.9`, `v0.2.10` (`8190daf`), permanently-signed `v0.3.0` (`d87e5d9`), and `v0.3.1` (`0e858fc`) GitHub Releases.
-- [ ] Push `v0.4.0` (`versionCode = 14`) to `main`, verify green signed GitHub Actions `Android CI`, and publish `v0.4.0` GitHub Release.
-- [ ] Optional field checks on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): real-device `:vpn` & UI PSS comparison vs `v0.3.1`, 120Hz `gfxinfo` on tab switches & tile editing, real GPU frosted Liquid Glass dock & proxy cards, and offline Companion `/diag` & `/fastest`.
+- [x] Initial public `main` push (`c2cb99e`), `v0.2.8`, `v0.2.9`, `v0.2.10` (`8190daf`), permanently-signed `v0.3.0` (`d87e5d9`), `v0.3.1` (`0e858fc`), and `v0.4.0` (`e44fb4f`, green `Android CI` Run `#51446902753`, `prisme-concord-v0.4.0-arm64-release.apk` `66,708,129 B` / `63.62 MiB`, SHA-256 `d489e35ef2e5b819588783c69dd335e5d787bf995a758dd165d57550c847f7fe`).
+- [ ] Push `v0.4.1` (`versionCode = 15`) to `main`, verify green signed GitHub Actions `Android CI`, and publish `v0.4.1` GitHub Release.
+- [ ] Field verification on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): real-device `:vpn` & UI PSS comparison vs `v0.3.1`, 120Hz `gfxinfo` on tab switches & tile editing, real GPU frosted Liquid Glass dock & proxy cards, and offline Companion `/diag` & `/fastest`.

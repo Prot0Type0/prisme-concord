@@ -2675,10 +2675,10 @@ export function App() {
           className="prisme-chrome sticky top-0 z-30 rounded-none border-x-0 border-t-0"
           style={{ paddingTop: 'var(--safe-top)' }}
         >
-          <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2.5 px-4 py-2.5">
-            <div className="flex min-w-0 items-center gap-2.5">
+          <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2 px-3 py-2.5 min-[400px]:gap-2.5 min-[400px]:px-4">
+            <div className="flex min-w-0 items-center gap-2 min-[400px]:gap-2.5">
               {/* Official open-source Option B Spectral-Split Prism pure SVG brand emblem */}
-              <div className="size-10 shrink-0 overflow-hidden rounded-[var(--r-inset)] border border-black/10 shadow-sm dark:border-white/15">
+              <div className="size-9 shrink-0 overflow-hidden rounded-[var(--r-inset)] border border-black/10 shadow-sm min-[400px]:size-10 dark:border-white/15">
                 <img
                   src={isDark ? './icons/prisme-obsidian.svg' : './icons/prisme-champagne.svg'}
                   alt={t('app.name')}
@@ -2697,7 +2697,7 @@ export function App() {
               </div>
             </div>
 
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 min-[400px]:gap-2">
               {/* Active exit node pill shown ONLY on non-Overview tabs (Overview Hero h1 owns it) */}
               {activeTab !== 'overview' && profiles.length > 0 && activeNodeName && (
                 <button
@@ -2735,9 +2735,10 @@ export function App() {
               </span>
 
               {/* 0-WebGL Popover Language Switcher (prevents accidental 1-tap cycling next to theme toggle) */}
-              <div className="w-[104px] shrink-0">
+              <div className="w-[88px] shrink-0 min-[400px]:w-[104px]">
                 <GlassPopoverSelect
                   ariaLabel={t('a11y.selectLanguage')}
+                  className="w-full [&_[role='combobox']]:px-2.5 [&_[role='combobox']]:text-[13px] min-[400px]:[&_[role='combobox']]:px-3.5 min-[400px]:[&_[role='combobox']]:text-sm"
                   value={langPref}
                   onValueChange={(next) => {
                     if (isValidLanguagePreference(next)) {

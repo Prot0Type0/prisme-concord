@@ -114,7 +114,7 @@ flowchart LR
    - `v0.3.0+` 以降は恒久リリース鍵で署名されており、アンインストール不要でそのまま上書きアップデートできます。
    - Samsung デュアルメッセンジャー等のマルチユーザー端末へ ADB 導入する場合は `--user 0` を指定してください：
      ```bash
-     adb install -r --user 0 prisme-concord-v0.4.0-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.4.1-arm64-release.apk
      ```
 3. **プロファイル**画面から Clash / Concord YAML のサブスクリプション URL またはローカルファイルを取り込み、初回 VPN 権限を許可して **VPN に接続** をタップします。
 

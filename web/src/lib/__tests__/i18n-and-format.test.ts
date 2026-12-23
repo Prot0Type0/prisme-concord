@@ -79,6 +79,10 @@ describe('i18n 3-locale parity and Japanese localization quality', () => {
       'a11y.clear',
       'a11y.close',
       'a11y.zoomIn',
+      'settings.cat.generalShort',
+      'settings.cat.vpnShort',
+      'settings.cat.coreShort',
+      'settings.cat.appearanceShort',
     ]
     for (const key of requiredNewKeys) {
       expect(I18N_DICTIONARIES.en[key]).toBeTruthy()
@@ -90,7 +94,7 @@ describe('i18n 3-locale parity and Japanese localization quality', () => {
     expect(I18N_DICTIONARIES['zh-CN']['settings.ai.enableDesc']).not.toContain('看板')
     expect(I18N_DICTIONARIES['zh-CN']['companion.aiNeedKey']).toContain('常规与语言')
     expect(I18N_DICTIONARIES.ja['companion.aiNeedKey']).toContain('一般・言語')
-    expect(I18N_DICTIONARIES.ja['nav.profiles.short']).toBe('プロファイル')
+    expect(I18N_DICTIONARIES.ja['nav.profiles.short']).toBe('構成')
   })
 })
 

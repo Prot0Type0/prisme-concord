@@ -114,7 +114,7 @@ flowchart LR
    - Releases from `v0.3.0+` are signed with the permanent release keystore and upgrade cleanly in-place without uninstalling.
    - On Samsung Dual Messenger or multi-user devices via ADB, pass `--user 0` to avoid duplicate secondary-profile icons:
      ```bash
-     adb install -r --user 0 prisme-concord-v0.4.0-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.4.1-arm64-release.apk
      ```
 3. Open **Profiles**, import a Clash / Concord YAML subscription URL or local file, grant Android VPN permission once, and tap **Connect VPN**.
 

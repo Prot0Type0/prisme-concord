@@ -114,7 +114,7 @@ flowchart LR
    - 自 `v0.3.0+` 起使用永久发布密钥签名，新版本可直接覆盖升级、无需卸载重装。
    - 若通过 ADB 安装至三星双开（Dual Messenger）或多用户设备，请加上 `--user 0` 避免产生双份图标：
      ```bash
-     adb install -r --user 0 prisme-concord-v0.4.0-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.4.1-arm64-release.apk
      ```
 3. 打开 **配置** 页导入 Clash / Concord YAML 订阅链接或本地文件，首次点击 **连接 VPN** 授予系统权限即可畅用。
 

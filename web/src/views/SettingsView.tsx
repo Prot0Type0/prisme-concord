@@ -692,11 +692,36 @@ export const SettingsView = memo(function SettingsView({
     zipInputRef.current?.click()
   }
 
-  const categories: Array<{ id: SettingsCategory; label: string; icon: typeof Globe }> = [
-    { id: 'general', label: t('settings.cat.general'), icon: Languages },
-    { id: 'vpn', label: t('settings.cat.vpn'), icon: Shield },
-    { id: 'core', label: t('settings.cat.core'), icon: Cpu },
-    { id: 'appearance', label: t('settings.cat.appearance'), icon: Palette },
+  const categories: Array<{
+    id: SettingsCategory
+    label: string
+    shortLabel: string
+    icon: typeof Globe
+  }> = [
+    {
+      id: 'general',
+      label: t('settings.cat.general'),
+      shortLabel: t('settings.cat.generalShort'),
+      icon: Languages,
+    },
+    {
+      id: 'vpn',
+      label: t('settings.cat.vpn'),
+      shortLabel: t('settings.cat.vpnShort'),
+      icon: Shield,
+    },
+    {
+      id: 'core',
+      label: t('settings.cat.core'),
+      shortLabel: t('settings.cat.coreShort'),
+      icon: Cpu,
+    },
+    {
+      id: 'appearance',
+      label: t('settings.cat.appearance'),
+      shortLabel: t('settings.cat.appearanceShort'),
+      icon: Palette,
+    },
   ]
 
   const trimmedTestUrl = vpnSettings.testUrl.trim()
@@ -725,7 +750,7 @@ export const SettingsView = memo(function SettingsView({
       className="flex flex-col gap-4"
     >
       {/* Single-row WebGL2 GlassTabs category header (fits comfortably on 360px phones & foldables) */}
-      <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
+      <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-4 min-[430px]:p-5">
         <div className="flex items-center justify-between gap-3">
           <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">
             {t('settings.title')}
@@ -747,7 +772,7 @@ export const SettingsView = memo(function SettingsView({
             aria-label={t('settings.title')}
             size="sm"
             highlightClassName={GLASS_TAB_HIGHLIGHT}
-            className="!flex w-full [&_[role='radio']]:min-h-[36px] [&_[role='radio']]:min-w-0 [&_[role='radio']]:flex-1 [&_[role='radio']]:!px-1 [&_[role='radio']]:!text-[11px] min-[430px]:[&_[role='radio']]:min-h-[38px] min-[430px]:[&_[role='radio']]:!px-2.5 min-[430px]:[&_[role='radio']]:!text-[13px]"
+            className="!flex w-full [&_[role='radio']]:min-h-[36px] [&_[role='radio']]:min-w-0 [&_[role='radio']]:flex-1 [&_[role='radio']]:overflow-hidden [&_[role='radio']]:!px-1.5 [&_[role='radio']]:!text-[12px] [&_[role='radio']>span]:max-w-full [&_[role='radio']>span]:min-w-0 min-[430px]:[&_[role='radio']]:min-h-[38px] min-[430px]:[&_[role='radio']]:!px-2.5 min-[430px]:[&_[role='radio']]:!text-[13px]"
             value={category}
             onValueChange={(next) => {
               if (next) handleSelectCategory(next)
@@ -757,9 +782,13 @@ export const SettingsView = memo(function SettingsView({
               return {
                 value: cat.id,
                 label: (
-                  <span data-settings-tab={cat.id} className="inline-flex min-w-0 items-center justify-center gap-1.5">
+                  <span
+                    data-settings-tab={cat.id}
+                    className="inline-flex max-w-full min-w-0 items-center justify-center gap-1.5 overflow-hidden"
+                  >
                     <Icon className="hidden size-3.5 shrink-0 min-[430px]:inline-block" />
-                    <span className="truncate">{cat.label}</span>
+                    <span className="truncate min-[430px]:hidden">{cat.shortLabel}</span>
+                    <span className="hidden truncate min-[430px]:inline">{cat.label}</span>
                   </span>
                 ),
               }

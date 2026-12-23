@@ -98,7 +98,7 @@ export function GlassPopoverSelect({
     const spaceBelow = Math.max(0, visibleBottom - rect.bottom - gap - safeBottom)
     const spaceAbove = Math.max(0, rect.top - visibleTop - gap - safeTop)
     const openUpward = spaceBelow < 200 && spaceAbove > spaceBelow
-    const width = Math.min(rect.width, Math.max(120, viewportW - edgePad * 2))
+    const width = Math.min(Math.max(rect.width, 108), Math.max(120, viewportW - edgePad * 2))
     const left = Math.max(
       offsetLeft + edgePad,
       Math.min(rect.left, offsetLeft + viewportW - width - edgePad)
