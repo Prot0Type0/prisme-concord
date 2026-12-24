@@ -21,7 +21,7 @@
 
 <br />
 
-[![最新 APK をダウンロード (v0.5.0)](https://img.shields.io/badge/APK%20%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-v0.5.0%20arm64--v8a%20%E7%BD%B2%E5%90%8D%E6%B8%88%E3%81%BF-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/prisme-concord-v0.5.0-arm64-release.apk)
+[![最新 APK をダウンロード (v0.5.1)](https://img.shields.io/badge/APK%20%E3%83%80%E3%82%A6%E3%83%B3%E3%83%AD%E3%83%BC%E3%83%89-v0.5.1%20arm64--v8a%20%E7%BD%B2%E5%90%8D%E6%B8%88%E3%81%BF-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk)
 [![すべてのリリース・変更履歴](https://img.shields.io/badge/GitHub%20Releases-%E5%A4%89%E6%9B%B4%E5%B1%A5%E6%AD%B4%20%26%20SHA256-3A3129?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 
 </div>
@@ -32,15 +32,15 @@
 
 | ファイル | 対象環境 | ダイレクトリンク | 備考 |
 | :--- | :--- | :--- | :--- |
-| **署名済みリリース APK (`v0.5.0`)** | Android 8.0+（`arm64-v8a`・Android 15/16 16 KB ページ対応） | [prisme-concord-v0.5.0-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/prisme-concord-v0.5.0-arm64-release.apk) | 恒久リリース鍵署名（`v0.3.0+` からアンインストール不要で上書き更新可）・オフライン GeoIP / GeoSite / ASN 同梱 |
-| **SHA-256 チェックサム** | 整合性検証 | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/SHA256SUMS.txt) | 導入前に `sha256sum -c SHA256SUMS.txt` で検証可能 |
+| **署名済みリリース APK (`v0.5.1`)** | Android 8.0+（`arm64-v8a`・Android 15/16 16 KB ページ対応） | [prisme-concord-v0.5.1-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk) | 恒久リリース鍵署名（`v0.3.0+` からアンインストール不要で上書き更新可）・オフライン GeoIP / GeoSite / ASN 同梱 |
+| **SHA-256 チェックサム** | 整合性検証 | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/SHA256SUMS.txt) | 導入前に `sha256sum -c SHA256SUMS.txt` で検証可能 |
 | **最新リリースページ** | 変更履歴・過去ビルド | [GitHub Releases（最新版）](https://github.com/Prot0Type0/prisme-concord/releases/latest) | アプリ内 **設定 → このアプリについて** からも更新確認可能 |
 
-1. 上のダイレクトリンクから **`prisme-concord-v0.5.0-arm64-release.apk`** をダウンロードし、Android 8.0+（`arm64-v8a`）端末にインストールします。
+1. 上のダイレクトリンクから **`prisme-concord-v0.5.1-arm64-release.apk`** をダウンロードし、Android 8.0+（`arm64-v8a`）端末にインストールします。
    - `v0.3.0+` 以降は恒久リリース鍵で署名されており、プロファイルを消さずにそのまま上書きアップデートできます。
    - Samsung デュアルメッセンジャー等のマルチユーザー端末へ ADB 導入する場合は `--user 0` を指定してください：
      ```bash
-     adb install -r --user 0 prisme-concord-v0.5.0-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.5.1-arm64-release.apk
      ```
 2. **プロファイル**画面（または `clash://` / `prisme://install-config` ディープリンク）から Clash / Mihomo / Concord YAML のサブスクリプション URL またはローカルファイルを取り込み、初回 VPN 権限を許可して **VPN に接続** をタップします。
 

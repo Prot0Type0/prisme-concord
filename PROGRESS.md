@@ -1,12 +1,12 @@
 # Prisme Concord — Engineering Progress (SSOT)
 
 ## Current Milestone
-**v0.5.0 (`versionCode = 16`) — CRYSTAL GLASS MATERIALITY, EXPANDED LIQUID GLASS CONTROLS, 420ms SPRING MOTION, CENTERED COMPANION 5-TAB NAV, OPT-IN CONCORD LAB & ANDROID/WEB RAM HARDENING (4-ROUND NEON EXTRA + CARBON HIGH SWARM AUDIT PASS + OPUS 5.5 VISUAL SIGN-OFF)**
+**v0.5.1 (`versionCode = 17`) — ISOMETRIC ORIGAMI-P LIQUID GLASS BRAND ICON REFRESH + ALL v0.5.0 CRYSTAL GLASS, 420ms SPRING MOTION, CENTERED COMPANION & RAM HARDENING**
 
 ## Architecture Decisions
 - **Official Public Repository**: `Prot0Type0/prisme-concord` (`https://github.com/Prot0Type0/prisme-concord`, `PUBLIC`, configurable for forks via `-PprismeGithubRepo=<owner/repo>`).
 - **License**: `GPL-3.0-or-later` (aligned with `third_party/concord`; GPL-3.0 §5(d) notice & OSS credits displayed in Settings).
-- **Package ID**: `dev.prisme.concord` (`versionCode = 16`, `versionName = "0.5.0"`; signed with permanent 4096-bit RSA release keystore `SHA-256: 20:40:60:B8:F1:59:F3:CC:BF:17:E4:79:74:7C:82:E6:D4:61:36:03:66:8F:85:F2:E1:02:05:C1:40:19:A3:5C`; always install via `--user 0` on multi-user/Dual-Messenger devices).
+- **Package ID**: `dev.prisme.concord` (`versionCode = 17`, `versionName = "0.5.1"`; signed with permanent 4096-bit RSA release keystore `SHA-256: 20:40:60:B8:F1:59:F3:CC:BF:17:E4:79:74:7C:82:E6:D4:61:36:03:66:8F:85:F2:E1:02:05:C1:40:19:A3:5C`; always install via `--user 0` on multi-user/Dual-Messenger devices).
 - **Multi-Process `:vpn` Architecture & Security Boundaries**:
   - `PrismeVpnService` & `PrismeTileService` run in isolated `android:process=":vpn"` (`PrismeApp.onCreate` gates native core loading strictly to `:vpn`).
   - UI ↔ `:vpn` communicate over app-private `Namespace.FILESYSTEM` Unix socket (`noBackupFilesDir/vpn.ipc.sock`, dir `0700`, socket `0600`, stale unlink on start) with **bidirectional `SO_PEERCRED` UID validation**, `20 MiB` frame cap, transactional rollback on live-apply failure, serialized `MemoryPressureController` monotonic pressure gating, and reconnect generation signaling (`window.__prismeIpcReconnected`).
@@ -170,6 +170,6 @@
   - **Untested Locally**: Full native Rust/Go `.so` + bundled-GeoDB signed `assembleRelease` APK packaging (`zipalign -P 16` + `apksigner verify` validated on GitHub Actions `Android CI`), and physical Galaxy Z Fold 7 / S25 Ultra device verification.
 
 ### Milestone 3 — Release & Field Verification
-- [x] Initial public `main` push (`c2cb99e`), `v0.2.8`, `v0.2.9`, `v0.2.10` (`8190daf`), permanently-signed `v0.3.0` (`d87e5d9`), `v0.3.1` (`0e858fc`), `v0.4.0` (`e44fb4f`, CI `#51446902753`), and **`v0.5.0`** (`fccc514`, green `Android CI` Run `#51509037355` `9m2s`, Release Run `#51510463645` `21s`, `prisme-concord-v0.5.0-arm64-release.apk` `66,760,551 B` / `63.67 MiB`, SHA-256 `cf66913a721d203981ceb6b180511b2cd22eff1cf4667ff6aa857ecb06497971`).
-- [x] Refreshed trilingual `README.md` / `README.zh-CN.md` / `README.ja.md` for `v0.5.0` with above-the-fold direct signed APK & `SHA256SUMS.txt` download table, protocol compatibility matrix, and updated GitHub repository description + 20 discoverability topics.
-- [ ] Field verification on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): real-device `:vpn` & UI PSS comparison vs `v0.4.0`, 120Hz `gfxinfo` on 420ms spring tab switches, crystal/Liquid Glass visual feel, and opt-in Concord Lab memory profile.
+- [x] Initial public `main` push (`c2cb99e`), `v0.2.8`, `v0.2.9`, `v0.2.10` (`8190daf`), permanently-signed `v0.3.0` (`d87e5d9`), `v0.3.1` (`0e858fc`), `v0.4.0` (`e44fb4f`, CI `#51446902753`), `v0.5.0` (`fccc514`, CI `#51509037355`, Release `#51510463645`), and **`v0.5.1`** (`0b86788` + `f992f2e`, Isometric Origami-P brand icon refresh, green `Android CI` Run `#51520505866` `11m53s`, Release Run `#51522353464`, `prisme-concord-v0.5.1-arm64-release.apk` `66,836,580 B` / `63.74 MiB`, SHA-256 `00b3f564c56f8b8b0c0f178d7cf615c85439df21c946d97a356ec16bcafe44cc`).
+- [x] Refreshed trilingual `README.md` / `README.zh-CN.md` / `README.ja.md` direct signed APK & `SHA256SUMS.txt` download links for `v0.5.1`.
+- [ ] Field verification on Galaxy Z Fold 7 & Galaxy S25 Ultra (`--user 0`): real-device `:vpn` & UI PSS comparison vs `v0.4.0`, 120Hz `gfxinfo` on 420ms spring tab switches, crystal/Liquid Glass visual feel, Isometric Origami-P launcher/Material You/QS tile rendering, and opt-in Concord Lab memory profile.
