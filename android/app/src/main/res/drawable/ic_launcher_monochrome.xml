@@ -4,18 +4,14 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Option B monochrome silhouette (Material You): outer prism + diagonal spectral slit + inner cutout -->
-    <group>
-        <clip-path android:pathData="M54,26.5 L78.5,72.5 C79.4,74.2 78.2,76.2 76.3,76.2 L31.7,76.2 C29.8,76.2 28.6,74.2 29.5,72.5 Z" />
-        <!-- Upper prism body above diagonal spectral cut -->
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:fillType="evenOdd"
-            android:pathData="M22,24 H86 V42.5 L22,62.2 Z M54,42.5 L62.5,58.2 L45.5,58.2 Z" />
-        <!-- Lower prism body below diagonal spectral cut -->
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:fillType="evenOdd"
-            android:pathData="M22,66.2 L86,46.5 V80 H22 Z M54,42.5 L62.5,58.2 L45.5,58.2 Z" />
-    </group>
+    <!-- Prisme Concord Isometric Origami-P Material You monochrome silhouette (100% solid, 50.5dp golden keyline) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38.16,34.99 L48.02,29.36 L48.02,78.82 L38.16,73.10 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M50.48,29.36 L73.36,42.56 L73.36,52.24 L50.48,39.04 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M71.95,54.35 L50.48,66.76 L50.48,57.08 L64.74,48.81 Z" />
 </vector>

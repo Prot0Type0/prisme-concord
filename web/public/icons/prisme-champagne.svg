@@ -1,18 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" fill="none">
   <defs>
-    <clipPath id="prisme-champagne-tri">
-      <path d="M54 21 L84.5 78 C85.6 80.1 84.1 82.6 81.7 82.6 L26.3 82.6 C23.9 82.6 22.4 80.1 23.5 78 Z" />
-    </clipPath>
+    <linearGradient id="prisme-origami-p-light-bg" x1="10" y1="4" x2="98" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAF6EF" />
+      <stop offset="55%" stop-color="#F1E9DC" />
+      <stop offset="100%" stop-color="#E5DAC8" />
+    </linearGradient>
+    <radialGradient id="prisme-origami-p-light-amb" cx="54" cy="53" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="65%" stop-color="#D8B47E" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#D8B47E" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="prisme-origami-p-light-st" x1="36" y1="25.2" x2="49" y2="82.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1F2C" stop-opacity="0.98" />
+      <stop offset="56%" stop-color="#32384A" stop-opacity="0.94" />
+      <stop offset="100%" stop-color="#5A4D42" stop-opacity="0.86" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-uf" x1="48" y1="25.2" x2="76" y2="53.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D4A15A" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#A87738" stop-opacity="0.86" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-lf" x1="76" y1="43.2" x2="48" y2="69.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B8EC9" stop-opacity="0.96" />
+      <stop offset="54%" stop-color="#D6809E" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#8763A4" stop-opacity="0.80" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-ft" x1="65.28" y1="47.3" x2="76" y2="47.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2DFC2" stop-opacity="0.97" />
+      <stop offset="100%" stop-color="#9CC8F0" stop-opacity="0.94" />
+    </linearGradient>
   </defs>
-  <rect width="108" height="108" fill="#F6F1EA" />
-  <path
-    d="M54 21 L84.5 78 C85.6 80.1 84.1 82.6 81.7 82.6 L26.3 82.6 C23.9 82.6 22.4 80.1 23.5 78 Z"
-    fill="#1A1D26"
-  />
-  <g clip-path="url(#prisme-champagne-tri)">
-    <polygon points="16,66 94,42 94,52 16,76" fill="#D6AE78" />
-    <polygon points="16,76 94,52 94,61 16,85" fill="#E3A5B9" />
-    <polygon points="16,85 94,61 94,70 16,94" fill="#7EB4E8" />
+  <rect width="108" height="108" fill="url(#prisme-origami-p-light-bg)" />
+  <rect width="108" height="108" fill="url(#prisme-origami-p-light-amb)" />
+  <g transform="translate(54 54) scale(1.18) translate(-54 -54)">
+      <path d="M76.00 41.10 L76.00 53.50 L48.50 69.40 L48.50 57.00 Z" fill="url(#prisme-origami-p-light-lf)" stroke="#4A75A3" stroke-opacity="0.45" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M48.50 25.20 L76.00 41.10 L76.00 53.50 L48.50 37.60 Z" fill="url(#prisme-origami-p-light-uf)" stroke="#8C6535" stroke-opacity="0.45" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M65.28 47.30 L76.00 41.10 L76.00 53.50 Z" fill="url(#prisme-origami-p-light-ft)" stroke="#5E7494" stroke-opacity="0.58" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M36.00 32.40 L48.50 25.20 L48.50 82.60 L36.00 75.40 Z" fill="url(#prisme-origami-p-light-st)" stroke="#6B5D4D" stroke-opacity="0.45" stroke-width="1.15" stroke-linejoin="round" />
+      <line x1="42.25" y1="29.0" x2="42.25" y2="78.8" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="0.9" stroke-linecap="round" />
   </g>
-  <path d="M54 41 L64.5 60.5 L43.5 60.5 Z" fill="#F6F1EA" />
 </svg>

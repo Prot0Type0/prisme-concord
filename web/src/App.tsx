@@ -2855,7 +2855,7 @@ export function App() {
         >
           <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2 px-3 py-2.5 min-[400px]:gap-2.5 min-[400px]:px-4">
             <div className="flex min-w-0 items-center gap-2 min-[400px]:gap-2.5">
-              {/* Official open-source Option B Spectral-Split Prism pure SVG brand emblem */}
+              {/* Official open-source Isometric Origami-P pure SVG brand emblem */}
               <div className="size-9 shrink-0 overflow-hidden rounded-[var(--r-inset)] border border-black/10 shadow-sm min-[400px]:size-10 dark:border-white/15">
                 <img
                   src={isDark ? './icons/prisme-obsidian.svg' : './icons/prisme-champagne.svg'}

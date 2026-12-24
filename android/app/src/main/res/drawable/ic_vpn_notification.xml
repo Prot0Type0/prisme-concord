@@ -4,16 +4,14 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Option B Spectral Split Prism monochrome icon for status bar notification -->
-    <group>
-        <clip-path android:pathData="M12,3.2 L20.6,19.3 C20.9,19.9 20.5,20.6 19.8,20.6 L4.2,20.6 C3.5,20.6 3.1,19.9 3.4,19.3 Z" />
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:fillType="evenOdd"
-            android:pathData="M2,2 H22 V9.4 L2,15.6 Z M12,8.8 L15.0,14.3 L9.0,14.3 Z" />
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:fillType="evenOdd"
-            android:pathData="M2,17.2 L22,11.0 V22 H2 Z M12,8.8 L15.0,14.3 L9.0,14.3 Z" />
-    </group>
+    <!-- Prisme Concord Isometric Origami-P monochrome icon for VPN status bar notification -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.02,4.43 L8.93,2.20 L8.93,21.80 L5.02,19.53 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M9.91,2.20 L18.98,7.43 L18.98,11.27 L9.91,6.04 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.42,12.10 L9.91,17.02 L9.91,13.19 L15.56,9.91 Z" />
 </vector>

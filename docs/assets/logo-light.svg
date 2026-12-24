@@ -1,18 +1,47 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
-    <clipPath id="prisme-light-tri">
-      <path d="M64 26 L98.5 91.5 C99.8 94 98 97 95.2 97 L32.8 97 C30 97 28.2 94 29.5 91.5 Z" />
+    <clipPath id="prisme-origami-p-light-frame">
+      <rect x="2" y="2" width="124" height="124" rx="28" />
     </clipPath>
+    <linearGradient id="prisme-origami-p-light-bg" x1="10" y1="4" x2="118" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAF6EF" />
+      <stop offset="55%" stop-color="#F1E9DC" />
+      <stop offset="100%" stop-color="#E5DAC8" />
+    </linearGradient>
+    <radialGradient id="prisme-origami-p-light-amb" cx="64" cy="62" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="65%" stop-color="#D8B47E" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#D8B47E" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="prisme-origami-p-light-st" x1="36" y1="25.2" x2="49" y2="82.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1F2C" stop-opacity="0.98" />
+      <stop offset="56%" stop-color="#32384A" stop-opacity="0.94" />
+      <stop offset="100%" stop-color="#5A4D42" stop-opacity="0.86" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-uf" x1="48" y1="25.2" x2="76" y2="53.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D4A15A" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#A87738" stop-opacity="0.86" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-lf" x1="76" y1="43.2" x2="48" y2="69.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B8EC9" stop-opacity="0.96" />
+      <stop offset="54%" stop-color="#D6809E" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#8763A4" stop-opacity="0.80" />
+    </linearGradient>
+    <linearGradient id="prisme-origami-p-light-ft" x1="65.28" y1="47.3" x2="76" y2="47.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2DFC2" stop-opacity="0.97" />
+      <stop offset="100%" stop-color="#9CC8F0" stop-opacity="0.94" />
+    </linearGradient>
   </defs>
-  <rect x="2" y="2" width="124" height="124" rx="28" fill="#F6F1EA" stroke="#DFD5C7" stroke-width="2" />
-  <path
-    d="M64 26 L98.5 91.5 C99.8 94 98 97 95.2 97 L32.8 97 C30 97 28.2 94 29.5 91.5 Z"
-    fill="#1A1D26"
-  />
-  <g clip-path="url(#prisme-light-tri)">
-    <polygon points="18,78 112,50 112,62 18,90" fill="#D6AE78" />
-    <polygon points="18,90 112,62 112,73 18,101" fill="#E3A5B9" />
-    <polygon points="18,101 112,73 112,84 18,112" fill="#7EB4E8" />
+  <g clip-path="url(#prisme-origami-p-light-frame)">
+    <rect x="2" y="2" width="124" height="124" fill="url(#prisme-origami-p-light-bg)" />
+    <rect x="2" y="2" width="124" height="124" fill="url(#prisme-origami-p-light-amb)" />
+    <g transform="translate(64 64) scale(1.34) translate(-54 -54)">
+      <path d="M76.00 41.10 L76.00 53.50 L48.50 69.40 L48.50 57.00 Z" fill="url(#prisme-origami-p-light-lf)" stroke="#4A75A3" stroke-opacity="0.45" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M48.50 25.20 L76.00 41.10 L76.00 53.50 L48.50 37.60 Z" fill="url(#prisme-origami-p-light-uf)" stroke="#8C6535" stroke-opacity="0.45" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M65.28 47.30 L76.00 41.10 L76.00 53.50 Z" fill="url(#prisme-origami-p-light-ft)" stroke="#5E7494" stroke-opacity="0.58" stroke-width="1.05" stroke-linejoin="round" />
+      <path d="M36.00 32.40 L48.50 25.20 L48.50 82.60 L36.00 75.40 Z" fill="url(#prisme-origami-p-light-st)" stroke="#6B5D4D" stroke-opacity="0.45" stroke-width="1.15" stroke-linejoin="round" />
+      <line x1="42.25" y1="29.0" x2="42.25" y2="78.8" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="0.9" stroke-linecap="round" />
+    </g>
   </g>
-  <path d="M64 49 L76 72 L52 72 Z" fill="#F6F1EA" />
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="none" stroke="#DFD5C7" stroke-width="2" />
 </svg>
