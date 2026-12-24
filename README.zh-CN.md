@@ -21,7 +21,7 @@
 
 <br />
 
-[![下载最新正式版 APK (v0.5.1)](https://img.shields.io/badge/%E7%AB%8B%E5%8D%B3%E4%B8%8B%E8%BD%BD%20APK-v0.5.1%20arm64--v8a%20%E6%AD%A3%E5%BC%8F%E7%AD%BE%E5%90%8D%E7%89%88-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk)
+[![下载最新正式版 APK (v0.6.0)](https://img.shields.io/badge/%E7%AB%8B%E5%8D%B3%E4%B8%8B%E8%BD%BD%20APK-v0.6.0%20arm64--v8a%20%E6%AD%A3%E5%BC%8F%E7%AD%BE%E5%90%8D%E7%89%88-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/prisme-concord-v0.6.0-arm64-release.apk)
 [![全部版本与更新日志](https://img.shields.io/badge/GitHub%20Releases-%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97%20%26%20SHA256-3A3129?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 
 </div>
@@ -32,15 +32,15 @@
 
 | 下载文件 | 适用设备 | 直链下载 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **正式签名 APK（`v0.5.1`）** | Android 8.0+（`arm64-v8a`，适配 Android 15/16 16 KB 页对齐） | [prisme-concord-v0.5.1-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk) | 永久发布密钥签名（`v0.3.0+` 支持直接覆盖升级）；内置离线 GeoIP / GeoSite / ASN 规则库 |
-| **SHA-256 校验文件** | 完整性核验 | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/SHA256SUMS.txt) | 安装前可通过 `sha256sum -c SHA256SUMS.txt` 校验文件完整性 |
+| **正式签名 APK（`v0.6.0`）** | Android 8.0+（`arm64-v8a`，适配 Android 15/16 16 KB 页对齐） | [prisme-concord-v0.6.0-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/prisme-concord-v0.6.0-arm64-release.apk) | 永久发布密钥签名（`v0.3.0+` 支持直接覆盖升级）；内置离线 GeoIP / GeoSite / ASN 规则库 |
+| **SHA-256 校验文件** | 完整性核验 | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/SHA256SUMS.txt) | 安装前可通过 `sha256sum -c SHA256SUMS.txt` 校验文件完整性 |
 | **最新版本发布页** | 更新日志与历史版本 | [GitHub Releases（最新版）](https://github.com/Prot0Type0/prisme-concord/releases/latest) | App 内 **设置 → 关于** 也支持一键检查更新 |
 
-1. 点击上方直链下载 **`prisme-concord-v0.5.1-arm64-release.apk`**，在 Android 8.0+（`arm64-v8a`）手机或折叠屏直接安装。
+1. 点击上方直链下载 **`prisme-concord-v0.6.0-arm64-release.apk`**，在 Android 8.0+（`arm64-v8a`）手机或折叠屏直接安装。
    - 已安装 `v0.3.0+` 的用户可直接覆盖升级，无需卸载、保留全部订阅与设置。
    - 若通过 ADB 安装至三星双开（Dual Messenger）或多用户设备，请加上 `--user 0` 避免出现双份图标：
      ```bash
-     adb install -r --user 0 prisme-concord-v0.5.1-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.6.0-arm64-release.apk
      ```
 2. 打开 **配置** 页（或直接点击 `clash://` / `prisme://install-config` 订阅导入链接）导入 Clash / Mihomo / Concord YAML 订阅或本地配置文件，首次点击 **连接 VPN** 授予系统权限即可畅用。
 

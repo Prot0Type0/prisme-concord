@@ -21,7 +21,7 @@
 
 <br />
 
-[![Download Latest APK (v0.5.1)](https://img.shields.io/badge/Download%20APK-v0.5.1%20arm64--v8a%20(Signed)-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk)
+[![Download Latest APK (v0.6.0)](https://img.shields.io/badge/Download%20APK-v0.6.0%20arm64--v8a%20(Signed)-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/prisme-concord-v0.6.0-arm64-release.apk)
 [![All Releases](https://img.shields.io/badge/GitHub%20Releases-Changelog%20%26%20SHA256-3A3129?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 
 </div>
@@ -32,15 +32,15 @@
 
 | File | Target | Direct Link | Notes |
 | :--- | :--- | :--- | :--- |
-| **Signed Release APK (`v0.5.1`)** | Android 8.0+ (`arm64-v8a`, Android 15/16 16 KB page-aligned) | [prisme-concord-v0.5.1-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/prisme-concord-v0.5.1-arm64-release.apk) | Permanent release keystore (`v0.3.0+` upgrades cleanly in-place); offline GeoIP / GeoSite / ASN GeoDB bundled |
-| **SHA-256 Checksums** | Integrity verification | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.1/SHA256SUMS.txt) | Run `sha256sum -c SHA256SUMS.txt` before sideloading |
+| **Signed Release APK (`v0.6.0`)** | Android 8.0+ (`arm64-v8a`, Android 15/16 16 KB page-aligned) | [prisme-concord-v0.6.0-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/prisme-concord-v0.6.0-arm64-release.apk) | Permanent release keystore (`v0.3.0+` upgrades cleanly in-place); offline GeoIP / GeoSite / ASN GeoDB bundled |
+| **SHA-256 Checksums** | Integrity verification | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.0/SHA256SUMS.txt) | Run `sha256sum -c SHA256SUMS.txt` before sideloading |
 | **Latest Release Page** | Release notes & older builds | [GitHub Releases (Latest)](https://github.com/Prot0Type0/prisme-concord/releases/latest) | Also supports in-app update checks in **Settings → About** |
 
-1. Download **`prisme-concord-v0.5.1-arm64-release.apk`** above and install directly on Android 8.0+ (`arm64-v8a`).
+1. Download **`prisme-concord-v0.6.0-arm64-release.apk`** above and install directly on Android 8.0+ (`arm64-v8a`).
    - Upgrading from `v0.3.0+` works in-place without uninstalling or losing profiles.
    - On Samsung Dual Messenger or multi-user devices via ADB, pass `--user 0` to avoid duplicate secondary-profile icons:
      ```bash
-     adb install -r --user 0 prisme-concord-v0.5.1-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.6.0-arm64-release.apk
      ```
 2. Open **Profiles** (or tap a `clash://` / `prisme://install-config` deep link), import a Clash / Mihomo / Concord YAML subscription URL or local config file, grant Android VPN permission once, and tap **Connect VPN**.
 
