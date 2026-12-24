@@ -8,7 +8,7 @@
 
 # Prisme Concord
 
-**A fast, low-memory Android proxy client powered by the pure-Rust [Concord](https://github.com/concord-net/concord) core, an isolated `:vpn` process, and a foldable-first WebGL2 Liquid Glass UI.**
+**A fast, low-memory open-source Android proxy & VPN client compatible with Clash / Mihomo YAML, VLESS REALITY, Hysteria2, TUIC, AnyTLS, WireGuard, and Tailscale — powered by the pure-Rust [Concord](https://github.com/concord-net/concord) core, an isolated `:vpn` process, and a foldable-first WebGL2 Liquid Glass & Crystal UI.**
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
@@ -16,53 +16,86 @@
 [![Release](https://img.shields.io/github/v/release/Prot0Type0/prisme-concord?style=flat-square&color=C8A97E&label=Release)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--or--later-7EB4E8?style=flat-square)](./LICENSE)
 [![Core: Concord Rust](https://img.shields.io/badge/Core-Concord%20(Rust)-D6AE78?style=flat-square)](https://github.com/concord-net/concord)
-[![Android API 26+](https://img.shields.io/badge/Android-8.0%2B%20%7C%2016%20KB%20Aligned-52B788?style=flat-square)](./docs/ARCHITECTURE.md)
+[![Android API 26+](https://img.shields.io/badge/Android-8.0%2B%20%7C%20arm64%20%7C%2016%20KB-52B788?style=flat-square)](./docs/ARCHITECTURE.md)
 [![i18n](https://img.shields.io/badge/Languages-EN%20%C2%B7%20%E7%AE%80%E4%B8%AD%20%C2%B7%20%E6%97%A5%E6%9C%AC%E8%AA%9E-9B8AFB?style=flat-square)](./web/src/lib/i18n.tsx)
+
+<br />
+
+[![Download Latest APK (v0.5.0)](https://img.shields.io/badge/Download%20APK-v0.5.0%20arm64--v8a%20(Signed)-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/prisme-concord-v0.5.0-arm64-release.apk)
+[![All Releases](https://img.shields.io/badge/GitHub%20Releases-Changelog%20%26%20SHA256-3A3129?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 
 </div>
 
 ---
 
+## Quick Download & Install
+
+| File | Target | Direct Link | Notes |
+| :--- | :--- | :--- | :--- |
+| **Signed Release APK (`v0.5.0`)** | Android 8.0+ (`arm64-v8a`, Android 15/16 16 KB page-aligned) | [prisme-concord-v0.5.0-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/prisme-concord-v0.5.0-arm64-release.apk) | Permanent release keystore (`v0.3.0+` upgrades cleanly in-place); offline GeoIP / GeoSite / ASN GeoDB bundled |
+| **SHA-256 Checksums** | Integrity verification | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.5.0/SHA256SUMS.txt) | Run `sha256sum -c SHA256SUMS.txt` before sideloading |
+| **Latest Release Page** | Release notes & older builds | [GitHub Releases (Latest)](https://github.com/Prot0Type0/prisme-concord/releases/latest) | Also supports in-app update checks in **Settings → About** |
+
+1. Download **`prisme-concord-v0.5.0-arm64-release.apk`** above and install directly on Android 8.0+ (`arm64-v8a`).
+   - Upgrading from `v0.3.0+` works in-place without uninstalling or losing profiles.
+   - On Samsung Dual Messenger or multi-user devices via ADB, pass `--user 0` to avoid duplicate secondary-profile icons:
+     ```bash
+     adb install -r --user 0 prisme-concord-v0.5.0-arm64-release.apk
+     ```
+2. Open **Profiles** (or tap a `clash://` / `prisme://install-config` deep link), import a Clash / Mihomo / Concord YAML subscription URL or local config file, grant Android VPN permission once, and tap **Connect VPN**.
+
+---
+
+## Supported Protocols & Compatibility
+
+| Category | Supported Standards & Features |
+| :--- | :--- |
+| **Proxy Protocols** | Clash / Mihomo YAML, **VLESS / REALITY**, **Hysteria2**, **TUIC v5**, **AnyTLS**, **NaiveProxy**, **Trojan**, **Shadowsocks**, **WireGuard / AmneziaWG**, declarative `config.compose` |
+| **Routing & Split Tunneling** | Rule / Global / Direct modes, Fake-IP & DNS routing, offline bundled **GeoIP (`geoip.metadb`) / GeoSite (`GeoSite.dat`) / ASN (`ASN.mmdb`)**, Per-App Split Tunneling (Blacklist / Whitelist with bulk Select / Invert / Copy / Paste) |
+| **Mesh & Diagnostics** | On-demand **Tailscale / Headscale** mesh (`dlopen`, 0 B when off), **13-service streaming & AI unlock probe**, Outbound IP check, **Concord Lab** (Active Flows, Rules, Logs & DNS, Surge `.sgmodule` / Loon / QX / Stash modules, HTTPS MITM + Root CA export, QuickJS scripting) |
+| **Devices & UI** | Phones (`360px+`), Foldables (Galaxy Z Fold cover & unfolded adaptive layouts), Tablets, Android 15/16 16 KB ELF alignment, EN / 简体中文 / 日本語 |
+
+---
+
 ## Why Prisme Concord?
 
-Most Android proxy clients keep their entire UI runtime resident in the background or wrap garbage-collected cores with unpredictable memory spikes. **Prisme Concord** separates networking into a lean pure-Rust `:vpn` process while pairing it with a tactile, 120Hz WebGL2 Liquid Glass interface engineered for phones and foldables.
+Most Android Clash/proxy clients keep their entire UI runtime resident in the background or wrap garbage-collected cores with unpredictable memory spikes. **Prisme Concord** isolates networking inside a lean pure-Rust `:vpn` process while delivering a tactile 120Hz WebGL2 Liquid Glass & Crystal UI engineered for everyday phones and foldables.
 
-### Memory & Performance Engineering
+### Memory & Performance Engineering (`v0.5.0`)
 
-| What Matters | Prisme Concord (`v0.4.0`) | Why It Helps |
+| What Matters | Prisme Concord (`v0.5.0`) | Why It Helps |
 | :--- | :--- | :--- |
 | **Isolated `:vpn` Process** | **~45–63 MB steady PSS** on Galaxy Z Fold 7 (`0 KB` Graphics · `0` WebViews) | Swiping away the UI releases 100% of WebView memory while your tunnel keeps running. |
-| **Idle `:vpn` Release (`v0.4.0`)** | Automatically unbinds `ACTION_BIND_IPC` on `onStop()` when backgrounded | When VPN is OFF, `:vpn` is free to exit cleanly instead of staying pinned in RAM. |
-| **On-Demand Tailscale Mesh** | Dynamically `dlopen()`s `libconcord_tsnet.so` only when enabled (**0 B** when off) | Full Tailscale / Headscale mesh without paying memory overhead when unused. |
-| **Live2D & WebGL VRAM Trim (`v0.4.0`)** | Clamped textures (`≤1280px` / `≤1024px` Lite), 1-by-1 streaming upload + `bitmap.close()`, `1.5s` off-tab/background GPU hibernation | Prevents GPU memory bloat when switching tabs or backgrounding the app. |
-| **UI RAM & Icon Budget (`v0.4.0`)** | Byte-bounded `512 KiB` `72×72` WebP icon LRU, `onTrimMemory()` hook, lazy paginated Rules/Apps, **`9.5–15.2 MB` JS heap** across all 6 tabs (Chrome runtime) | Smooth scrolling through 600+ installed apps and thousands of routing rules with minimal footprint. |
-| **120Hz Fluidity** | Keep-Alive tab cache (`9.8–15.2ms` revisit switches, `50th = 8ms` frame time on Fold 7), GPU-composited Slide/Fade transitions, interruptible WAAPI FLIP tile grid | Snappy tab switching and butter-smooth tile editing with zero layout jump. |
-| **Android 15+ 16 KB Ready** | All 3 native `.so` libraries CI-verified for 16 KB ELF `PT_LOAD` + `zipalign -P 16` | Ready for modern Android 15/16 arm64 devices out of the box. |
+| **Idle `:vpn` & Background Trim** | Unbinds `ACTION_BIND_IPC` on `onStop()`, evicts icon/WebView RAM caches, applies `Cache-Control: no-store` on local assets, sets `RENDERER_PRIORITY_IMPORTANT` (`waivedWhenNotVisible = true`), and serializes pressure/trim via `MemoryPressureController` | When VPN is OFF, `:vpn` exits cleanly; background UI drops transient caches without breaking foreground dialogs or multi-window splits. |
+| **Zero-Overhead Opt-In Lab & Tailscale** | **Concord Lab** stays unmounted at the bottom of Settings until manually enabled (`0` RAM/WebGL when off); Tailscale (`libconcord_tsnet.so`) dynamically `dlopen()`s only when enabled (**0 B** when off) | Full power-user diagnostics and Tailscale/Headscale mesh without paying memory overhead during daily use. |
+| **Lean App Listing & Icon Budget** | `getInstalledApplications(0)` (skips multi-MB `<meta-data>` Bundles), deferred loading until Profiles opens, off-tab icon bitmap release, `512 KiB` `72×72` WebP icon LRU, `LruCache(256)` UID lookup cache | Smooth scrolling through 600+ installed apps with minimal RAM spikes. |
+| **WebGL2 & Live2D VRAM Discipline** | Clamped textures (`≤1280px` / `≤1024px` Lite), 1-by-1 streaming upload + `bitmap.close()`, instant 0ms background Live2D hibernation, strict off-tab WebGL unmount, **0 `[data-glass-host]` in Lite Mode across all 5 tabs** | Prevents GPU VRAM bloat across tabs and background states while keeping Lite Mode genuinely zero-WebGL. |
+| **120Hz Silky Spring Motion** | Keep-Alive tab cache (`9.8–15.2ms` revisit switches), synchronized **420ms spring** tab & `<GlassLens>` glide (`prefers-reduced-motion` compliant), interruptible WAAPI FLIP tile editor | Silky, unhurried tab transitions and zero-jump Bento tile editing. |
+| **Android 15/16 16 KB Ready** | All 3 native `.so` libraries CI-verified for 16 KB ELF `PT_LOAD` + `zipalign -P 16` | Ready for modern Android 15/16 `arm64-v8a` devices out of the box. |
 
 ---
 
 ## Highlights
 
-### 1. True 3-Level WebGL2 Liquid Glass & 120Hz Motion
-- **Real GPU Refraction & Vibrancy**: Powered by real WebGL2 optical lenses (`<GlassLens>`, `<GlassActionButton>`, `<GlassSelect>`, `<GlassTabs>`, `<GlassInput>`) paired with 3-level CSS frosted surfaces (`.bento-panel`, `.bento-tile`, `.prisme-chrome`) featuring dual-edge specular rims, conic prism rings, and pointer-tracked press illumination.
-- **Floating Refractive Capsule Navigation**: Phones (`<720px`) feature a floating frosted capsule bottom dock with a real refractive `<GlassLens>`; unfolded foldables & tablets (`>=720px`) adapt into a refined left side rail.
-- **Full Optical Customization & Lite Mode**: Tune **Wallpaper Visibility** (`0–100%`), **Card Glass Opacity** (`18–92%`), **Glass Blur** (`0–12px`), **Tab Transition** (`Slide` / `Fade`), and **Lite Performance Mode** live—with 1-tap **Reset to Default**.
-- **FlClash-Inspired Bento Home Editor**: Zero-height-jump straddling corner controls (`drag grip`, `×` hide, `1/2 ↔ 2/2` corner resize), area-overlap IoU reordering with dwell hysteresis, spring FLIP sibling gliding, and a clean **Add Widgets** tray.
+### 1. Crystal Glass Materiality, Expanded WebGL2 Liquid Glass & 420ms Spring Motion
+- **Harmonized Crystal & WebGL2 Refraction**: Non-WebGL surfaces (`.prisme-chrome` `blur(20px)` sticky header & floating dock, `.bento-panel`, `.bento-tile`, `.bento-subpanel`, `.prisme-chip`) share crisp layered crystal bevels, top specular rims, and low-opacity clarity floors matched to real WebGL2 Liquid Glass refraction in both Pearl Light and Obsidian Dark modes.
+- **Expanded Liquid Glass Controls**: Merged single-host header **Language + Day/Night** `<GlassButtonGroup>`, WebGL2 Liquid Glass on **Probe** (`GlassSwap` / `<GlassButtonGroup>`), **Release Memory Pool** (`<GlassActionButton>` with `MemoryStick`), active **Proxies Policy Group** pill (0px vertical micro-scroll), Overview VPN CTA (emerald green when connected), Settings `<GlassSelect>` / `<GlassTabs>`, and floating capsule `<GlassLens>` navigation.
+- **Silky 420ms Spring Navigation & Centered Companion**: Simplified **5-tab navigation bar** (`Overview · Proxies · Companion · Profiles · Settings`) with synchronized 420ms spring lens & page transitions and a dead-center faceted crystal **Companion** orb (`>=720px` adapts into a compact left side rail; navigation remains visible on Companion).
+- **Full Optical Customization & FlClash-Inspired Bento Editor**: Live **Wallpaper Visibility** (`0–100%`), **Card Glass Opacity** (`18–92%`), **Glass Blur** (`0–12px`), **Tab Transition** (`Slide` / `Fade`), **Lite Performance Mode** (`0` WebGL hosts), and straddling corner tile controls (`drag`, `×` hide, `1/2 ↔ 2/2` resize) with WAAPI spring FLIP reordering.
 
-### 2. Intuitive Proxy, Subscription & Split-Tunnel UX
-- **Smart Node Management**: Nested proxy groups show their live resolved exit (`→ Node`) with 1-tap drill-down & Back breadcrumbs, **Locate Active Node** button, FlClash-calibrated latency colors (`<250ms` green / `250–600ms` amber / `>600ms` orange), live `done/total` batch test progress, persistent **Hide Timeout** toggle, and Overview 1-tap **Faster Alternative** switching.
-- **Rich Subscription Metadata**: Automatically captures `Subscription-Userinfo` quota bars & expiry countdowns, `Profile-Update-Interval`, and RFC 5987 filenames, with **Update All** and **Copy URL** actions.
+### 2. Intuitive Proxy, Subscription, Split-Tunnel & Opt-In Concord Lab
+- **Smart Node Management**: Nested proxy groups show their live resolved exit (`→ Node`) with 1-tap drill-down & Back breadcrumbs, **Locate Active Node**, calibrated latency colors (`<250ms` green / `250–600ms` amber / `>600ms` orange), live `done/total` batch delay progress, persistent **Hide Timeout**, and 1-tap **Faster Alternative** switching on Overview.
+- **Rich Subscription Metadata**: Captures `Subscription-Userinfo` quota bars & expiry countdowns, `Profile-Update-Interval`, and RFC 5987 filenames, with **Update All**, **Copy URL**, and confirmed `clash://` / `prisme://` deep-link import.
 - **Fast Per-App Split Tunneling**: Blacklist / Whitelist modes with frozen sort order while toggling, automatic self-exclusion, and bulk **Select Visible / Invert / Copy / Paste** package list tools.
-- **Concord Lab**: Live **Active Flows** with Pause/Sort and a Glass Connection Detail Sheet, lazy-paginated **Routing Rules**, real-time **Logs & DNS**, **Modules** (Surge `.sgmodule` / Loon / QX / Stash), HTTPS **MITM** + Root CA export, **QuickJS** scripting, **13-service Unlock Probes**, and on-demand **Tailscale / Headscale**.
+- **Opt-In Concord Lab (Bottom of Settings)**: Manually enable **Concord Lab** at the end of Settings whenever you need live **Active Flows** (Pause/Sort + Glass Detail Sheet), lazy-paginated **Routing Rules**, real-time **Logs & DNS**, **Modules** (Surge `.sgmodule` / Loon / QX / Stash), HTTPS **MITM** + Root CA export, **QuickJS** scripting, declarative **Compose**, or on-demand **Tailscale / Headscale**.
 
-### 3. Offline-First Companion (Zero API Key Required)
-- **Works 100% Offline Out of the Box**: Enable Companion in Settings (or directly from Overview) with **zero API key** and **zero network requests**. Run 15 built-in slash commands (`/diag` 7-point health scorecard, `/fastest` full-group node ranking, `/mode`, `/vpn`, `/test`, `/probe`, `/memory`, `/tailscale`, `/traffic`, `/dns`, `/geodb`, `/tips`, `/pack`, `/help`) or natural trilingual prompts.
-- **Optional Local LLM & BYOK Cloud**: Seamlessly scales up to loopback local LLMs (`http://127.0.0.1` / `http://localhost`, e.g., Ollama / `llama.cpp`, no key required) or **OpenAI-compatible / DeepSeek / Google Gemini** (including reasoning/thinking models), with 1-tap switching between `Local · Offline` and `LLM` modes.
-- **Strict Privacy & Confirmation Guardrails**: Local turns are never sent to cloud LLMs; API keys live in `0600` write-only `noBackupFilesDir`; requests execute natively over Concord's local loopback proxy (Fail-Closed when VPN is active); and every app action requires explicit approval on a full-JSON confirmation card.
+### 3. Offline-First Companion (Enabled Out of the Box, Zero API Key)
+- **Zero-Key Offline Experience**: Ready immediately in the center navigation slot with **zero API key** and **zero network requests**. Run 15 built-in slash commands (`/diag` 7-point health scorecard, `/fastest` full-group node ranking, `/mode`, `/vpn`, `/test`, `/probe`, `/memory`, `/tailscale`, `/traffic`, `/dns`, `/geodb`, `/tips`, `/pack`, `/help`) or natural trilingual prompts.
+- **Optional Local LLM & BYOK Cloud**: Connect loopback local LLMs (`http://127.0.0.1` / `http://localhost`, e.g., Ollama / `llama.cpp`, no key required) or **OpenAI-compatible / DeepSeek / Google Gemini** (including reasoning/thinking models), switching between `Local · Offline` and `LLM` in one tap.
+- **Strict Privacy & Confirmation Guardrails**: Local turns never leave the device; API keys live in `0600` write-only `noBackupFilesDir`; cloud requests route natively through Concord's local loopback proxy (Fail-Closed when VPN is active); every state-changing action requires manual approval on a full-JSON confirmation card.
 - **Open Companion Pack Spec (`v1.1`)**: Import external `.zip` wallpaper & zero-SDK soft-mesh WebGL2 Live2D packs ([`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md)) with strict Zip-Slip/symlink sandboxing. Zero personal artwork ships in the repo.
 
 ### 4. Pure-Rust Core & Hardened Security
-- **Broad Modern Protocol Support**: Clash-compatible YAML, VLESS/REALITY, Hysteria2, TUIC, AnyTLS, NaiveProxy, WireGuard / AmneziaWG, and declarative `config.compose` overrides.
 - **Offline Bundled GeoDB**: Ships with DEFLATE-compressed `geoip.metadb`, `GeoSite.dat`, and `ASN.mmdb` seeded atomically on first launch with SHA-256 verification.
 - **Defense-in-Depth IPC & Routing**: App-private `FILESYSTEM` Unix socket with bidirectional `SO_PEERCRED` UID checks, `0600` secrets excluded from Android backup/D2D, Fail-Closed loopback proxy with zero OS DNS leaks, and IPv4/IPv6 LAN bypass preserving Fake-IP & Tailscale routes.
 
@@ -73,9 +106,9 @@ Most Android proxy clients keep their entire UI runtime resident in the backgrou
 ```mermaid
 flowchart LR
   subgraph UI["UI Process (dev.prisme.concord)"]
-    WV["WebView · React + WebGL2 Liquid Glass"]
-    L2D["Soft-Mesh WebGL2 Live2D (VRAM Hibernation)"]
-    LC["Offline Companion Engine (15 Commands)"]
+    WV["WebView · React + WebGL2 Liquid Glass & Crystal UI"]
+    L2D["Soft-Mesh WebGL2 Live2D (0ms Background Hibernation)"]
+    LC["Offline Companion Engine (15 Commands · Zero-Key Default)"]
     BR["PrismeConcordBridge & 512 KiB WebP Icon LRU"]
     WV --- L2D
     WV --- LC
@@ -85,7 +118,7 @@ flowchart LR
   IPC["App-Private FILESYSTEM Unix Socket\n(noBackupFilesDir/vpn.ipc.sock · SO_PEERCRED UID)"]
 
   subgraph VPN["Isolated VPN Process (dev.prisme.concord:vpn)"]
-    SVC["PrismeVpnService & VpnIpcServer"]
+    SVC["PrismeVpnService, VpnIpcServer & MemoryPressureController"]
     JNI["C11 JNI Bridge (libprisme_jni.so)"]
     CORE["Pure-Rust Concord Core (libconcord.so)"]
     TS["On-Demand Tailscale (libconcord_tsnet.so · dlopen)"]
@@ -103,20 +136,6 @@ flowchart LR
   BR <--> IPC
   IPC <--> SVC
 ```
-
----
-
-## Quick Start
-
-### Install Prebuilt Signed Release APK (Recommended)
-1. Download the latest **`prisme-concord-v*-arm64-release.apk`** and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Prot0Type0/prisme-concord/releases/latest).
-2. Verify the SHA-256 checksum and install on Android 8.0+ (`arm64-v8a`).
-   - Releases from `v0.3.0+` are signed with the permanent release keystore and upgrade cleanly in-place without uninstalling.
-   - On Samsung Dual Messenger or multi-user devices via ADB, pass `--user 0` to avoid duplicate secondary-profile icons:
-     ```bash
-     adb install -r --user 0 prisme-concord-v0.4.1-arm64-release.apk
-     ```
-3. Open **Profiles**, import a Clash / Concord YAML subscription URL or local file, grant Android VPN permission once, and tap **Connect VPN**.
 
 ---
 
@@ -180,16 +199,16 @@ cd android
 
 ### Automated Tests & Contract Verification
 ```bash
-# Companion Pack CLI unit & security tests
+# Companion Pack CLI unit & security tests (12 tests)
 python3 scripts/test_pack_cli.py
 
 # Upstream Concord JSON-RPC 2.0 schema drift check (80 upstream methods)
 python3 scripts/check_rpc_schema.py
 
-# Web frontend typecheck & unit tests (9 suites / 67 tests)
+# Web frontend typecheck & unit tests (10 suites / 73 tests)
 (cd web && npx tsc --noEmit && npm test)
 
-# Android JVM unit tests (12 suites / 82 tests)
+# Android JVM unit tests (12 suites / 87 tests)
 (cd android && ./gradlew testDebugUnitTest)
 ```
 
@@ -202,7 +221,7 @@ python3 scripts/check_rpc_schema.py
 ```text
 prisme-concord/
 ├── android/               # Standalone Android app (Kotlin :vpn/UI + C11 JNI + Gradle)
-├── web/                   # WebGL2 Liquid Glass frontend (Vite + React + TypeScript + 3-locale i18n)
+├── web/                   # WebGL2 Liquid Glass & Crystal UI frontend (Vite + React + TS + 3-locale i18n)
 ├── third_party/concord/   # Git submodule pinned to concord-net/concord (GPL-3.0-or-later)
 ├── scripts/               # NDK build scripts, GeoDB fetcher, Companion Pack CLI & contract tests
 ├── docs/                  # Architecture, JSON-RPC contract & Companion Pack spec
