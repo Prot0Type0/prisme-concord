@@ -390,6 +390,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            cacheMode = WEBVIEW_CACHE_MODE
             allowFileAccess = false
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -579,17 +580,22 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun onResume() {
+        isActivityForeground = true
         super.onResume()
-        if (::webView.isInitialized && !isFinishing && !isDestroyed) {
-            runCatching { webView.onResume() }
-        }
+        dispatchResumeSequence(
+            pendingReload = pendingWebViewReloadOnStart,
+            canUseWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
+            clearPending = { pendingWebViewReloadOnStart = false },
+            loadUrl = { webView.loadUrl(APP_ENTRY_URL) },
+            resumeWebView = { webView.onResume() },
+        )
     }
 
     override fun onPause() {
-        dispatchPauseSequence(
-            canPauseWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
-            pauseWebView = { webView.onPause() },
-        )
+        // Keep WebView running during transient foreground dialogs / split-screen focus loss
+        // so onStop() can flush window.__prismeMemoryTrim(20) before pausing the renderer.
+        isActivityForeground = false
+        cancelPendingBackEvaluation()
         super.onPause()
     }
 
@@ -599,6 +605,23 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         dispatchStopTrim(
             isChangingConfigurations = isChangingConfigurations,
             evictIcons = { iconCache.evictAll() },
+            dispatchJsMemoryTrim = {
+                if (::webView.isInitialized &&
+                    !isFinishing &&
+                    !isDestroyed &&
+                    shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)
+                ) {
+                    webView.evaluateJavascript(
+                        buildMemoryTrimJs(STOP_MEMORY_TRIM_LEVEL),
+                        null,
+                    )
+                }
+            },
+            pauseWebView = {
+                if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+                    webView.onPause()
+                }
+            },
             clearWebViewRamCache = {
                 if (::webView.isInitialized && !isFinishing && !isDestroyed) {
                     webView.clearCache(false)
@@ -628,7 +651,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         val trimWebView = Runnable {
             if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
             runCatching { webView.clearCache(false) }
-            if (!pendingWebViewReloadOnStart) {
+            if (shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)) {
                 runCatching {
                     webView.evaluateJavascript(buildMemoryTrimJs(level), null)
                 }
@@ -1041,6 +1064,9 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         internal const val APP_ICON_SIZE_PX = 72
         internal const val APP_ICON_WEBP_QUALITY = 80
         internal const val APP_ICON_MIME_TYPE = "image/webp"
+        internal const val WEBVIEW_CACHE_MODE = WebSettings.LOAD_NO_CACHE
+        @Suppress("DEPRECATION")
+        internal const val STOP_MEMORY_TRIM_LEVEL = ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         internal const val LOCAL_RESPONSE_STATUS_CODE = 200
         internal const val LOCAL_RESPONSE_REASON_PHRASE = "OK"
         internal val NO_STORE_RESPONSE_HEADERS: Map<String, String> = mapOf(
@@ -1105,12 +1131,23 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             )
         }
 
-        internal fun dispatchPauseSequence(
-            canPauseWebView: Boolean,
-            pauseWebView: () -> Unit,
-        ) {
-            if (!canPauseWebView) return
-            runCatching { pauseWebView() }
+        internal fun dispatchResumeSequence(
+            pendingReload: Boolean,
+            canUseWebView: Boolean,
+            clearPending: () -> Unit,
+            loadUrl: () -> Unit,
+            resumeWebView: () -> Unit,
+        ): Boolean {
+            val reloaded = dispatchDeferredStartReload(
+                pendingReload = pendingReload,
+                canLoadWebView = canUseWebView,
+                clearPending = clearPending,
+                loadUrl = loadUrl,
+            )
+            if (canUseWebView) {
+                runCatching { resumeWebView() }
+            }
+            return reloaded
         }
 
         internal fun dispatchRenderProcessGoneRecovery(
@@ -1143,14 +1180,25 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         internal fun dispatchStopTrim(
             isChangingConfigurations: Boolean,
             evictIcons: () -> Unit,
+            dispatchJsMemoryTrim: () -> Unit = {},
+            pauseWebView: () -> Unit = {},
             clearWebViewRamCache: () -> Unit,
             pauseIpc: () -> Unit,
         ) {
             if (!isChangingConfigurations) {
                 evictIcons()
+                runCatching { dispatchJsMemoryTrim() }
+                runCatching { pauseWebView() }
                 runCatching { clearWebViewRamCache() }
                 pauseIpc()
             }
+        }
+
+        internal fun shouldDispatchJsMemoryTrim(
+            webViewPageLoaded: Boolean,
+            pendingReload: Boolean,
+        ): Boolean {
+            return webViewPageLoaded && !pendingReload
         }
 
         internal fun createIconCache(maxBytes: Int = ICON_CACHE_MAX_BYTES): LruCache<String, ByteArray> {

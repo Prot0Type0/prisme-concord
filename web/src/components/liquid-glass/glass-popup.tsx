@@ -1,7 +1,7 @@
-import { Children, createContext, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
+import { Children, createContext, useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
-import { drawAround, drawDom } from './dom-snapshot'
-import { GLOW, GLOW_SMALL, GOOEY, HANDED_ON, MENU, MORPH, MORPH_GLOW, MORPH_GLOW_SMALL, QUICK, SPRINGS, TEMPO_CSS, clamp, getGlassEngine, lerp, mixRgb, rgbCss, smooth, stepSpring, surfaceColorOf, tempoOf, type GlassEngine, type GlassTempo, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
+import { drawDom } from './dom-snapshot'
+import { GLOW, GLOW_SMALL, GOOEY, HANDED_ON, MENU, MORPH, MORPH_GLOW, MORPH_GLOW_SMALL, QUICK, SPRINGS, TEMPO_CSS, clamp, getGlassEngine, isLiteMode, lerp, mixRgb, rgbCss, smooth, stepSpring, subscribeLiteMode, surfaceColorOf, tempoOf, type GlassEngine, type GlassTempo, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
 import { GlassStyles, whenSettled, type GlassOptics } from './glass-layer'
 
 const DESIGN_HEIGHT = 120
@@ -148,7 +148,7 @@ ${[...RIDE, '--glass-list-lit'].map((name) => `@property ${name}{syntax:'*';inhe
 
 type Box = { L: number; T: number; W: number; H: number }
 type Page = {
-  canvas: HTMLCanvasElement
+  canvas: HTMLCanvasElement | null
   ctx: CanvasRenderingContext2D | null
   key: string
   at: number
@@ -168,7 +168,28 @@ type Page = {
   timer: number
 }
 
-const newPage = (): Page => ({ canvas: document.createElement('canvas'), ctx: null, key: '', at: 0, stale: true, fill: '', size: '', left: 0, top: 0, sx: 0, sy: 0, pinned: [], rigid: false, scrolled: false, timer: 0 })
+const newPage = (): Page => ({ canvas: null, ctx: null, key: '', at: 0, stale: true, fill: '', size: '', left: 0, top: 0, sx: 0, sy: 0, pinned: [], rigid: false, scrolled: false, timer: 0 })
+
+const ensurePage = (page: Page): CanvasRenderingContext2D | null => {
+  if (!page.canvas) {
+    page.canvas = document.createElement('canvas')
+    page.canvas.width = 0
+    page.canvas.height = 0
+  }
+  if (!page.ctx) page.ctx = page.canvas.getContext('2d')
+  return page.ctx
+}
+
+const releasePage = (page: Page) => {
+  clearTimeout(page.timer)
+  page.timer = 0
+  if (page.canvas) {
+    page.canvas.width = 0
+    page.canvas.height = 0
+  }
+  page.stale = true
+  page.size = ''
+}
 
 /** The shared physics and shape of one popup: the anchor's canvas and the surface's both draw it. */
 function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: GlassPopupFrom) {
@@ -824,7 +845,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
       shadowOffset: 22 * lerp(0.5, 1, s.t),
       strength: 1 - card,
       // (Only the surface is frosted, so its rim's frost can be set for the whole lens.)
-      tune: { bendCurve: lerp(1.6, CARD.bendCurve, card), bendDepth: lerp(1, CARD.bendDepth, card), saturation: lerp(1, CARD.saturation, card), frostEdge: CARD.frostEdge, fresnel: 1 - card },
+      tune: { bendCurve: lerp(1.6, CARD.bendCurve, card), bendDepth: lerp(1, CARD.bendDepth, card), saturation: lerp(1, CARD.saturation, card), frostEdge: CARD.frostEdge, fresnel: 1 - card, mirror: 0 },
       color: card > 0 ? mixRgb(tint, cardTint, card) : tint,
       border: card > 0 ? (lightTone ? [0, 0, 0] : [1, 1, 1]) : undefined,
       borderAlpha: card > 0 ? card * (lightTone ? LINE.alpha : LINE.darkAlpha) : undefined,
@@ -844,7 +865,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
           const target = back.canvas
           const key = `${target.width}:${target.height}:${box.L}:${box.T}:${Math.round(scrollX)}:${Math.round(scrollY)}`
           const now = performance.now()
-          if (!page.ctx) page.ctx = page.canvas.getContext('2d')
+          const pageCtx = ensurePage(page)
           const region = { left: box.L, top: box.T, right: box.L + box.W, bottom: box.T + box.H }
           // Scrolling with the page, the glass keeps the same page behind it (as in GlassLayer): the
           // picture it has is still right. Not when something in it moves by itself, or is pinned to
@@ -864,7 +885,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
           const aged = now - page.at > 120
           const carried = rides && page.scrolled
           page.scrolled = false
-          const again = !!page.ctx && (page.stale || (key !== page.key && !rides) || (!moving && aged && !carried))
+          const again = !!pageCtx && (page.stale || (key !== page.key && !rides) || (!moving && aged && !carried))
           clearTimeout(page.timer)
           page.timer = 0
           if (carried && aged && !again && !moving) {
@@ -880,7 +901,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
               },
             )
           }
-          if (page.ctx && again) {
+          if (pageCtx && page.canvas && again) {
             page.stale = false
             page.key = key
             page.at = now
@@ -893,11 +914,11 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
               page.canvas.width = target.width
               page.canvas.height = target.height
             }
-            page.ctx.setTransform(1, 0, 0, 1, 0, 0)
-            page.ctx.clearRect(0, 0, target.width, target.height)
-            page.ctx.setTransform(back.getTransform())
+            pageCtx.setTransform(1, 0, 0, 1, 0, 0)
+            pageCtx.clearRect(0, 0, target.width, target.height)
+            pageCtx.setTransform(back.getTransform())
             const found = { pinned: [] as Element[], touched: false, loose: false }
-            drawDom(page.ctx, document.body, {
+            drawDom(pageCtx, document.body, {
               origin: { left: box.L, top: box.T },
               region,
               skip: (el) => el === host || el === content || el.hasAttribute('data-glass-skip'),
@@ -912,7 +933,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
           }
           back.save()
           back.setTransform(1, 0, 0, 1, 0, 0)
-          back.drawImage(page.canvas, 0, 0)
+          if (page.canvas && page.canvas.width > 0 && page.canvas.height > 0) back.drawImage(page.canvas, 0, 0)
           back.restore()
           // The same picture of the page as last time: the engine keeps its texture, so an
           // opening uploads the page once and not on every frame.
@@ -932,16 +953,6 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     }
   }
 
-  /** What a rim mirrors of the page around its canvas (`height`: the control's own). */
-  const mirrorOf = (box: Box, height: number): NonNullable<GlassLens['reflection']> => ({
-    height,
-    paint: (around, reach) => {
-      drawAround(around, document.body, { left: box.L, top: box.T, width: box.W, height: box.H }, reach, {
-        skip: (el) => el === host || el === content || el.hasAttribute('data-glass-skip'),
-        onStale: dirty,
-      })
-    },
-  })
   /** A growing shape is the whole lens, on either canvas: no control beside it, and the light seen from its own centre. */
   const single = (s: NonNullable<ReturnType<typeof shape>>, box: Box) =>
     s.grow && s.blob
@@ -964,11 +975,20 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     if (!host || !engine) return
     const s = engine.resolveColor(surfaceColorOf(host.parentElement))
     surface = [s[0], s[1], s[2]]
-    let light = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2] > 0.5
-    tint = light ? [1, 1, 1] : [0, 0, 0]
+    const darkRoot = document.documentElement.classList.contains('dark') || document.documentElement.dataset.theme === 'dark'
+    let light = !darkRoot && 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2] > 0.5
+    const customTintCss =
+      getComputedStyle(host).getPropertyValue('--glass-tint').trim() ||
+      getComputedStyle(document.documentElement).getPropertyValue('--glass-tint').trim()
+    const customTint = customTintCss ? engine.resolveColor(customTintCss) : null
+    const hasCustomTint = !!customTint && customTint[3] > 0.02
+    const darkObsidian: Rgb = [0x12 / 255, 0x17 / 255, 0x21 / 255]
+    const darkCardObsidian: Rgb = [0x13 / 255, 0x19 / 255, 0x24 / 255]
+    tint = hasCustomTint ? [customTint[0], customTint[1], customTint[2]] : light ? [1, 1, 1] : darkObsidian
+    if (hasCustomTint) light = !darkRoot && 0.2126 * tint[0] + 0.7152 * tint[1] + 0.0722 * tint[2] > 0.5
     cover = TINT
     cardCover = light ? CARD.tint : CARD.darkTint
-    cardTint = light ? [1, 1, 1] : CARD.dark
+    cardTint = hasCustomTint ? [customTint[0], customTint[1], customTint[2]] : light ? [1, 1, 1] : darkCardObsidian
     if ('glassFill' in host.dataset) {
       // A control painted in its own CSS background (`data-glass-fill`, as a tinted
       // GlassButtonGroup is): the glass takes that colour whole, and the surface follows it.
@@ -1000,6 +1020,18 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
   const setTrigger = (canvas: HTMLCanvasElement | null) => {
     const el = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
+    if (isLiteMode()) {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      if (el) {
+        delete el.dataset.glassReady
+        delete el.dataset.glassTone
+        delete el.dataset.glassAnchor
+      }
+      return () => {}
+    }
     engine = getGlassEngine()
     if (!canvas || !el || !ctx || !engine) return () => {}
     const e = engine
@@ -1278,8 +1310,6 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         )
         return {
           ...lensFor(box, s, page, dirty, s.grow ? s.card : 0),
-          // What the control's rim mirrors while it is clear glass: the page around it. (Painted in its own fill it mirrors nothing, and neither does the surface: it is unlit.)
-          reflection: mirrorOf(box, a.height),
           blob: s.parted ? undefined : s.blob,
           ...single(s, box),
           left: box.L - a.left - s.edge.hostLeft,
@@ -1393,7 +1423,13 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     el.addEventListener('pointerleave', onLeave)
     const io = new IntersectionObserver(([entry]) => {
       view.visible = entry.isIntersecting
-      dirty()
+      if (!view.visible) {
+        releasePage(page)
+        e.release?.(view)
+        view.dirty = true
+      } else {
+        dirty()
+      }
     })
     io.observe(el)
     const ro = new ResizeObserver(dirty)
@@ -1401,12 +1437,18 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     // A scroll changes what lies behind, never the glass: colours and sizes are not read again.
     // (When it is the page that scrolls, the glass and what is behind it go by together.)
     const onScroll = (ev: Event) => {
+      if (!triggerView?.visible && !panelView?.visible) return
       if (!(ev.target instanceof Element)) for (const p of [...pages, panelPage]) if (p) p.scrolled = true
       if (triggerView) triggerView.repaint = true
       if (panelView) panelView.repaint = true
       e.wake()
     }
+    const onMemoryTrim = () => {
+      releasePage(page)
+      view.dirty = true
+    }
     addEventListener('scroll', onScroll, { passive: true, capture: true })
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
     e.add(view)
     return () => {
       removeEventListener('keydown', onKey, { capture: true })
@@ -1426,10 +1468,17 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
       pressed = hovered = false
       e.remove(view)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+      canvas.width = 0
+      canvas.height = 0
       io.disconnect()
       ro.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
-      for (const p of pages) clearTimeout(p.timer)
+      window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+      for (const p of pages) {
+        releasePage(p)
+        p.canvas = null
+        p.ctx = null
+      }
       delete el.dataset.glassReady
       delete el.dataset.glassTone
       triggerView = null
@@ -1442,6 +1491,16 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     const el = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
     if (!canvas || !el || !ctx) return () => {}
+    if (isLiteMode()) {
+      canvas.width = 0
+      canvas.height = 0
+      el.dataset.glassOff = ''
+      delete el.dataset.glassTone
+      return () => {
+        delete el.dataset.glassOff
+      }
+    }
+    delete el.dataset.glassOff
     const e = getGlassEngine()
     if (!e) {
       el.dataset.glassOff = ''
@@ -1466,6 +1525,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         const s = shape()
         if (!s?.c || (s.t < 0.004 && !isOpen())) {
           panelDrawn = false
+          releasePage(page)
           return null
         }
         const { a, c } = s
@@ -1518,7 +1578,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         // While the two canvases draw one shape, this one takes the control's light of a press
         // (LIGHT) rather than none of its own: lit on one side of the seam only, the control's box showed as a lighter square.
         const lightOf = !s.parted && !s.morph && triggerView ? triggerView : undefined
-        if (s.grow) return { ...lensFor(box, s, page, dirty, s.card), ...single(s, box), reflection: s.parted ? undefined : mirrorOf(box, a.height), lightOf, left: L - c.left - s.edge.left, top: T - c.top - s.edge.top }
+        if (s.grow) return { ...lensFor(box, s, page, dirty, s.card), ...single(s, box), lightOf, left: L - c.left - s.edge.left, top: T - c.top - s.edge.top }
         return { ...lensFor(box, s, page, dirty, s.parted ? 1 : s.morph ? s.card : 0), ...alone, lightOf, left: L - c.left - s.edge.left, top: T - c.top - s.edge.top }
       },
       drawn: () => {
@@ -1571,22 +1631,38 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     ro.observe(el)
     const io = new IntersectionObserver(([entry]) => {
       view.visible = entry.isIntersecting
-      dirty()
+      if (!view.visible) {
+        releasePage(page)
+        e.release?.(view)
+        view.dirty = true
+      } else {
+        dirty()
+      }
     })
     io.observe(el)
+    const onMemoryTrim = () => {
+      releasePage(page)
+      view.dirty = true
+    }
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
     e.add(view)
     dirty()
     return () => {
       e.remove(view)
+      window.removeEventListener('prisme-memory-trim', onMemoryTrim)
       el.removeEventListener('pointerdown', onPick)
       el.removeEventListener('keydown', onKey)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+      canvas.width = 0
+      canvas.height = 0
       mo.disconnect()
       ro.disconnect()
       io.disconnect()
       delete el.dataset.glassTone
       panelView = null
-      clearTimeout(page.timer)
+      releasePage(page)
+      page.canvas = null
+      page.ctx = null
       panelPage = null
       panelDrawn = false
       content = null
@@ -1646,10 +1722,11 @@ const canvasStyle = { position: 'absolute', zIndex: -1, maxWidth: 'none', pointe
 
 /** The surface's share of the glass: the first child of the popup's content. */
 export function GlassPopupSurface({ popup: morph }: { popup: GlassPopup }) {
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const holdRef = useRef<HTMLSpanElement>(null)
   const shadowRef = useRef<HTMLSpanElement>(null)
-  useEffect(() => morph.setPanel(canvasRef.current, holdRef.current, shadowRef.current), [morph])
+  useEffect(() => morph.setPanel(canvasRef.current, holdRef.current, shadowRef.current), [morph, lite])
   return (
     <>
       <canvas ref={canvasRef} aria-hidden style={canvasStyle} />
@@ -1661,8 +1738,9 @@ export function GlassPopupSurface({ popup: morph }: { popup: GlassPopup }) {
 
 /** The anchor's share of the glass: the first child of the control that opens the popup. */
 export function GlassPopupAnchor({ popup }: { popup: GlassPopup }) {
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  useEffect(() => popup.setTrigger(canvasRef.current), [popup])
+  useEffect(() => popup.setTrigger(canvasRef.current), [popup, lite])
   return (
     <>
       <GlassStyles />

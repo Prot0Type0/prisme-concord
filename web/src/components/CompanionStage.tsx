@@ -13,6 +13,13 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from '@/components/liquid-glass/glass-button-group'
+import { GlassPillButton } from '@/components/GlassPillButton'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import {
   loadNativePackLive2dRig,
@@ -59,6 +66,7 @@ interface CompanionStageProps {
   fastestAltNode?: { name: string; delayMs: number } | null
   aiEnabled?: boolean
   isActive?: boolean
+  glassLive?: boolean
   reducedEffects?: boolean
   chatMode?: boolean
   companionTitle?: string
@@ -118,6 +126,46 @@ const MAX_LIVE2D_TEXTURE_DIM = 1280
 const LOW_MEM_LIVE2D_TEXTURE_DIM = 1024
 const HIBERNATE_DELAY_MS = 1500
 const PROGRAMMATIC_SCROLL_IGNORE_MS = 250
+const MAX_RIG_CACHE_ENTRIES = 4
+
+const nativeRigCache = new Map<string, Live2dRigManifest | null>()
+let rigCacheTrimListenerBound = false
+
+function ensureRigCacheTrimListener(): void {
+  if (rigCacheTrimListenerBound || typeof window === 'undefined') return
+  rigCacheTrimListenerBound = true
+  window.addEventListener('prisme-memory-trim', () => {
+    nativeRigCache.clear()
+  })
+}
+
+function getCachedNativeRig(cacheKey: string): Live2dRigManifest | null | undefined {
+  if (!nativeRigCache.has(cacheKey)) return undefined
+  const cached = nativeRigCache.get(cacheKey) ?? null
+  nativeRigCache.delete(cacheKey)
+  nativeRigCache.set(cacheKey, cached)
+  return cached
+}
+
+function setCachedNativeRig(cacheKey: string, rig: Live2dRigManifest | null): void {
+  ensureRigCacheTrimListener()
+  if (nativeRigCache.has(cacheKey)) {
+    nativeRigCache.delete(cacheKey)
+  } else if (nativeRigCache.size >= MAX_RIG_CACHE_ENTRIES) {
+    const oldest = nativeRigCache.keys().next().value
+    if (oldest !== undefined) nativeRigCache.delete(oldest)
+  }
+  nativeRigCache.set(cacheKey, rig)
+}
+
+function clearOtherCachedNativeRigs(packId: string): void {
+  const prefix = `${packId}:`
+  for (const key of Array.from(nativeRigCache.keys())) {
+    if (!key.startsWith(prefix)) {
+      nativeRigCache.delete(key)
+    }
+  }
+}
 
 const AMBIENT_OFFLINE_TIPS: Record<'en' | 'zh-CN' | 'ja', readonly string[]> = {
   en: [
@@ -442,7 +490,7 @@ function SoftMeshLive2dCanvas({
     const glOpts: WebGLContextAttributes = {
       alpha: true,
       premultipliedAlpha: true,
-      antialias: true,
+      antialias: false,
       depth: false,
       stencil: false,
       powerPreference: 'low-power',
@@ -466,8 +514,12 @@ function SoftMeshLive2dCanvas({
     let isVisible = true
     let hibernated = false
     let hibernateTimer = 0
+    let wakeLoadTimer = 0
+    let resizeReloadTimer = 0
     let rafId = 0
     let loadGeneration = 0
+    let loadedMaxDim = 0
+    let requestedMaxDim = 0
     let requestedLayersRef: Live2dLayerSpec[] | null = null
     let loadedLayersRef: Live2dLayerSpec[] | null = null
     let compiledLayers: CompiledLayer[] = []
@@ -603,6 +655,21 @@ function SoftMeshLive2dCanvas({
     let pendingWidth = 2
     let pendingHeight = 2
 
+    const clearResizeReloadTimer = () => {
+      if (resizeReloadTimer !== 0) {
+        window.clearTimeout(resizeReloadTimer)
+        resizeReloadTimer = 0
+      }
+    }
+
+    const computeEffectiveMaxDim = () => {
+      const baseMaxDim = resolveMaxLive2dTextureDim(empathyRef.current.reducedEffects)
+      const effW = pendingWidth > 2 ? pendingWidth : canvas.width
+      const effH = pendingHeight > 2 ? pendingHeight : canvas.height
+      const stageDim = Math.max(effW || 512, effH || 512)
+      return Math.min(baseMaxDim, Math.max(512, Math.ceil(stageDim * 1.35)))
+    }
+
     const measureCanvas = (applyNow = false) => {
       if (disposed || contextLost) return
       // Use layout dimensions (`clientWidth`/`clientHeight`) rather than transformed rect so
@@ -622,6 +689,25 @@ function SoftMeshLive2dCanvas({
         gl.viewport(0, 0, canvas.width, canvas.height)
       } else {
         scheduleRender()
+        const targetMaxDim = computeEffectiveMaxDim()
+        const currentCap = Math.max(loadedMaxDim, requestedMaxDim)
+        if (!hibernated && loadedLayersRef && currentCap > 0 && targetMaxDim > currentCap + 128) {
+          clearResizeReloadTimer()
+          resizeReloadTimer = window.setTimeout(() => {
+            resizeReloadTimer = 0
+            if (
+              disposed ||
+              contextLost ||
+              document.hidden ||
+              hibernated ||
+              !empathyRef.current.isActive
+            ) {
+              return
+            }
+            measureCanvas(true)
+            void loadAllLayers(effectiveLayersRef.current, true)
+          }, 200)
+        }
       }
     }
 
@@ -632,7 +718,8 @@ function SoftMeshLive2dCanvas({
       if (!force && (layers === loadedLayersRef || layers === requestedLayersRef)) return
       requestedLayersRef = layers
       const gen = ++loadGeneration
-      const maxDim = resolveMaxLive2dTextureDim(empathyRef.current.reducedEffects)
+      const effectiveMaxDim = computeEffectiveMaxDim()
+      requestedMaxDim = effectiveMaxDim
       const defaultPivot = resolveAnchor(rig, 'neckPivot', [0.5, 0.3])
 
       // Stream upload 1 layer at a time so at most 1 ImageBitmap lives in CPU RAM while keeping
@@ -644,6 +731,7 @@ function SoftMeshLive2dCanvas({
         nextCompiled.length = 0
         nextMasks.clear()
         if (requestedLayersRef === layers) requestedLayersRef = null
+        if (gen === loadGeneration) requestedMaxDim = 0
       }
 
       for (const spec of layers) {
@@ -662,7 +750,7 @@ function SoftMeshLive2dCanvas({
             abortNext()
             return
           }
-          bitmap = await decodeClampedBitmap(blob, maxDim)
+          bitmap = await decodeClampedBitmap(blob, effectiveMaxDim)
           if (disposed || contextLost || gen !== loadGeneration || hibernated) {
             bitmap.close()
             abortNext()
@@ -778,6 +866,7 @@ function SoftMeshLive2dCanvas({
       compiledLayers = nextCompiled
       maskById = nextMasks
       loadedLayersRef = layers
+      loadedMaxDim = effectiveMaxDim
       freeCompiledList(prevCompiled)
       scheduleRender()
     }
@@ -1430,8 +1519,42 @@ function SoftMeshLive2dCanvas({
       }
     }
 
+    const clearWakeLoadTimer = () => {
+      if (wakeLoadTimer !== 0) {
+        window.clearTimeout(wakeLoadTimer)
+        wakeLoadTimer = 0
+      }
+    }
+
+    const scheduleLoadAllLayers = (layers: Live2dLayerSpec[], force = false) => {
+      clearWakeLoadTimer()
+      clearResizeReloadTimer()
+      const transitionUntil =
+        typeof window !== 'undefined'
+          ? ((window as unknown as { __prismeTabTransitionUntil?: number })
+              .__prismeTabTransitionUntil ?? 0)
+          : 0
+      const remainingMs = transitionUntil - Date.now()
+      const delayMs = remainingMs > 0 ? Math.min(remainingMs, 300) : 0
+      if (delayMs <= 0) {
+        measureCanvas(true)
+        void loadAllLayers(layers, force)
+        return
+      }
+      wakeLoadTimer = window.setTimeout(() => {
+        wakeLoadTimer = 0
+        if (disposed || contextLost || document.hidden || hibernated || !empathyRef.current.isActive) {
+          return
+        }
+        measureCanvas(true)
+        void loadAllLayers(effectiveLayersRef.current, force)
+      }, delayMs)
+    }
+
     const hibernateGpuResources = () => {
       clearHibernateTimer()
+      clearWakeLoadTimer()
+      clearResizeReloadTimer()
       clearScrollTimer()
       isScrolling = false
       if (rafId !== 0) {
@@ -1443,6 +1566,8 @@ function SoftMeshLive2dCanvas({
       freeLayerResources()
       loadedLayersRef = null
       requestedLayersRef = null
+      loadedMaxDim = 0
+      requestedMaxDim = 0
       canvas.width = 2
       canvas.height = 2
       pendingWidth = 2
@@ -1455,11 +1580,9 @@ function SoftMeshLive2dCanvas({
       const targetLayers = effectiveLayersRef.current
       if (hibernated) {
         hibernated = false
-        measureCanvas(true)
-        void loadAllLayers(targetLayers, true)
+        scheduleLoadAllLayers(targetLayers, true)
       } else if (loadedLayersRef !== targetLayers && requestedLayersRef !== targetLayers) {
-        measureCanvas(true)
-        void loadAllLayers(targetLayers, false)
+        scheduleLoadAllLayers(targetLayers, false)
       } else {
         lastMs = performance.now()
         scheduleRender()
@@ -1499,11 +1622,15 @@ function SoftMeshLive2dCanvas({
       anisoExt = null
       maxAniso = 1
       clearHibernateTimer()
+      clearWakeLoadTimer()
+      clearResizeReloadTimer()
       clearScrollTimer()
       isScrolling = false
       loadGeneration += 1
       requestedLayersRef = null
       loadedLayersRef = null
+      loadedMaxDim = 0
+      requestedMaxDim = 0
       compiledLayers = []
       maskById = new Map()
       program = null
@@ -1535,12 +1662,17 @@ function SoftMeshLive2dCanvas({
     canvas.addEventListener('webglcontextrestored', onContextRestored)
 
     reloadLayersRef.current = (layers) => {
+      clearWakeLoadTimer()
+      clearResizeReloadTimer()
+      measureCanvas(true)
       void loadAllLayers(layers)
     }
     scheduleRenderRef.current = scheduleRender
     wakeIfHibernatedRef.current = wakeFromHibernation
     syncActiveRef.current = () => {
       if (!empathyRef.current.isActive) {
+        clearWakeLoadTimer()
+        clearResizeReloadTimer()
         clearScrollTimer()
         isScrolling = false
         if (rafId !== 0) {
@@ -1558,7 +1690,7 @@ function SoftMeshLive2dCanvas({
         wakeFromHibernation()
       }
     }
-    void loadAllLayers(effectiveLayersRef.current)
+    scheduleLoadAllLayers(effectiveLayersRef.current, false)
 
     return () => {
       disposed = true
@@ -1567,6 +1699,8 @@ function SoftMeshLive2dCanvas({
       syncActiveRef.current = null
       wakeIfHibernatedRef.current = null
       clearHibernateTimer()
+      clearWakeLoadTimer()
+      clearResizeReloadTimer()
       clearScrollTimer()
       if (rafId !== 0) cancelAnimationFrame(rafId)
       window.removeEventListener('scroll', onScroll, true)
@@ -1727,6 +1861,7 @@ export function CompanionStage({
   fastestAltNode = null,
   aiEnabled = false,
   isActive = true,
+  glassLive = false,
   reducedEffects = false,
   chatMode = false,
   companionTitle,
@@ -1819,10 +1954,12 @@ export function CompanionStage({
   useEffect(() => {
     let active = true
     if (!activePack) {
+      nativeRigCache.clear()
       setRig(null)
       setVariantId(null)
       return
     }
+    clearOtherCachedNativeRigs(activePack.id)
     const savedVar = loadSavedPackVariant(activePack.id)
     const defaultVar = activePack.manifest.companion?.defaultVariant ?? null
     setVariantId(savedVar ?? defaultVar)
@@ -1831,8 +1968,15 @@ export function CompanionStage({
       setRig(activePack.live2dRig ?? null)
       return
     }
+    const rigCacheKey = `${activePack.id}:${activePack.manifest.version || ''}:${activePack.manifest.companion?.live2dManifest || ''}`
+    const cachedRig = getCachedNativeRig(rigCacheKey)
+    if (cachedRig !== undefined) {
+      setRig(cachedRig)
+      return
+    }
     setRig(null)
     void loadNativePackLive2dRig(activePack).then((loaded) => {
+      if (loaded) setCachedNativeRig(rigCacheKey, loaded)
       if (active) setRig(loaded)
     })
     return () => {
@@ -2036,11 +2180,75 @@ export function CompanionStage({
       ? companionTitle
       : t('companion.pillTitle'))
 
+  const [isWideStage, setIsWideStage] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (!chatMode || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 720px)')
+    const sync = () => setIsWideStage(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [chatMode])
+
+  const headerGlassLive = Boolean(glassLive && (!chatMode || isWideStage))
+
   const containerClass = embedded
     ? 'flex flex-col gap-2.5'
     : chatMode
       ? 'flex flex-col items-center gap-0 bg-transparent p-0 min-[720px]:items-stretch min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-panel)] min-[720px]:p-5 min-[720px]:backdrop-blur-[var(--prisme-panel-blur)] min-[720px]:shadow-[0_16px_36px_-18px_rgba(0,0,0,0.35)]'
       : `bento-panel flex flex-col gap-2.5 ${compact ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'}`
+
+  const renderOpenAiChatBtn = () =>
+    headerGlassLive ? (
+      <GlassButton
+        material="clear"
+        size="sm"
+        data-companion-ai-btn=""
+        aria-label={t('companion.aiOpen')}
+        icon={<Sparkles className="size-3.5 shrink-0" style={{ color: accentHex }} />}
+        iconPosition="start"
+        onClick={onOpenAiChat}
+        style={{
+          borderColor: 'color-mix(in srgb, var(--prisme-accent) 48%, transparent)',
+        }}
+        className="!h-11 !min-h-[44px] !px-3.5 border text-[11px] font-semibold [&>[data-glass-in]]:min-w-0"
+      >
+        <span className="min-w-0 truncate">{compact ? 'AI' : t('companion.aiOpen')}</span>
+      </GlassButton>
+    ) : (
+      <GlassPillButton
+        size="sm"
+        tone="accent"
+        accentHex={accentHex}
+        data-companion-ai-btn=""
+        aria-label={t('companion.aiOpen')}
+        icon={<Sparkles className="size-3.5 shrink-0" />}
+        onClick={onOpenAiChat}
+        className="text-[11px]"
+      >
+        {compact ? 'AI' : t('companion.aiOpen')}
+      </GlassPillButton>
+    )
+
+  const renderEnableLocalBtn = () => (
+    <GlassPillButton
+      size="sm"
+      tone="accent"
+      accentHex={accentHex}
+      data-companion-enable-local-btn=""
+      aria-label={t('companion.enableLocalCta')}
+      icon={<Sparkles className="size-3.5 shrink-0" />}
+      onClick={onEnableLocalCompanion}
+      className="max-w-[180px] text-[11px] [&>span:last-child]:truncate"
+    >
+      {t('companion.enableLocalCta')}
+    </GlassPillButton>
+  )
 
   return (
     <div
@@ -2080,141 +2288,164 @@ export function CompanionStage({
 
         {hasCompanionVisual ? (
           <div className={`flex shrink-0 flex-wrap items-center gap-1.5 ${chatMode ? 'w-full justify-between' : ''}`}>
-            {aiEnabled && onOpenAiChat && !chatMode ? (
-              <button
-                type="button"
-                data-companion-ai-btn=""
-                aria-label={t('companion.aiOpen')}
-                onClick={onOpenAiChat}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
-                style={{
-                  borderColor: accentHex,
-                  backgroundColor: 'var(--prisme-accent-soft)',
-                  color: accentHex,
-                }}
+            {aiEnabled && onOpenAiChat && !chatMode
+              ? renderOpenAiChatBtn()
+              : !aiEnabled && onEnableLocalCompanion && !chatMode
+                ? renderEnableLocalBtn()
+                : null}
+
+            {headerGlassLive ? (
+              <GlassButtonGroup
+                material="clear"
+                size="sm"
+                aria-label={t('companion.framing')}
+                className="!p-0.5 max-w-full"
               >
-                <Sparkles className="size-3.5 shrink-0" />
-                <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
-              </button>
+                <GlassButtonGroupItem
+                  data-companion-gyro={gyroEnabled ? 'on' : 'off'}
+                  aria-pressed={gyroEnabled}
+                  aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                  title={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                  onClick={() => void toggleGyro()}
+                  className={`!h-11 !min-h-[44px] !min-w-11 !px-2.5 text-[11px] font-medium ${
+                    gyroEnabled
+                      ? '!font-semibold bg-black/[0.08] ring-1 ring-inset ring-[color-mix(in_srgb,var(--prisme-accent)_55%,transparent)] dark:bg-white/[0.18]'
+                      : ''
+                  }`}
+                >
+                  <Smartphone className="size-3.5 shrink-0" style={gyroEnabled ? { color: accentHex } : undefined} />
+                  {!compact && (
+                    <span className={chatMode ? 'hidden xl:inline' : undefined}>
+                      {gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                    </span>
+                  )}
+                </GlassButtonGroupItem>
+
+                {canRenderWebgl && (
+                  <>
+                    <GlassButtonGroupSeparator />
+                    <GlassButtonGroupItem
+                      data-companion-framing-toggle={framingOpen ? 'open' : 'closed'}
+                      aria-expanded={framingOpen}
+                      aria-label={t('companion.framing')}
+                      title={t('companion.framing')}
+                      onClick={() => setFramingOpen((v) => !v)}
+                      className={`!h-11 !min-h-[44px] !min-w-11 !px-2.5 text-[11px] font-medium ${
+                        framingOpen
+                          ? '!font-semibold bg-black/[0.08] ring-1 ring-inset ring-[color-mix(in_srgb,var(--prisme-accent)_55%,transparent)] dark:bg-white/[0.18]'
+                          : ''
+                      }`}
+                    >
+                      <SlidersHorizontal
+                        className="size-3.5 shrink-0"
+                        style={framingOpen ? { color: accentHex } : undefined}
+                      />
+                    </GlassButtonGroupItem>
+                  </>
+                )}
+
+                {!compact && (
+                  <>
+                    <GlassButtonGroupSeparator />
+                    <GlassButtonGroupItem
+                      aria-label={t('companion.quickProbe')}
+                      title={t('companion.quickProbe')}
+                      onClick={onQuickProbe}
+                      className="!h-11 !min-h-[44px] !min-w-11 !px-2.5 text-[11px] font-medium"
+                    >
+                      <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                      <span className={chatMode ? 'hidden xl:inline' : undefined}>
+                        {t('companion.quickProbe')}
+                      </span>
+                    </GlassButtonGroupItem>
+                  </>
+                )}
+              </GlassButtonGroup>
             ) : (
-              !aiEnabled &&
-              onEnableLocalCompanion &&
-              !chatMode && (
+              <div
+                role="group"
+                aria-label={t('companion.framing')}
+                className="crystal-capsule inline-flex max-w-full shrink-0 items-center rounded-full p-0.5"
+              >
                 <button
                   type="button"
-                  data-companion-enable-local-btn=""
-                  aria-label={t('companion.enableLocalCta')}
-                  onClick={onEnableLocalCompanion}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
-                  style={{
-                    borderColor: accentHex,
-                    backgroundColor: 'var(--prisme-accent-soft)',
-                    color: accentHex,
-                  }}
+                  data-companion-gyro={gyroEnabled ? 'on' : 'off'}
+                  aria-pressed={gyroEnabled}
+                  aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                  title={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                  onClick={() => void toggleGyro()}
+                  className="lg-press inline-flex h-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-[transform,background-color,color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                  style={
+                    gyroEnabled
+                      ? {
+                          backgroundColor: 'var(--prisme-accent-soft)',
+                          color: 'var(--prisme-accent-ink)',
+                          fontWeight: 600,
+                        }
+                      : { color: 'var(--prisme-ink-muted)' }
+                  }
                 >
-                  <Sparkles className="size-3.5 shrink-0" />
-                  <span className="max-w-[140px] truncate">{t('companion.enableLocalCta')}</span>
+                  <Smartphone className="size-3.5 shrink-0" />
+                  {!compact && (
+                    <span className={chatMode ? 'hidden xl:inline' : undefined}>
+                      {gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                    </span>
+                  )}
                 </button>
-              )
-            )}
 
-            <button
-              type="button"
-              data-companion-gyro={gyroEnabled ? 'on' : 'off'}
-              aria-pressed={gyroEnabled}
-              aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
-              onClick={() => void toggleGyro()}
-              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-medium transition-colors"
-              style={
-                gyroEnabled
-                  ? {
-                      borderColor: accentHex,
-                      backgroundColor: 'var(--prisme-accent-soft)',
-                      color: accentHex,
-                    }
-                  : {
-                      borderColor: 'var(--prisme-border)',
-                      color: 'var(--prisme-ink-muted)',
-                    }
-              }
-            >
-              <Smartphone className="size-3.5 shrink-0" />
-              {!compact && <span>{gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}</span>}
-            </button>
-
-            {canRenderWebgl && (
-              <button
-                type="button"
-                data-companion-framing-toggle={framingOpen ? 'open' : 'closed'}
-                aria-expanded={framingOpen}
-                aria-label={t('companion.framing')}
-                onClick={() => setFramingOpen((v) => !v)}
-                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors"
-                style={
-                  framingOpen
-                    ? {
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
+                {canRenderWebgl && (
+                  <>
+                    <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-current opacity-20" />
+                    <button
+                      type="button"
+                      data-companion-framing-toggle={framingOpen ? 'open' : 'closed'}
+                      aria-expanded={framingOpen}
+                      aria-label={t('companion.framing')}
+                      title={t('companion.framing')}
+                      onClick={() => setFramingOpen((v) => !v)}
+                      className="lg-press inline-flex h-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-[transform,background-color,color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                      style={
+                        framingOpen
+                          ? {
+                              backgroundColor: 'var(--prisme-accent-soft)',
+                              color: 'var(--prisme-accent-ink)',
+                              fontWeight: 600,
+                            }
+                          : { color: 'var(--prisme-ink-muted)' }
                       }
-                    : {
-                        borderColor: 'var(--prisme-border)',
-                        color: 'var(--prisme-ink-muted)',
-                      }
-                }
-              >
-                <SlidersHorizontal className="size-3.5 shrink-0" />
-              </button>
-            )}
+                    >
+                      <SlidersHorizontal className="size-3.5 shrink-0" />
+                    </button>
+                  </>
+                )}
 
-            {!compact && (
-              <button
-                type="button"
-                aria-label={t('companion.quickProbe')}
-                onClick={onQuickProbe}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
-              >
-                <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                <span>{t('companion.quickProbe')}</span>
-              </button>
+                {!compact && (
+                  <>
+                    <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-current opacity-20" />
+                    <button
+                      type="button"
+                      aria-label={t('companion.quickProbe')}
+                      title={t('companion.quickProbe')}
+                      onClick={onQuickProbe}
+                      className="lg-press inline-flex h-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                    >
+                      <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                      <span className={chatMode ? 'hidden xl:inline' : undefined}>
+                        {t('companion.quickProbe')}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
             )}
           </div>
         ) : aiEnabled && onOpenAiChat && !chatMode ? (
-          <button
-            type="button"
-            data-companion-ai-btn=""
-            aria-label={t('companion.aiOpen')}
-            onClick={onOpenAiChat}
-            className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors"
-            style={{
-              borderColor: accentHex,
-              backgroundColor: 'var(--prisme-accent-soft)',
-              color: accentHex,
-            }}
-          >
-            <Sparkles className="size-3.5 shrink-0" />
-            <span>{compact ? 'AI' : t('companion.aiOpen')}</span>
-          </button>
+          renderOpenAiChatBtn()
         ) : (
           !aiEnabled &&
           onEnableLocalCompanion &&
-          !chatMode && (
-            <button
-              type="button"
-              data-companion-enable-local-btn=""
-              aria-label={t('companion.enableLocalCta')}
-              onClick={onEnableLocalCompanion}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
-              style={{
-                borderColor: accentHex,
-                backgroundColor: 'var(--prisme-accent-soft)',
-                color: accentHex,
-              }}
-            >
-              <Sparkles className="size-3.5 shrink-0" />
-              <span className="max-w-[140px] truncate">{t('companion.enableLocalCta')}</span>
-            </button>
-          )
+          !chatMode &&
+          renderEnableLocalBtn()
         )}
       </div>
 
@@ -2362,59 +2593,54 @@ export function CompanionStage({
               </button>
 
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
+                <GlassPillButton
+                  size="sm"
+                  tone={gyroEnabled ? 'accent' : 'default'}
+                  accentHex={accentHex}
                   data-companion-gyro-mini={gyroEnabled ? 'on' : 'off'}
                   aria-pressed={gyroEnabled}
+                  icon={<Smartphone className="size-3.5 shrink-0" />}
                   onClick={() => void toggleGyro()}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors"
-                  style={
-                    gyroEnabled
-                      ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
-                      : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
-                  }
+                  className="text-[11px]"
                 >
-                  <Smartphone className="size-3.5 shrink-0" />
-                  <span>{gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}</span>
-                </button>
+                  {gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                </GlassPillButton>
 
                 {canRenderWebgl && (
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
+                    tone={framingOpen ? 'accent' : 'default'}
+                    accentHex={accentHex}
                     data-companion-framing-mini={framingOpen ? 'open' : 'closed'}
                     aria-expanded={framingOpen}
+                    icon={<SlidersHorizontal className="size-3.5 shrink-0" />}
                     onClick={() => setFramingOpen((v) => !v)}
-                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors"
-                    style={
-                      framingOpen
-                        ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
-                        : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
-                    }
+                    className="text-[11px]"
                   >
-                    <SlidersHorizontal className="size-3.5 shrink-0" />
-                    <span>{t('companion.framing')}</span>
-                  </button>
+                    {t('companion.framing')}
+                  </GlassPillButton>
                 )}
 
-                <button
-                  type="button"
+                <GlassPillButton
+                  size="sm"
+                  icon={<Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />}
                   onClick={onQuickProbe}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                  className="text-[11px]"
                 >
-                  <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                  <span>{t('companion.quickProbe')}</span>
-                </button>
+                  {t('companion.quickProbe')}
+                </GlassPillButton>
 
                 {dialogueKey === 'disconnected' && (
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
+                    tone="accent"
+                    accentHex={accentHex}
+                    icon={<Power className="size-3.5 shrink-0" />}
                     onClick={() => void onToggleVpn()}
-                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold"
-                    style={{ borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    className="text-[11px]"
                   >
-                    <Power className="size-3.5 shrink-0" />
-                    <span>{t('companion.quickReconnect')}</span>
-                  </button>
+                    {t('companion.quickReconnect')}
+                  </GlassPillButton>
                 )}
               </div>
 
@@ -2425,54 +2651,54 @@ export function CompanionStage({
                 >
                   <div className="flex items-center gap-1">
                     <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
                       aria-label={t('a11y.zoomOut')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
-                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
                     >
-                      <Minus className="size-3" />
-                    </button>
+                      <Minus className="size-3.5" />
+                    </GlassPillButton>
                     <span className="w-10 text-center font-mono tabular-nums">{framing.zoom.toFixed(2)}×</span>
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
                       aria-label={t('a11y.zoomIn')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
-                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
                     >
-                      <Plus className="size-3" />
-                    </button>
+                      <Plus className="size-3.5" />
+                    </GlassPillButton>
                   </div>
                   <div className="flex items-center gap-1">
                     <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
                       aria-label={t('a11y.shiftUp')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
-                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
                     >
-                      <Minus className="size-3" />
-                    </button>
+                      <Minus className="size-3.5" />
+                    </GlassPillButton>
                     <span className="w-10 text-center font-mono tabular-nums">
                       {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
                     </span>
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
                       aria-label={t('a11y.shiftDown')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
-                      className="grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
                     >
-                      <Plus className="size-3" />
-                    </button>
+                      <Plus className="size-3.5" />
+                    </GlassPillButton>
                   </div>
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
+                    icon={<RotateCcw className="size-3.5" />}
                     onClick={() => updateFraming(DEFAULT_FRAMING)}
-                    className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 text-[11px] text-[var(--prisme-ink-muted)]"
+                    className="!min-h-[40px] !min-w-[40px] !px-3 text-[11px]"
                   >
-                    <RotateCcw className="size-3" />
-                    <span>{t('companion.framingReset')}</span>
-                  </button>
+                    {t('companion.framingReset')}
+                  </GlassPillButton>
                 </div>
               )}
 
@@ -2481,20 +2707,17 @@ export function CompanionStage({
                   {variantEntries.map((v) => {
                     const active = (activeVariantId ?? variantEntries[0].id) === v.id
                     return (
-                      <button
+                      <GlassPillButton
                         key={v.id}
-                        type="button"
+                        size="sm"
+                        tone={active ? 'accent' : 'default'}
+                        accentHex={accentHex}
                         aria-pressed={active}
                         onClick={() => handleSelectManualVariant(v.id)}
-                        className="min-h-[36px] cursor-pointer rounded-full border px-2.5 text-[11px] font-medium"
-                        style={
-                          active
-                            ? { borderColor: accentHex, backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }
-                            : { borderColor: 'var(--prisme-border)', color: 'var(--prisme-ink-muted)' }
-                        }
+                        className="!min-h-[36px] !px-3 text-[11px]"
                       >
                         {v.label}
-                      </button>
+                      </GlassPillButton>
                     )
                   })}
                 </div>
@@ -2511,58 +2734,58 @@ export function CompanionStage({
               >
                 <div className="flex items-center gap-1.5">
                   <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
                     aria-label={t('a11y.zoomOut')}
                     onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
-                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    className="!min-h-[36px] !size-9 !px-0"
                   >
                     <Minus className="size-3.5" />
-                  </button>
+                  </GlassPillButton>
                   <span className="w-11 text-center font-mono tabular-nums">
                     {framing.zoom.toFixed(2)}×
                   </span>
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
                     aria-label={t('a11y.zoomIn')}
                     onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
-                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    className="!min-h-[36px] !size-9 !px-0"
                   >
                     <Plus className="size-3.5" />
-                  </button>
+                  </GlassPillButton>
                 </div>
 
                 <div className="flex items-center gap-1.5">
                   <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
                     aria-label={t('a11y.shiftUp')}
                     onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
-                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    className="!min-h-[36px] !size-9 !px-0"
                   >
                     <Minus className="size-3.5" />
-                  </button>
+                  </GlassPillButton>
                   <span className="w-11 text-center font-mono tabular-nums">
                     {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
                   </span>
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
                     aria-label={t('a11y.shiftDown')}
                     onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
-                    className="grid size-9 cursor-pointer place-items-center rounded-full border border-[var(--prisme-border)]"
+                    className="!min-h-[36px] !size-9 !px-0"
                   >
                     <Plus className="size-3.5" />
-                  </button>
+                  </GlassPillButton>
                 </div>
 
-                <button
-                  type="button"
+                <GlassPillButton
+                  size="sm"
+                  icon={<RotateCcw className="size-3" />}
                   onClick={() => updateFraming(DEFAULT_FRAMING)}
-                  className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                  className="!min-h-[36px] !px-2.5 text-[11px]"
                 >
-                  <RotateCcw className="size-3" />
-                  <span>{t('companion.framingReset')}</span>
-                </button>
+                  {t('companion.framingReset')}
+                </GlassPillButton>
               </div>
             )}
 
@@ -2583,64 +2806,53 @@ export function CompanionStage({
               {(dialogueKey === 'disconnected' || dialogueKey === 'slow' || showSmartSwitch) && (
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   {showSmartSwitch && fastestAltNode && onSwitchNode && (
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
+                      tone="accent"
+                      accentHex={accentHex}
                       data-companion-smart-switch=""
+                      icon={<Zap className="size-3.5 shrink-0" />}
                       onClick={() => onSwitchNode(fastestAltNode.name)}
-                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                      style={{
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
-                      }}
+                      className="max-w-[180px] text-[11px] [&>span:last-child]:truncate"
                     >
-                      <Zap className="size-3.5 shrink-0" />
-                      <span className="max-w-[140px] truncate">
-                        {t('companion.smartSwitch')} {fastestAltNode.name} ({fastestAltNode.delayMs}ms)
-                      </span>
-                    </button>
+                      {t('companion.smartSwitch')} {fastestAltNode.name} ({fastestAltNode.delayMs}ms)
+                    </GlassPillButton>
                   )}
 
                   {dialogueKey === 'disconnected' ? (
-                    <button
-                      type="button"
+                    <GlassPillButton
+                      size="sm"
+                      tone="accent"
+                      accentHex={accentHex}
+                      icon={<Power className="size-3.5" />}
                       onClick={() => void onToggleVpn()}
-                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                      style={{
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
-                      }}
+                      className="text-[11px]"
                     >
-                      <Power className="size-3.5" />
-                      <span>{t('companion.quickReconnect')}</span>
-                    </button>
+                      {t('companion.quickReconnect')}
+                    </GlassPillButton>
                   ) : dialogueKey === 'slow' ? (
                     <>
-                      <button
-                        type="button"
+                      <GlassPillButton
+                        size="sm"
+                        tone="accent"
+                        accentHex={accentHex}
+                        icon={<Radar className="size-3.5" />}
                         onClick={onQuickProbe}
-                        className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border px-3 text-[11px] font-semibold"
-                        style={{
-                          borderColor: accentHex,
-                          backgroundColor: 'var(--prisme-accent-soft)',
-                          color: accentHex,
-                        }}
+                        className="text-[11px]"
                       >
-                        <Radar className="size-3.5" />
-                        <span>{t('companion.quickProbe')}</span>
-                      </button>
+                        {t('companion.quickProbe')}
+                      </GlassPillButton>
                       {!compact && (
-                        <button
-                          type="button"
+                        <GlassPillButton
+                          size="sm"
+                          icon={<Trash2 className="size-3.5" />}
                           onClick={() => {
                             void Promise.resolve(onReleaseMemory()).catch(() => {})
                           }}
-                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
+                          className="text-[11px]"
                         >
-                          <Trash2 className="size-3.5" />
-                          <span>{t('companion.quickTrim')}</span>
-                        </button>
+                          {t('companion.quickTrim')}
+                        </GlassPillButton>
                       )}
                     </>
                   ) : null}
@@ -2690,52 +2902,32 @@ export function CompanionStage({
                 {variantEntries.map((v) => {
                   const active = (activeVariantId ?? variantEntries[0].id) === v.id
                   return (
-                    <button
+                    <GlassPillButton
                       key={v.id}
-                      type="button"
+                      size="sm"
+                      tone={active ? 'accent' : 'default'}
+                      accentHex={accentHex}
                       data-variant-btn={v.id}
                       aria-pressed={active}
                       onClick={() => handleSelectManualVariant(v.id)}
-                      className="min-h-[44px] cursor-pointer rounded-full border px-3 text-[11px] font-medium transition-colors"
-                      style={
-                        active
-                          ? {
-                              borderColor: accentHex,
-                              backgroundColor: 'var(--prisme-accent-soft)',
-                              color: accentHex,
-                            }
-                          : {
-                              borderColor: 'var(--prisme-border)',
-                              color: 'var(--prisme-ink-muted)',
-                            }
-                      }
+                      className="text-[11px]"
                     >
                       {v.label}
-                    </button>
+                    </GlassPillButton>
                   )
                 })}
                 {hasThemeHintVariants && (
-                  <button
-                    type="button"
+                  <GlassPillButton
+                    size="sm"
+                    tone={autoThemeVariant ? 'accent' : 'default'}
+                    accentHex={accentHex}
                     data-variant-auto={autoThemeVariant ? 'on' : 'off'}
                     aria-pressed={autoThemeVariant}
                     onClick={toggleAutoThemeVariant}
-                    className="min-h-[44px] cursor-pointer rounded-full border px-3 text-[11px] font-medium transition-colors"
-                    style={
-                      autoThemeVariant
-                        ? {
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            color: accentHex,
-                          }
-                        : {
-                            borderColor: 'var(--prisme-border)',
-                            color: 'var(--prisme-ink-muted)',
-                          }
-                    }
+                    className="text-[11px]"
                   >
                     {t('companion.themeAuto')}
-                  </button>
+                  </GlassPillButton>
                 )}
               </div>
             </div>

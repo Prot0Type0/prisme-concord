@@ -37,10 +37,10 @@
 // COPY VERBATIM. MIT — https://github.com/bilalgursen/liquid-glass
 
 import { Toast, ToastAction, ToastClose, ToastDescription, ToastRegion, ToastTitle, toast as pageToaster, type ToastData, type ToastItem, type ToastRegionProps } from '@ui-sdk/react/toast'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type FocusEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties, type FocusEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
-import { getGlassEngine } from './engine'
+import { getGlassEngine, isLiteMode, subscribeLiteMode } from './engine'
 import { GlassButton } from './glass-button'
 import { GATHER, canGather, gatherPage } from './glass-gather'
 import { GLASS_REVEAL, GlassLayer, GlassReveal, type GlassOptics } from './glass-layer'
@@ -199,6 +199,8 @@ function springEasing({ mass, stiffness, damping }: { mass: number; stiffness: n
 // Text follows the glass's own tone once it draws, so it reads on any backdrop.
 const FALLBACK =
   'border border-black/8 bg-white/(--glass-toast-tint) text-neutral-900 backdrop-blur-(--glass-toast-blur) backdrop-saturate-150 dark:border-white/8 dark:bg-black/(--glass-toast-tint) dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900'
+const LITE_FALLBACK =
+  'border border-black/10 bg-[#FFFBF4]/96 text-neutral-900 dark:border-white/15 dark:bg-[#141A24]/96 dark:text-white'
 /**
  * A toast's place in the stack, from what UI SDK measures (`--toast-index`, `--toast-offset`,
  * `--toast-height`, `--toast-front-height`, and the region's `--toast-count` and
@@ -246,6 +248,7 @@ function useFollow() {
   const state = useRef({ running: false, still: 0, release: null as (() => void) | null })
   useEffect(() => () => state.current.release?.(), [])
   return (host: HTMLElement | null) => {
+    if (isLiteMode()) return
     if (host) hosts.current.add(host)
     const s = state.current
     s.still = 0
@@ -486,6 +489,7 @@ function Face({ word, at, children }: { word: string; at: 'rest' | 'reach'; chil
  * nothing of the page until the fade is over.)
  */
 function ToastHead({ shown, side, lift, title, less, clear, moved, onLess, onClear }: { shown: boolean; side: 'top' | 'bottom'; lift?: string; title: ReactNode; less?: string; clear: string; moved: (host: HTMLElement | null) => void; onLess: () => void; onClear: () => void }) {
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
   const row = useRef<HTMLDivElement>(null)
   const glass = useContext(GlassContext)
   const blur = glass?.blur ?? BLUR
@@ -505,17 +509,17 @@ function ToastHead({ shown, side, lift, title, less, clear, moved, onLess, onCle
     window.addEventListener('resize', measure)
     return () => window.removeEventListener('resize', measure)
   }, [reach])
-  const haze = hazeLayers(blur, cut)
+  const haze = lite ? [] : hazeLayers(blur, cut)
   const [clearing, setClearing] = useState(false)
   // The buttons change width by CSS, and the row is moved by it: their glass follows as the toasts' does.
   useEffect(() => {
     const el = row.current
-    if (!el) return
+    if (!el || lite) return
     const follow = () => el.querySelectorAll<HTMLElement>('[data-glass-host]').forEach(moved)
     follow()
     el.addEventListener('transitionrun', follow)
     return () => el.removeEventListener('transitionrun', follow)
-  }, [moved])
+  }, [moved, lite])
   useEffect(() => {
     if (!shown) setClearing(false)
   }, [shown])
@@ -530,43 +534,66 @@ function ToastHead({ shown, side, lift, title, less, clear, moved, onLess, onCle
       // (Hidden, it waits 8 px nearer the list, as it does at the top.)
       style={lift ? { translate: `0 calc(${lift} + ${shown ? 0 : 8}px)` } : undefined}
     >
-      <span aria-hidden className="pointer-events-none absolute" style={{ top: -HAZE.top, bottom: -HAZE.bottom, left: cut.left - reach, right: cut.right - reach }}>
-        {haze.map((layer, i) => (
-          <span key={i} className={`absolute inset-0 ${fade}`} style={{ backdropFilter: layer.blur, WebkitBackdropFilter: layer.blur, maskImage: layer.mask, WebkitMaskImage: layer.mask, maskComposite: 'intersect', WebkitMaskComposite: 'source-in' }} />
-        ))}
-      </span>
+      {!lite && (
+        <span aria-hidden className="pointer-events-none absolute" style={{ top: -HAZE.top, bottom: -HAZE.bottom, left: cut.left - reach, right: cut.right - reach }}>
+          {haze.map((layer, i) => (
+            <span key={i} className={`absolute inset-0 ${fade}`} style={{ backdropFilter: layer.blur, WebkitBackdropFilter: layer.blur, maskImage: layer.mask, WebkitMaskImage: layer.mask, maskComposite: 'intersect', WebkitMaskComposite: 'source-in' }} />
+          ))}
+        </span>
+      )}
       {/* The name in the tone of the toasts' glass (the page's own colour before it draws, and without WebGL2). */}
       <div className={`relative flex h-full items-center gap-2 pr-1.5 pl-4 group-has-[[data-glass-toast][data-glass-tone=dark]]/toaster:text-white group-has-[[data-glass-toast][data-glass-tone=light]]/toaster:text-neutral-900 ${fade}`}>
         <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{title}</span>
         <Reaching.Provider value={clearing}>
-          {less !== undefined && (
-            <GlassButton size="sm" tint={1} pull={false} aria-label={less} onClick={onLess} className={`${pill} ${clearing ? 'px-2.5!' : 'px-3.5!'}`}>
-              <Face word={less} at="rest">
+          {less !== undefined &&
+            (lite ? (
+              <button
+                type="button"
+                aria-label={less}
+                onClick={onLess}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-black/10 bg-[#FFFBF4]/95 px-3 text-[13px] font-semibold text-neutral-900 dark:border-white/15 dark:bg-[#141A24]/95 dark:text-white"
+              >
+                {less}
+              </button>
+            ) : (
+              <GlassButton size="sm" tint={1} pull={false} aria-label={less} onClick={onLess} className={`${pill} ${clearing ? 'px-2.5!' : 'px-3.5!'}`}>
+                <Face word={less} at="rest">
+                  <svg {...icon}>
+                    {/* Towards the pile: the list folds up at the top of the screen, down at the bottom. */}
+                    <path d={side === 'top' ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} />
+                  </svg>
+                </Face>
+              </GlassButton>
+            ))}
+          {lite ? (
+            <button
+              type="button"
+              aria-label={clear}
+              onClick={onClear}
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-black/10 bg-[#FFFBF4]/95 px-3 text-[13px] font-semibold text-neutral-900 dark:border-white/15 dark:bg-[#141A24]/95 dark:text-white"
+            >
+              {clear}
+            </button>
+          ) : (
+            <GlassButton
+              size="sm"
+              tint={1}
+              pull={false}
+              aria-label={clear}
+              onClick={onClear}
+              onPointerEnter={() => setClearing(true)}
+              onPointerLeave={() => setClearing(false)}
+              onFocus={(event: FocusEvent<HTMLElement>) => event.target.matches(':focus-visible') && setClearing(true)}
+              onBlur={() => setClearing(false)}
+              className={`${pill} ${clearing ? 'px-3.5!' : 'px-2.5!'}`}
+            >
+              <Face word={clear} at="reach">
                 <svg {...icon}>
-                  {/* Towards the pile: the list folds up at the top of the screen, down at the bottom. */}
-                  <path d={side === 'top' ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} />
+                  <path d="M6 6l12 12M18 6L6 18" />
                 </svg>
               </Face>
             </GlassButton>
           )}
-          <GlassButton
-            size="sm"
-            tint={1}
-            pull={false}
-            aria-label={clear}
-            onClick={onClear}
-            onPointerEnter={() => setClearing(true)}
-            onPointerLeave={() => setClearing(false)}
-            onFocus={(event: FocusEvent<HTMLElement>) => event.target.matches(':focus-visible') && setClearing(true)}
-            onBlur={() => setClearing(false)}
-            className={`${pill} ${clearing ? 'px-3.5!' : 'px-2.5!'}`}
-          >
-            <Face word={clear} at="reach">
-              <svg {...icon}>
-                <path d="M6 6l12 12M18 6L6 18" />
-              </svg>
-            </Face>
-          </GlassButton>
         </Reaching.Provider>
       </div>
     </div>
@@ -577,6 +604,7 @@ function ToastHead({ shown, side, lift, title, less, clear, moved, onLess, onCle
 export function GlassToast({ children, icon, className = '', ...rest }: GlassToastProps) {
   const glass = useContext(GlassContext)
   if (!glass) throw new Error('GlassToast must be used inside <GlassToaster>.')
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
   const inner = useRef<HTMLDivElement>(null)
   const [arriving, setArriving] = useState(true)
   const { side, gather, moved, seen } = glass
@@ -584,10 +612,15 @@ export function GlassToast({ children, icon, className = '', ...rest }: GlassToa
   useEffect(() => {
     const host = inner.current?.parentElement
     if (!host) return
-    moved(host)
+    const liteNow = isLiteMode()
+    if (!liteNow) moved(host)
     // Whatever moves a toast (a transition of the stack, a swipe under the pointer) has its glass follow.
-    const follow = () => moved(host)
-    const drag = (event: PointerEvent) => event.buttons && moved(host)
+    const follow = () => {
+      if (!isLiteMode()) moved(host)
+    }
+    const drag = (event: PointerEvent) => {
+      if (event.buttons && !isLiteMode()) moved(host)
+    }
     host.addEventListener('transitionrun', follow)
     host.addEventListener('pointerdown', follow)
     host.addEventListener('pointermove', drag)
@@ -622,9 +655,9 @@ export function GlassToast({ children, icon, className = '', ...rest }: GlassToa
     // and ripple for toasts nobody sees. So the lean begins LEAD ms after the toast is shown, if
     // it is still there, and the toast waits that much longer to come up.
     if (region) seen(region)
-    const met = gather && !!region && host.hasAttribute('data-front') && !host.hasAttribute('data-ending-style') && canGather()
+    const met = !liteNow && gather && !!region && host.hasAttribute('data-front') && !host.hasAttribute('data-ending-style') && canGather()
     const begin = window.setTimeout(() => {
-      if (!met || !region || !host.isConnected || host.hasAttribute('data-ending-style')) return
+      if (!met || isLiteMode() || !region || !host.isConnected || host.hasAttribute('data-ending-style')) return
       const box = region.getBoundingClientRect()
       const height = host.offsetHeight
       // At the bottom the newest stands on the toasts behind it: under the header of a list, 10 px over each in a pile.
@@ -661,14 +694,14 @@ export function GlassToast({ children, icon, className = '', ...rest }: GlassToa
   const corners = /(^|\s)!?rounded-/.test(className) ? '' : 'rounded-[22px]'
   return (
     <Toast
-      data-glass-host=""
+      data-glass-host={lite ? undefined : ''}
       data-glass-toast=""
       data-arriving={arriving ? '' : undefined}
-      className={`group/toast ${side === 'top' ? FROM_TOP : FROM_BOTTOM} ${PLACE} ${MOTION} ${corners} ${FALLBACK} text-sm outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3291FF] ${className}`}
+      className={`group/toast ${side === 'top' ? FROM_TOP : FROM_BOTTOM} ${PLACE} ${MOTION} ${corners} ${lite ? LITE_FALLBACK : FALLBACK} text-sm outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3291FF] ${className}`}
       {...rest}
     >
       {/* The glass layer must be the host's first child. */}
-      <GlassLayer material="clear" tint={glass.tint} blur={glass.blur} swell={false} slack={SLACK} optics={glass.optics} />
+      {!lite && <GlassLayer material="clear" tint={glass.tint} blur={glass.blur} swell={false} slack={SLACK} optics={glass.optics} />}
       {/* A soft shadow under the glass: the toast stands off the page. An outer box-shadow never paints inside its own box. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 rounded-[inherit] shadow-[0_10px_30px_rgb(0_0_0/0.1)]" style={{ zIndex: -2 }} />
       {/* What the toast says. It is cut to the toast's height: a toast behind the newest is as tall as the newest, and says nothing until the pile is opened into a list. (It goes quiet a moment late: by then the newer toast has come up over it.) As the toast goes it blurs away, and the blur begins a fifth of the way in: one that grew from nothing would be under a pixel on its first frame, which WebKit draws badly on an element that is also cut. */}

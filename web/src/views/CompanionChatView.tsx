@@ -17,6 +17,11 @@ import {
 } from 'lucide-react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from '@/components/liquid-glass/glass-button-group'
+import {
   GlassDialog,
   GlassDialogClose,
   GlassDialogContent,
@@ -97,6 +102,7 @@ interface ChatTurn {
 
 interface CompanionChatViewProps {
   isActive?: boolean
+  tabSettled?: boolean
   appHidden?: boolean
   activePack: InstalledPack | null
   vpnState: VpnState
@@ -134,6 +140,7 @@ interface CompanionChatViewProps {
 
 export const CompanionChatView = memo(function CompanionChatView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   activePack,
   vpnState,
@@ -609,8 +616,26 @@ export const CompanionChatView = memo(function CompanionChatView({
     fastestAltNode,
   ])
 
+  const [isWideViewport, setIsWideViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 720px)')
+    const sync = () => setIsWideViewport(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
   const canSend = !sending && input.trim().length > 0
-  const composerGlassLive = Boolean(isActive && !appHidden && !reducedEffects)
+  const staticGlassLive = Boolean(isActive && !appHidden && !reducedEffects)
+  const composerGlassLive = Boolean(staticGlassLive && tabSettled)
+  const desktopChromeGlassLive = composerGlassLive && isWideViewport
+  const mobileChromeGlassLive = composerGlassLive && !isWideViewport
 
   const stageMood: CompanionExternalMood = sending
     ? 'thinking'
@@ -624,7 +649,7 @@ export const CompanionChatView = memo(function CompanionChatView({
     <div
       data-companion-chat-page=""
       className={`relative z-10 flex h-dvh flex-col overflow-hidden ${
-        bottomNavVisible ? 'pb-[calc(var(--safe-bottom)+80px)] min-[720px]:pb-0' : ''
+        bottomNavVisible ? 'pb-[calc(var(--safe-bottom)+88px)] min-[720px]:pb-0' : ''
       }`}
     >
       {/* Desktop / Unfolded (>= 720px) Floating Rounded Header Bar */}
@@ -637,16 +662,31 @@ export const CompanionChatView = memo(function CompanionChatView({
       >
         <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2 px-4 py-2">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <button
-              type="button"
-              data-chat-back-desktop=""
-              aria-label={t('companion.chatBack')}
-              onClick={onBack}
-              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-            >
-              <ArrowLeft className="size-4 shrink-0" />
-              <span>{t('companion.chatBack')}</span>
-            </button>
+            {desktopChromeGlassLive ? (
+              <GlassButton
+                material="clear"
+                size="sm"
+                data-chat-back-desktop=""
+                aria-label={t('companion.chatBack')}
+                icon={<ArrowLeft className="size-4 shrink-0" />}
+                iconPosition="start"
+                onClick={onBack}
+                className="!h-11 !min-h-[44px] !min-w-[44px] !px-3 text-xs font-medium"
+              >
+                {t('companion.chatBack')}
+              </GlassButton>
+            ) : (
+              <button
+                type="button"
+                data-chat-back-desktop=""
+                aria-label={t('companion.chatBack')}
+                onClick={onBack}
+                className="crystal-capsule lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-3 text-xs font-medium text-[var(--prisme-ink)] active:scale-[0.97]"
+              >
+                <ArrowLeft className="size-4 shrink-0" />
+                <span>{t('companion.chatBack')}</span>
+              </button>
+            )}
 
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
@@ -667,7 +707,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                     data-chat-engine-toggle={engineMode}
                     aria-pressed={forceLocalMode}
                     onClick={() => setForceLocalMode((v) => !v)}
-                    className="inline-flex min-h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] px-2 py-0.5 text-[10px] font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
+                    className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] px-3 py-1 text-[10px] font-medium text-[var(--prisme-ink)] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.08]"
                   >
                     <span
                       style={engineMode === 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
@@ -697,29 +737,62 @@ export const CompanionChatView = memo(function CompanionChatView({
             </div>
           </div>
 
-          <div className="inline-flex shrink-0 items-center rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-panel)] p-0.5">
-            <button
-              type="button"
-              data-chat-clear-desktop=""
-              aria-label={t('companion.chatClear')}
-              aria-haspopup="dialog"
-              disabled={!canClearChat}
-              onClick={() => setConfirmClearOpen(true)}
-              className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
-            >
-              <Trash2 className="size-4" />
-            </button>
-            <span aria-hidden="true" className="h-5 w-px bg-[var(--prisme-border)]" />
-            <button
-              type="button"
-              data-chat-settings-desktop=""
+          {desktopChromeGlassLive ? (
+            <GlassButtonGroup
+              material="clear"
+              size="sm"
               aria-label={t('companion.chatSettings')}
-              onClick={onOpenAiSettings}
-              className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+              className="!p-0.5"
             >
-              <Settings2 className="size-4" />
-            </button>
-          </div>
+              <GlassButtonGroupItem
+                data-chat-clear-desktop=""
+                aria-label={t('companion.chatClear')}
+                aria-haspopup="dialog"
+                disabled={!canClearChat}
+                onClick={() => setConfirmClearOpen(true)}
+                className="!size-11 !min-h-[44px] !min-w-11 !px-0"
+              >
+                <Trash2 className="size-4" />
+              </GlassButtonGroupItem>
+              <GlassButtonGroupSeparator />
+              <GlassButtonGroupItem
+                data-chat-settings-desktop=""
+                aria-label={t('companion.chatSettings')}
+                onClick={onOpenAiSettings}
+                className="!size-11 !min-h-[44px] !min-w-11 !px-0"
+              >
+                <Settings2 className="size-4" />
+              </GlassButtonGroupItem>
+            </GlassButtonGroup>
+          ) : (
+            <div
+              role="group"
+              aria-label={t('companion.chatSettings')}
+              className="crystal-capsule inline-flex shrink-0 items-center rounded-full p-0.5"
+            >
+              <button
+                type="button"
+                data-chat-clear-desktop=""
+                aria-label={t('companion.chatClear')}
+                aria-haspopup="dialog"
+                disabled={!canClearChat}
+                onClick={() => setConfirmClearOpen(true)}
+                className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
+              >
+                <Trash2 className="size-4" />
+              </button>
+              <span aria-hidden="true" className="h-4 w-px bg-current opacity-20" />
+              <button
+                type="button"
+                data-chat-settings-desktop=""
+                aria-label={t('companion.chatSettings')}
+                onClick={onOpenAiSettings}
+                className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+              >
+                <Settings2 className="size-4" />
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -729,51 +802,94 @@ export const CompanionChatView = memo(function CompanionChatView({
         className="pointer-events-none absolute inset-x-0 top-0 z-10 h-20 bg-gradient-to-b from-[color-mix(in_srgb,var(--prisme-bg)_58%,transparent)] via-[color-mix(in_srgb,var(--prisme-bg)_24%,transparent)] to-transparent min-[720px]:hidden"
       />
 
-      {/* Mobile (< 720px) Floating Top Left Back + Top Right 2-Icon Frosted Capsule (Muse-style) */}
+      {/* Mobile (< 720px) Floating Top Left Back + Top Right 2-Icon Liquid Glass Capsule (Muse-style) */}
       <div
         data-glass-skip=""
         data-chat-floating-chrome=""
         className="pointer-events-none absolute inset-x-0 top-0 z-40 flex items-start justify-between px-3.5 min-[720px]:hidden"
         style={{ paddingTop: 'calc(var(--safe-top) + 12px)' }}
       >
-        <button
-          type="button"
-          data-chat-back-btn=""
-          data-blur-chrome=""
-          aria-label={t('companion.chatBack')}
-          onClick={onBack}
-          className="prisme-chrome pointer-events-auto inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-transform duration-150 active:scale-[0.97]"
-        >
-          <ArrowLeft className="size-4.5" />
-        </button>
+        {mobileChromeGlassLive ? (
+          <GlassButton
+            material="clear"
+            size="sm"
+            data-chat-back-btn=""
+            aria-label={t('companion.chatBack')}
+            onClick={onBack}
+            className="pointer-events-auto !size-11 !min-h-[44px] !min-w-[44px] !p-0 [&_svg]:!size-4.5"
+          >
+            <ArrowLeft className="size-4.5" />
+          </GlassButton>
+        ) : (
+          <button
+            type="button"
+            data-chat-back-btn=""
+            aria-label={t('companion.chatBack')}
+            onClick={onBack}
+            className="crystal-capsule lg-press pointer-events-auto inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] active:scale-[0.97]"
+          >
+            <ArrowLeft className="size-4.5" />
+          </button>
+        )}
 
-        <div
-          data-chat-right-capsule=""
-          data-blur-chrome=""
-          className="prisme-chrome pointer-events-auto inline-flex items-center rounded-full p-0.5"
-        >
-          <button
-            type="button"
-            data-chat-clear-btn=""
-            aria-label={t('companion.chatClear')}
-            aria-haspopup="dialog"
-            disabled={!canClearChat}
-            onClick={() => setConfirmClearOpen(true)}
-            className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
-          >
-            <Trash2 className="size-4" />
-          </button>
-          <span aria-hidden="true" className="h-5 w-px bg-[var(--prisme-border)]" />
-          <button
-            type="button"
-            data-chat-settings-btn=""
+        {mobileChromeGlassLive ? (
+          <GlassButtonGroup
+            material="clear"
+            size="sm"
+            data-chat-right-capsule=""
             aria-label={t('companion.chatSettings')}
-            onClick={onOpenAiSettings}
-            className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+            className="pointer-events-auto !p-0.5"
           >
-            <Settings2 className="size-4" />
-          </button>
-        </div>
+            <GlassButtonGroupItem
+              data-chat-clear-btn=""
+              aria-label={t('companion.chatClear')}
+              aria-haspopup="dialog"
+              disabled={!canClearChat}
+              onClick={() => setConfirmClearOpen(true)}
+              className="!size-11 !min-h-[44px] !min-w-11 !px-0"
+            >
+              <Trash2 className="size-4" />
+            </GlassButtonGroupItem>
+            <GlassButtonGroupSeparator />
+            <GlassButtonGroupItem
+              data-chat-settings-btn=""
+              aria-label={t('companion.chatSettings')}
+              onClick={onOpenAiSettings}
+              className="!size-11 !min-h-[44px] !min-w-11 !px-0"
+            >
+              <Settings2 className="size-4" />
+            </GlassButtonGroupItem>
+          </GlassButtonGroup>
+        ) : (
+          <div
+            role="group"
+            data-chat-right-capsule=""
+            aria-label={t('companion.chatSettings')}
+            className="crystal-capsule pointer-events-auto inline-flex items-center rounded-full p-0.5"
+          >
+            <button
+              type="button"
+              data-chat-clear-btn=""
+              aria-label={t('companion.chatClear')}
+              aria-haspopup="dialog"
+              disabled={!canClearChat}
+              onClick={() => setConfirmClearOpen(true)}
+              className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/[0.08]"
+            >
+              <Trash2 className="size-4" />
+            </button>
+            <span aria-hidden="true" className="h-4 w-px bg-current opacity-20" />
+            <button
+              type="button"
+              data-chat-settings-btn=""
+              aria-label={t('companion.chatSettings')}
+              onClick={onOpenAiSettings}
+              className="inline-flex size-11 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.05] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+            >
+              <Settings2 className="size-4" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main Content Layout:
@@ -794,6 +910,7 @@ export const CompanionChatView = memo(function CompanionChatView({
           {isActive && (
             <CompanionStage
               isActive={isActive && !appHidden}
+              glassLive={composerGlassLive}
               activePack={activePack}
               vpnState={vpnState}
               accentHex={accentHex}
@@ -900,7 +1017,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                 {/* Adaptive live-telemetry greeting bubble */}
                 <p
                   data-chat-empty-greeting=""
-                  className="bento-panel max-w-md rounded-[22px] px-4 py-2.5 text-xs leading-relaxed text-[var(--prisme-ink)] sm:text-[13px]"
+                  className="bento-tile max-w-md rounded-[22px] !bg-[var(--prisme-bg-elevated)] px-4 py-2.5 text-xs leading-relaxed text-[var(--prisme-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_58%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_45%,transparent),0_8px_22px_-12px_rgba(0,0,0,0.22)] sm:text-[13px]"
                 >
                   {emptyGreeting}
                 </p>
@@ -946,7 +1063,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                     className={`max-w-[86%] px-4 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words sm:text-sm ${
                       turn.role === 'user'
                         ? 'rounded-[22px] rounded-tr-[8px] text-white shadow-[0_8px_20px_-10px_rgba(0,0,0,0.3)] dark:text-neutral-950'
-                        : 'bento-panel rounded-[22px] rounded-tl-[8px] text-[var(--prisme-ink)]'
+                        : 'bento-tile rounded-[22px] rounded-tl-[8px] !bg-[var(--prisme-bg-elevated)] text-[var(--prisme-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_58%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_45%,transparent),0_8px_22px_-12px_rgba(0,0,0,0.22)]'
                     }`}
                     style={turn.role === 'user' ? { backgroundColor: accentHex } : undefined}
                   >
@@ -985,7 +1102,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                           <div
                             key={proposal.id}
                             data-ai-action-card={proposal.type}
-                            className="bento-panel flex flex-col gap-2.5 rounded-[22px] p-3.5 text-xs"
+                            className="bento-tile flex flex-col gap-2.5 rounded-[22px] !bg-[var(--prisme-bg-elevated)] p-3.5 text-xs shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_58%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_45%,transparent),0_8px_22px_-12px_rgba(0,0,0,0.22)]"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="font-semibold text-[var(--prisme-ink)]">
@@ -1130,7 +1247,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                       data-chat-plus-engine-toggle={engineMode}
                       aria-pressed={forceLocalMode}
                       onClick={() => setForceLocalMode((v) => !v)}
-                      className="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-black/[0.03] px-2.5 py-0.5 text-[10px] font-medium text-[var(--prisme-ink)] dark:bg-white/[0.06]"
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-black/[0.03] px-3 py-1 text-[10px] font-medium text-[var(--prisme-ink)] dark:bg-white/[0.06]"
                     >
                       <span
                         style={engineMode === 'local' ? { color: accentHex, fontWeight: 600 } : undefined}
@@ -1244,7 +1361,7 @@ export const CompanionChatView = memo(function CompanionChatView({
                 onFocusCapture={handleComposerFocus}
                 onBlurCapture={handleComposerBlur}
               >
-                {composerGlassLive ? (
+                {staticGlassLive ? (
                   <GlassInput
                     size="lg"
                     className="w-full"

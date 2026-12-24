@@ -14,6 +14,7 @@ export const HERO_OPTICS: GlassOptics = {
   zoom: 1,
   saturation: 1.55,
   frostEdge: 1.2,
+  mirror: 0,
   dark: {
     tintColor: '#121721',
     borderColor: '#FFF8EC',
@@ -26,6 +27,7 @@ export const MODAL_OPTICS: GlassOptics = {
   ...HERO_OPTICS,
   dispersion: 0.25,
   rimShine: 0.5,
+  mirror: 0,
   dark: {
     ...HERO_OPTICS.dark,
   },
@@ -40,11 +42,51 @@ export const CRYSTAL_GLASS_OPTICS: GlassOptics = {
   zoom: 1,
   saturation: 1.6,
   frostEdge: 1.15,
+  mirror: 0,
   dark: {
     tintColor: '#121721',
     borderColor: '#FFF8EC',
     borderAlpha: 0.3,
     outlineAlpha: 0.22,
+  },
+}
+
+export const POPOVER_GLASS_OPTICS: GlassOptics = {
+  bendMode: 'bezel',
+  bendDepth: 0.24,
+  refraction: 1.7,
+  dispersion: 0.34,
+  rimShine: 0.66,
+  zoom: 1,
+  saturation: 1.65,
+  frostEdge: 1.22,
+  frostMix: 1,
+  mirror: 0,
+  borderColor: '#FFFFFF',
+  borderAlpha: 0.42,
+  dark: {
+    tintColor: '#131924',
+    borderColor: '#FFF8EC',
+    borderAlpha: 0.32,
+    outlineAlpha: 0.22,
+  },
+}
+
+export const BUTTON_GLASS_OPTICS: GlassOptics = {
+  bendMode: 'bezel',
+  bendDepth: 0.2,
+  refraction: 1.45,
+  dispersion: 0.24,
+  rimShine: 0.6,
+  zoom: 1,
+  saturation: 1.5,
+  frostEdge: 1.1,
+  mirror: 0,
+  dark: {
+    tintColor: '#121721',
+    borderColor: '#FFF8EC',
+    borderAlpha: 0.28,
+    outlineAlpha: 0.2,
   },
 }
 

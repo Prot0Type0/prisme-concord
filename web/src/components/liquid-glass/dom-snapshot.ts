@@ -553,26 +553,31 @@ function blurBackdrop(ctx: CanvasRenderingContext2D, box: Box, radius: Radius, b
   if (w < 1 || h < 1) return
   const pad = Math.ceil(blurPx * scale * 3)
   scratch ??= document.createElement('canvas')
-  scratch.width = w + 2 * pad
-  scratch.height = h + 2 * pad
-  const copy = scratch.getContext('2d')
-  if (!copy) return
-  copy.imageSmoothingEnabled = false
-  copy.drawImage(ctx.canvas, left, top, w, h, pad, pad, w, h)
-  copy.drawImage(scratch, pad, pad, 1, h, 0, pad, pad, h)
-  copy.drawImage(scratch, pad + w - 1, pad, 1, h, pad + w, pad, pad, h)
-  copy.drawImage(scratch, 0, pad, w + 2 * pad, 1, 0, 0, w + 2 * pad, pad)
-  copy.drawImage(scratch, 0, pad + h - 1, w + 2 * pad, 1, 0, pad + h, w + 2 * pad, pad)
-  ctx.save()
-  ctx.beginPath()
-  ctx.roundRect(box.x, box.y, box.w, box.h, radius)
-  ctx.clip()
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.globalAlpha = 1
-  ctx.clearRect(left, top, w, h)
-  ctx.filter = `blur(${blurPx * scale}px)`
-  ctx.drawImage(scratch, left - pad, top - pad)
-  ctx.restore()
+  try {
+    scratch.width = w + 2 * pad
+    scratch.height = h + 2 * pad
+    const copy = scratch.getContext('2d')
+    if (!copy) return
+    copy.imageSmoothingEnabled = false
+    copy.drawImage(ctx.canvas, left, top, w, h, pad, pad, w, h)
+    copy.drawImage(scratch, pad, pad, 1, h, 0, pad, pad, h)
+    copy.drawImage(scratch, pad + w - 1, pad, 1, h, pad + w, pad, pad, h)
+    copy.drawImage(scratch, 0, pad, w + 2 * pad, 1, 0, 0, w + 2 * pad, pad)
+    copy.drawImage(scratch, 0, pad + h - 1, w + 2 * pad, 1, 0, pad + h, w + 2 * pad, pad)
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect(box.x, box.y, box.w, box.h, radius)
+    ctx.clip()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.globalAlpha = 1
+    ctx.clearRect(left, top, w, h)
+    ctx.filter = `blur(${blurPx * scale}px)`
+    ctx.drawImage(scratch, left - pad, top - pad)
+    ctx.restore()
+  } finally {
+    scratch.width = 0
+    scratch.height = 0
+  }
 }
 
 // ── Masks ────────────────────────────────────────────────────────────────────
@@ -617,51 +622,58 @@ function paintMasked(ctx: CanvasRenderingContext2D, box: Box, mask: Gradient, pa
   const h = Math.min(ctx.canvas.height, Math.ceil((box.y + box.h) * matrix.d + matrix.f)) - top
   if (w < 1 || h < 1) return
   const pair = (maskScratch[maskDepth] ??= [document.createElement('canvas'), document.createElement('canvas')])
-  const contexts = pair.map((canvas) => {
-    canvas.width = w
-    canvas.height = h
-    return canvas.getContext('2d')
-  })
-  const [before, after] = contexts
-  if (!before || !after) return void paint()
-  before.drawImage(ctx.canvas, left, top, w, h, 0, 0, w, h)
-  ctx.save()
-  ctx.beginPath()
-  ctx.rect(box.x, box.y, box.w, box.h)
-  ctx.clip()
-  maskDepth++
   try {
-    paint()
-  } finally {
-    maskDepth--
-    ctx.restore()
-  }
-  after.drawImage(ctx.canvas, left, top, w, h, 0, 0, w, h)
-  try {
-    // The mask's own alpha is what counts (`mask-mode: alpha`, as a gradient's is read).
-    for (const [side, mode] of [
-      [before, 'destination-out'],
-      [after, 'destination-in'],
-    ] as const) {
-      side.globalCompositeOperation = mode
-      side.setTransform(matrix.a, 0, 0, matrix.d, matrix.e - left + box.x * matrix.a, matrix.f - top + box.y * matrix.d)
-      fillGradient(side, mask, box.w, box.h)
-      side.setTransform(1, 0, 0, 1, 0, 0)
-      side.globalCompositeOperation = 'source-over'
+    const contexts = pair.map((canvas) => {
+      canvas.width = w
+      canvas.height = h
+      return canvas.getContext('2d')
+    })
+    const [before, after] = contexts
+    if (!before || !after) return void paint()
+    before.drawImage(ctx.canvas, left, top, w, h, 0, 0, w, h)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(box.x, box.y, box.w, box.h)
+    ctx.clip()
+    maskDepth++
+    try {
+      paint()
+    } finally {
+      maskDepth--
+      ctx.restore()
     }
-  } catch {
-    // A mask this browser's canvas cannot draw: the element stays as it was painted, unmasked.
-    return
+    after.drawImage(ctx.canvas, left, top, w, h, 0, 0, w, h)
+    try {
+      // The mask's own alpha is what counts (`mask-mode: alpha`, as a gradient's is read).
+      for (const [side, mode] of [
+        [before, 'destination-out'],
+        [after, 'destination-in'],
+      ] as const) {
+        side.globalCompositeOperation = mode
+        side.setTransform(matrix.a, 0, 0, matrix.d, matrix.e - left + box.x * matrix.a, matrix.f - top + box.y * matrix.d)
+        fillGradient(side, mask, box.w, box.h)
+        side.setTransform(1, 0, 0, 1, 0, 0)
+        side.globalCompositeOperation = 'source-over'
+      }
+    } catch {
+      // A mask this browser's canvas cannot draw: the element stays as it was painted, unmasked.
+      return
+    }
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.globalAlpha = 1
+    ctx.filter = 'none'
+    ctx.clearRect(left, top, w, h)
+    ctx.drawImage(pair[0], left, top)
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.drawImage(pair[1], left, top)
+    ctx.restore()
+  } finally {
+    pair[0].width = 0
+    pair[0].height = 0
+    pair[1].width = 0
+    pair[1].height = 0
   }
-  ctx.save()
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.globalAlpha = 1
-  ctx.filter = 'none'
-  ctx.clearRect(left, top, w, h)
-  ctx.drawImage(pair[0], left, top)
-  ctx.globalCompositeOperation = 'lighter'
-  ctx.drawImage(pair[1], left, top)
-  ctx.restore()
 }
 
 // ── The walk ─────────────────────────────────────────────────────────────────
@@ -980,7 +992,13 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     if (element instanceof HTMLImageElement) {
       const src = element.currentSrc || element.src
       if (!src) return
-      // The element itself when the canvas stays readable, otherwise our own CORS copy.
+      if (isSameOrigin(src)) {
+        if (isLoaded(element, onStale) && isClean(element, src)) {
+          drawFitted(ctx, element, element.naturalWidth, element.naturalHeight, box, rounded(), style)
+        }
+        return
+      }
+      // Cross-origin: the element itself when the canvas stays readable, otherwise our own CORS copy.
       const image = element.complete && element.naturalWidth && isClean(element, src) ? element : imageCopy(src)
       if (isLoaded(image, onStale) && isClean(image, src)) drawFitted(ctx, image, image.naturalWidth, image.naturalHeight, box, rounded(), style)
       return
@@ -1027,4 +1045,26 @@ export function drawAround(
     origin: box,
     region: { left: box.left - reach, top: box.top - reach, right: box.left + box.width + reach, bottom: box.top + box.height + reach },
   })
+}
+
+/** Evicts a single cached image copy (for example before revoking a `blob:` URL). */
+export function evictDomSnapshotImage(src: string): void {
+  if (!src) return
+  copies.delete(src)
+}
+
+/** Releases offscreen scratch canvases and cached image copies retained across DOM snapshots. */
+export function trimDomSnapshotMemory(): void {
+  if (scratch) {
+    scratch.width = 0
+    scratch.height = 0
+  }
+  for (const pair of maskScratch) {
+    pair[0].width = 0
+    pair[0].height = 0
+    pair[1].width = 0
+    pair[1].height = 0
+  }
+  if (maskDepth === 0) maskScratch.length = 0
+  copies.clear()
 }

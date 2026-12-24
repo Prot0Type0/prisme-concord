@@ -54,11 +54,13 @@ import {
   clamp,
   cohesionSoftness,
   getGlassEngine,
+  isLiteMode,
   lerp,
   mixRgb,
   rgbCss,
   smooth,
   stepSpring,
+  subscribeLiteMode,
   surfaceColorOf,
   onGlassTempo,
   tempoOf,
@@ -474,6 +476,7 @@ const followed = new WeakSet<Element>()
  * rest, the measuring stops. Call it when the move begins.
  */
 export function followGlass(root: Element) {
+  if (isLiteMode()) return
   const engine = getGlassEngine()
   if (!engine || followed.has(root)) return
   followed.add(root)
@@ -524,6 +527,8 @@ export function GlassLayer({
   restHeight,
   optics,
 }: GlassLayerProps) {
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
+  const off = disabled || lite
   const canvasRef = useRef<HTMLCanvasElement>(null)
   // The droplet mode changes without rebuilding the glass, so the change itself animates.
   const dropletRef = useRef(droplet)
@@ -560,8 +565,18 @@ export function GlassLayer({
     const canvas = canvasRef.current
     const host = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
-    const engine = disabled ? null : getGlassEngine()
-    if (!canvas || !host || !ctx || !engine) return
+    const engine = off ? null : getGlassEngine()
+    if (!canvas || !host || !ctx || !engine) {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      if (host) {
+        delete host.dataset.glassReady
+        delete host.dataset.glassTone
+      }
+      return
+    }
 
     const clear = material === 'clear'
     let w = 0
@@ -591,7 +606,7 @@ export function GlassLayer({
     let hovered = false
     let ready = false
     const page = {
-      canvas: document.createElement('canvas'),
+      canvas: null as HTMLCanvasElement | null,
       ctx: null as CanvasRenderingContext2D | null,
       key: '',
       at: 0,
@@ -626,6 +641,27 @@ export function GlassLayer({
       timer: 0,
       /** The glass this one melted into when the picture was taken (COHESION): left out of it. */
       near: undefined as Element[] | undefined,
+    }
+    const ensurePage = (): CanvasRenderingContext2D | null => {
+      if (!clear) return null
+      if (!page.canvas) {
+        page.canvas = document.createElement('canvas')
+        page.canvas.width = 0
+        page.canvas.height = 0
+      }
+      if (!page.ctx) page.ctx = page.canvas.getContext('2d')
+      return page.ctx
+    }
+    const releasePage = () => {
+      clearTimeout(page.timer)
+      page.timer = 0
+      if (page.canvas) {
+        page.canvas.width = 0
+        page.canvas.height = 0
+      }
+      page.stale = true
+      page.size = ''
+      page.read = ''
     }
     const press: Spring = { x: 0, v: 0 }
     const growX: Spring = { x: 0, v: 0 }
@@ -977,19 +1013,21 @@ export function GlassLayer({
           shadowOffset: 22 * lerp(0.5, 1, pc) * Math.max(0, o?.shadowOffset ?? 1),
           shadowFlush: o?.shadowFlush,
           strength,
-          tune: o && {
-            rim: o.rim,
-            rimWidth: o.rimWidth,
-            fresnel: o.fresnel,
-            inner: o.inner,
-            reflection: o.reflection,
-            caustic: o.caustic,
-            mirror: o.mirror,
-            bendCurve: o.bendCurve,
-            bendDepth: o.bendDepth,
-            saturation: o.saturation,
-            frostEdge: o.frostEdge,
-          },
+          tune: o
+            ? {
+                rim: o.rim,
+                rimWidth: o.rimWidth,
+                fresnel: o.fresnel,
+                inner: o.inner,
+                reflection: o.reflection,
+                caustic: o.caustic,
+                mirror: o.mirror ?? 0,
+                bendCurve: o.bendCurve,
+                bendDepth: o.bendDepth,
+                saturation: o.saturation,
+                frostEdge: o.frostEdge,
+              }
+            : { mirror: 0 },
           color: mixRgb(color[0], color[1], colorT),
           border: border ? mixRgb(border[0], border[1], colorT) : undefined,
           borderAlpha: clear ? borderAlpha : undefined,
@@ -999,8 +1037,8 @@ export function GlassLayer({
           edgeClear: 0.2,
           cursorLight: o?.cursorLight ?? true,
           pointerLight: true,
-          // What the rim of clear glass mirrors: the page around it. Tinted glass mirrors nothing.
-          reflection: !clear ? undefined : {
+          // What the rim of clear glass mirrors: opt-in via optics.mirror > 0 (defaults to 0 to skip 3x mipmapped uAround VRAM & drawAround stalls).
+          reflection: !clear || (o?.mirror ?? 0) <= 1e-3 ? undefined : {
             height: sh,
             live,
             paint: (around, reach) => {
@@ -1028,7 +1066,7 @@ export function GlassLayer({
                   const target = back.canvas
                   const key = `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}:${Math.round(scrollX)}:${Math.round(scrollY)}`
                   const now = performance.now()
-                  if (!page.ctx) page.ctx = page.canvas.getContext('2d')
+                  const pageCtx = ensurePage()
                   const region = { left: lx - padX, top: ly - padTop, right: lx + w + padX, bottom: ly + h + padBottom }
                   // How far the glass has gone over the page since the picture was taken.
                   const dx = lx - page.lx + scrollX - page.sx
@@ -1083,10 +1121,10 @@ export function GlassLayer({
                   // when the colour of the page itself has changed: a theme.)
                   const aged = now - page.at > (live ? 12 : 120)
                   const carried = rides && byScroll
-                  const again = !!page.ctx && (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)))
+                  const again = !!pageCtx && (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)))
                   clearTimeout(page.timer)
                   page.timer = 0
-                  if (page.ctx && again) {
+                  if (pageCtx && page.canvas && again) {
                     page.stale = false
                     page.key = key
                     page.at = now
@@ -1111,12 +1149,11 @@ export function GlassLayer({
                       page.canvas.width = target.width + 2 * ex
                       page.canvas.height = target.height + 2 * ey
                     }
-                    const pc2 = page.ctx
-                    pc2.setTransform(1, 0, 0, 1, 0, 0)
-                    pc2.clearRect(0, 0, page.canvas.width, page.canvas.height)
-                    pc2.setTransform(at.a, at.b, at.c, at.d, at.e + ex, at.f + ey)
+                    pageCtx.setTransform(1, 0, 0, 1, 0, 0)
+                    pageCtx.clearRect(0, 0, page.canvas.width, page.canvas.height)
+                    pageCtx.setTransform(at.a, at.b, at.c, at.d, at.e + ex, at.f + ey)
                     const found = { pinned: [] as Element[], touched: false, loose: false }
-                    drawDom(pc2, root, {
+                    drawDom(pageCtx, root, {
                       origin: { left: lx, top: ly },
                       region: reach,
                       // (What is pinned to the viewport is pictured where the glass itself is, not in the room around it.)
@@ -1146,7 +1183,7 @@ export function GlassLayer({
                   const kept = holds && !again
                   const ox = kept ? -Math.round(page.ex + page.a * dx + page.e - at.e) : -page.ex
                   const oy = kept ? -Math.round(page.ey + page.d * dy + page.f - at.f) : -page.ey
-                  back.drawImage(page.canvas, ox, oy)
+                  if (page.canvas && page.canvas.width > 0 && page.canvas.height > 0) back.drawImage(page.canvas, ox, oy)
                   back.restore()
                   // Away from where the picture was taken, or asked to draw again with one that has
                   // aged: once the glass has been still for a moment it takes a picture of its own,
@@ -1259,8 +1296,16 @@ export function GlassLayer({
     target.addEventListener('pointerenter', onEnter)
     target.addEventListener('pointerleave', onLeave)
     const io = new IntersectionObserver(([entry]) => {
-      view.visible = entry.isIntersecting
-      dirty()
+      const nextVisible = entry.isIntersecting
+      view.visible = nextVisible
+      if (!nextVisible) {
+        releasePage()
+        engine.release?.(view)
+        view.dirty = true
+        if (view.button) engine.wake()
+      } else {
+        dirty()
+      }
     })
     io.observe(host)
     const ro = new ResizeObserver(dirty)
@@ -1282,7 +1327,9 @@ export function GlassLayer({
     // scrolls under the glass is read as the page behind still glass is, and one that scrolls
     // elsewhere on the page is nothing to the glass: it draws nothing. (What the rim mirrors of a
     // box that scrolls beside it is the engine's to take again: see `around` on GlassView.)
+    let scrollDeferTimer = 0
     const onScroll = (e: Event) => {
+      if (!view.visible) return
       const box = e.target instanceof Element ? e.target : null
       if (!box) page.scrolled = true
       else if (box.contains(host)) page.stale = true
@@ -1291,21 +1338,55 @@ export function GlassLayer({
         const b = canvas.getBoundingClientRect()
         if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return
       }
+      const transitionUntil = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil ?? 0
+      const nowMs = transitionUntil > 1e11 ? Date.now() : performance.now()
+      if (nowMs < transitionUntil) {
+        if (!scrollDeferTimer) {
+          const runDeferredScroll = () => {
+            scrollDeferTimer = 0
+            if (!view.visible) return
+            const until = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil ?? 0
+            const cur = until > 1e11 ? Date.now() : performance.now()
+            if (cur < until) {
+              scrollDeferTimer = window.setTimeout(runDeferredScroll, Math.max(16, Math.ceil(until - cur) + 16))
+              return
+            }
+            page.stale = true
+            view.repaint = true
+            engine.wake()
+          }
+          scrollDeferTimer = window.setTimeout(runDeferredScroll, Math.max(16, Math.ceil(transitionUntil - nowMs) + 16))
+        }
+        return
+      }
       view.repaint = true
       engine.wake()
     }
-    if (clear) addEventListener('scroll', onScroll, { passive: true, capture: true })
+    const onMemoryTrim = () => {
+      releasePage()
+      view.dirty = true
+    }
+    if (clear) {
+      addEventListener('scroll', onScroll, { passive: true, capture: true })
+      window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    }
     engine.add(view)
 
     return () => {
       engine.remove(view)
-      clearTimeout(page.timer)
+      clearTimeout(scrollDeferTimer)
+      releasePage()
+      page.canvas = null
+      page.ctx = null
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+      canvas.width = 0
+      canvas.height = 0
       io.disconnect()
       ro.disconnect()
       host.removeEventListener('glass-measure', dirty)
       mo.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
+      window.removeEventListener('prisme-memory-trim', onMemoryTrim)
       target.removeEventListener('pointerdown', onDown)
       target.removeEventListener('pointerup', onUp)
       target.removeEventListener('pointercancel', onUp)
@@ -1321,7 +1402,9 @@ export function GlassLayer({
       nodRef.current = null
       unlit()
     }
-  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull])
+  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, off, swell, pull])
+
+  if (off) return null
 
   return (
     <>

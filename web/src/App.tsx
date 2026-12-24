@@ -1,5 +1,8 @@
 import {
+  Component,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -8,6 +11,8 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ErrorInfo,
+  type ReactNode,
 } from 'react'
 import {
   ChevronDown,
@@ -109,12 +114,25 @@ import type {
   VpnSettings,
   VpnStatus,
 } from '@/lib/types'
-import { CompanionChatView } from '@/views/CompanionChatView'
-import { NetworkView } from '@/views/NetworkView'
+import type { CompanionChatView as CompanionChatViewType } from '@/views/CompanionChatView'
 import { OverviewView, useLiveTrafficFeed } from '@/views/OverviewView'
-import { ProfilesBypassView } from '@/views/ProfilesBypassView'
-import { ProxiesView } from '@/views/ProxiesView'
-import { SettingsView, type SettingsCategory } from '@/views/SettingsView'
+import type { SettingsCategory } from '@/views/SettingsView'
+
+const CompanionChatView = lazy(() =>
+  import('@/views/CompanionChatView').then((m) => ({ default: m.CompanionChatView }))
+)
+const NetworkView = lazy(() =>
+  import('@/views/NetworkView').then((m) => ({ default: m.NetworkView }))
+)
+const ProfilesBypassView = lazy(() =>
+  import('@/views/ProfilesBypassView').then((m) => ({ default: m.ProfilesBypassView }))
+)
+const ProxiesView = lazy(() =>
+  import('@/views/ProxiesView').then((m) => ({ default: m.ProxiesView }))
+)
+const SettingsView = lazy(() =>
+  import('@/views/SettingsView').then((m) => ({ default: m.SettingsView }))
+)
 
 const PINNED_NODES_KEY = 'prisme-pinned-nodes-v1'
 
@@ -140,7 +158,7 @@ const COMPANION_NAV_ITEM: (typeof BASE_NAV_ITEMS)[number] = {
   icon: Sparkles,
 }
 
-type CompanionChatHostProps = Omit<ComponentProps<typeof CompanionChatView>, 'traffic'> & {
+type CompanionChatHostProps = Omit<ComponentProps<typeof CompanionChatViewType>, 'traffic'> & {
   hasPackVisual: boolean
 }
 
@@ -192,9 +210,64 @@ function prefersReducedMotion(): boolean {
   )
 }
 
+interface TabErrorBoundaryProps {
+  resetKey: string
+  retryLabel: string
+  fallbackLabel: string
+  children: ReactNode
+}
+
+interface TabErrorBoundaryState {
+  hasError: boolean
+}
+
+class TabErrorBoundary extends Component<TabErrorBoundaryProps, TabErrorBoundaryState> {
+  state: TabErrorBoundaryState = { hasError: false }
+
+  static getDerivedStateFromError(): TabErrorBoundaryState {
+    return { hasError: true }
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Isolated per-tab recovery boundary; prevents a single lazy-chunk failure from crashing the shell.
+  }
+
+  componentDidUpdate(prevProps: TabErrorBoundaryProps): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false })
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          data-tab-error-boundary=""
+          className="bento-panel mx-auto my-6 flex max-w-md flex-col items-center gap-3 rounded-[var(--r-panel)] p-6 text-center"
+        >
+          <p className="text-sm font-medium text-[var(--prisme-ink)]">
+            {this.props.fallbackLabel}
+          </p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false })}
+            className="crystal-glass-btn lg-press inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-full px-5 text-xs font-semibold text-[var(--prisme-ink)]"
+          >
+            {this.props.retryLabel}
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
 export function App() {
   const { t, locale, langPref, setLangPref } = useI18n()
   const [activeTab, setActiveTab] = useState<NavTab>('overview')
+  const [tabSettled, setTabSettled] = useState(true)
+  const tabSettleTimerRef = useRef<number | null>(null)
   const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0)
   const [pageAnimating, setPageAnimating] = useState(false)
   const [overviewEditing, setOverviewEditing] = useState(false)
@@ -270,6 +343,10 @@ export function App() {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('visibilitychange', onVisChange)
       mq?.removeEventListener('change', onMqChange)
+      if (tabSettleTimerRef.current !== null) {
+        window.clearTimeout(tabSettleTimerRef.current)
+        tabSettleTimerRef.current = null
+      }
       delete window.__prismeMemoryTrim
     }
   }, [])
@@ -336,6 +413,7 @@ export function App() {
   const appsLoadedRef = useRef(false)
   const appsLoadingRef = useRef(false)
   const appsRetryPendingRef = useRef(false)
+  const appsLoadEpochRef = useRef(0)
   const [bypassPackages, setBypassPackages] = useState<string[]>([])
   const [bypassDirty, setBypassDirty] = useState(false)
 
@@ -458,6 +536,46 @@ export function App() {
   const navItemsRef = useRef(navItems)
   navItemsRef.current = navItems
 
+  // Release inactive heavy caches on backgrounding / trim, and evict inactive visitedTabs ONLY under true OS memory pressure (excluding TRIM_MEMORY_UI_HIDDEN = 20)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMemoryTrim = (event: Event) => {
+      const detail = (event as CustomEvent<{ level?: number }>).detail
+      const level = typeof detail?.level === 'number' ? detail.level : 0
+      const currentTab = activeTabRef.current
+      if (currentTab !== 'profiles' && (level === 0 || level >= 15)) {
+        appsLoadEpochRef.current += 1
+        appsLoadedRef.current = false
+        appsCountRef.current = 0
+        setApps((prev) => (prev.length > 0 ? [] : prev))
+      }
+      if (currentTab !== 'companion' && (level === 0 || level >= 15)) {
+        setAiRecentLogs((prev) => (prev.length > 0 ? [] : prev))
+      }
+      if (level === 15 || level >= 40) {
+        setVisitedTabs((prev) => {
+          const next = {
+            proxies: currentTab === 'proxies',
+            profiles: currentTab === 'profiles',
+            settings: currentTab === 'settings',
+            companion: currentTab === 'companion',
+          }
+          if (
+            prev.proxies === next.proxies &&
+            prev.profiles === next.profiles &&
+            prev.settings === next.settings &&
+            prev.companion === next.companion
+          ) {
+            return prev
+          }
+          return next
+        })
+      }
+    }
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    return () => window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+  }, [])
+
   const navigateToTab = useCallback(
     (
       requestedTab: NavTab,
@@ -547,6 +665,23 @@ export function App() {
       if (currentTab === 'overview' && overviewEditingRef.current) {
         setOverviewEditing(false)
       }
+      if (tabSettleTimerRef.current !== null) {
+        window.clearTimeout(tabSettleTimerRef.current)
+        tabSettleTimerRef.current = null
+      }
+      if (!prefsRef.current.reducedEffects && !prefersReducedMotion()) {
+        if (typeof window !== 'undefined') {
+          ;(window as unknown as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil =
+            Date.now() + 300
+        }
+        setTabSettled(false)
+        tabSettleTimerRef.current = window.setTimeout(() => {
+          tabSettleTimerRef.current = null
+          setTabSettled(true)
+        }, 280)
+      } else {
+        setTabSettled(true)
+      }
       setNavDirection(dir)
       setPageAnimating(dir !== 0 && !prefersReducedMotion())
       activeTabRef.current = nextTab
@@ -565,6 +700,7 @@ export function App() {
       activeTab === 'companion' || activeTab === 'network'
         ? 0
         : (tabScrollRef.current[activeTab] ?? 0)
+    if (Math.abs(window.scrollY - targetY) < 1) return
     window.__prismeProgrammaticScrollAt = Date.now()
     window.scrollTo({ top: targetY, behavior: 'auto' })
   }, [activeTab])
@@ -572,7 +708,7 @@ export function App() {
   // Safety fallback to guarantee page-enter animation class is cleared even if animationend does not fire
   useEffect(() => {
     if (!pageAnimating) return
-    const timer = window.setTimeout(() => setPageAnimating(false), 500)
+    const timer = window.setTimeout(() => setPageAnimating(false), 340)
     return () => window.clearTimeout(timer)
   }, [pageAnimating, activeTab])
 
@@ -610,6 +746,11 @@ export function App() {
     if (!vpnSettings.aiEnabled) {
       setVisitedTabs((prev) => (prev.companion ? { ...prev, companion: false } : prev))
       if (activeTab === 'companion') {
+        if (tabSettleTimerRef.current !== null) {
+          window.clearTimeout(tabSettleTimerRef.current)
+          tabSettleTimerRef.current = null
+        }
+        setTabSettled(true)
         setNavDirection(-1)
         setPageAnimating(false)
         activeTabRef.current = 'overview'
@@ -932,10 +1073,15 @@ export function App() {
     appsRetryPendingRef.current = false
     appsLoadingRef.current = true
     appsLoadedRef.current = true
+    const loadEpoch = appsLoadEpochRef.current
     setAppsLoading(true)
     void concordRpc
       .listInstalledApps()
       .then((list) => {
+        if (loadEpoch !== appsLoadEpochRef.current || activeTabRef.current !== 'profiles') {
+          appsLoadedRef.current = false
+          return
+        }
         appsCountRef.current = list.length
         setApps(list)
         if (list.length === 0) {
@@ -1180,7 +1326,7 @@ export function App() {
   )
 
   // Poll core stats & async process memory while Overview, Settings, or Network (for Tailscale goBytes) is active
-  // Defer initial tab-entry fetch by 200ms (FlClash whenNothingAnimates pattern) so renders never collide with transitions.
+  // Defer initial tab-entry fetch by 380ms so renders never collide with the 280ms nav glide.
   useEffect(() => {
     if (activeTab !== 'overview' && activeTab !== 'settings' && activeTab !== 'network') return
     if (activeTab === 'network' && !prefs.labEnabled) return
@@ -1201,7 +1347,7 @@ export function App() {
         void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
       }
     }
-    const kickoff = window.setTimeout(pull, 200)
+    const kickoff = window.setTimeout(pull, 380)
     const timer = window.setInterval(pull, 6000)
     return () => {
       window.clearTimeout(kickoff)
@@ -3019,6 +3165,7 @@ export function App() {
                 ariaLabel={t('a11y.selectLanguage')}
                 align="end"
                 minWidth={116}
+                glassLive={!prefs.reducedEffects && !appHidden}
                 initialActiveIndex={langInitialActiveIndex}
                 options={langOptions}
                 value={langPref}
@@ -3079,7 +3226,7 @@ export function App() {
                   aria-hidden="true"
                   data-rail-nav-indicator=""
                   data-active-index={activeNavIdx}
-                  className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px]"
+                  className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px] duration-[280ms] ease-[var(--ease-glass-spring)] motion-reduce:transition-none"
                   style={
                     {
                       height: `calc(100% / ${navItems.length})`,
@@ -3088,7 +3235,7 @@ export function App() {
                     } as React.CSSProperties
                   }
                 >
-                  <div className="h-full w-full rounded-[18px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
+                  <div className="h-full w-full rounded-[16px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
                 </div>
               )}
 
@@ -3105,7 +3252,7 @@ export function App() {
                     data-nav-tab={item.id}
                     onClick={() => navigateToTab(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`relative z-10 flex h-[58px] w-full cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[18px] px-0.5 text-center text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:text-left lg:text-sm ${
+                    className={`relative z-10 flex h-[60px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-1 text-center text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out [[data-glass-moving]_&]:transition-none active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:py-0 lg:text-left lg:text-sm ${
                       active
                         ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                         : 'text-[var(--prisme-ink-muted)]'
@@ -3115,22 +3262,22 @@ export function App() {
                       <span
                         aria-hidden="true"
                         data-glass-highlight=""
-                        className="prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[16px] border border-[color-mix(in_srgb,var(--prisme-accent)_32%,transparent)] bg-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_6px_-2px_rgba(24,20,16,0.08)] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0 dark:bg-[#242B3A] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_2px_8px_-2px_rgba(0,0,0,0.35)]"
+                        className="crystal-nav-highlight prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[16px] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0"
                       />
                     )}
-                    {/* Uniform fixed icon slot guarantees 0px baseline/alignment shift with centered Companion jewel */}
-                    <span className="relative z-20 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center lg:size-6">
+                    {/* Uniform fixed 28px icon slot encloses the Companion jewel cleanly with 0px baseline shift */}
+                    <span className="relative z-20 inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center lg:size-7">
                       {isCompanionItem ? (
                         <span
                           data-companion-jewel="rail"
                           data-companion-active={active ? 'true' : 'false'}
                         >
-                          <Icon className="size-[17px] shrink-0 lg:size-4" />
+                          <Icon className="size-[16px] shrink-0 lg:size-4" />
                         </span>
                       ) : (
                         <Icon
-                          className={`size-[18px] shrink-0 transition-transform duration-[360ms] ease-[var(--ease-glass-spring)] lg:size-4 ${
-                            active ? '-translate-y-[1px] scale-[1.06]' : ''
+                          className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none lg:size-4 ${
+                            active ? '-translate-y-[0.5px] scale-[1.06]' : ''
                           }`}
                         />
                       )}
@@ -3177,6 +3324,7 @@ export function App() {
           >
             <OverviewView
               isActive={activeTab === 'overview'}
+              tabSettled={tabSettled}
               appHidden={appHidden}
               suspendLive2d={isCompanionChatActive}
               activeChainLabel={activeChainLabel}
@@ -3238,36 +3386,45 @@ export function App() {
                 isCompanionChatActive ? `overflow-x-clip ${pageEnterClass ?? ''}` : 'hidden'
               }
             >
-              <CompanionTabHost
-                hasPackVisual={hasActivePackVisual}
-                isActive={isCompanionChatActive}
-                appHidden={appHidden}
-                activePack={activePack}
-                vpnState={vpn.state}
-                vpnSettings={vpnSettings}
-                accentHex={accentHex}
-                isDark={isDark}
-                isNative={concordRpc.isNative}
-                reducedEffects={prefs.reducedEffects}
-                mode={general.mode}
-                selectableGroupNow={primaryProxyView.selectableGroup?.now ?? ''}
-                activeNodeName={activeNodeName}
-                activeDelayMs={activeDelayMs}
-                favoriteNodes={favoriteNodes}
-                fastestAltNode={fastestAltNode}
-                bottomNavVisible={showMobileBottomNav}
-                buildSnapshot={buildCompanionSnapshot}
-                buildLocalContext={buildLocalCompanionContext}
-                onNavigateTab={handleNavigateFromCompanion}
-                onBack={handleCompanionBack}
-                onOpenAiSettings={handleOpenGeneralSettings}
-                onOpenStudio={handleOpenAppearance}
-                onToggleVpn={handleToggleVpn}
-                onQuickProbe={handleQuickProbeAction}
-                onReleaseMemory={handleReleaseMemorySafe}
-                onSwitchNode={handleSwitchNode}
-                onExecuteAction={handleExecuteAiAction}
-              />
+              <TabErrorBoundary
+                resetKey={activeTab}
+                fallbackLabel={t('status.error')}
+                retryLabel={t('settings.core.refreshMem')}
+              >
+                <Suspense fallback={<div className="min-h-[240px]" />}>
+                  <CompanionTabHost
+                    hasPackVisual={hasActivePackVisual}
+                    isActive={isCompanionChatActive}
+                    tabSettled={tabSettled}
+                    appHidden={appHidden}
+                    activePack={activePack}
+                    vpnState={vpn.state}
+                    vpnSettings={vpnSettings}
+                    accentHex={accentHex}
+                    isDark={isDark}
+                    isNative={concordRpc.isNative}
+                    reducedEffects={prefs.reducedEffects}
+                    mode={general.mode}
+                    selectableGroupNow={primaryProxyView.selectableGroup?.now ?? ''}
+                    activeNodeName={activeNodeName}
+                    activeDelayMs={activeDelayMs}
+                    favoriteNodes={favoriteNodes}
+                    fastestAltNode={fastestAltNode}
+                    bottomNavVisible={showMobileBottomNav}
+                    buildSnapshot={buildCompanionSnapshot}
+                    buildLocalContext={buildLocalCompanionContext}
+                    onNavigateTab={handleNavigateFromCompanion}
+                    onBack={handleCompanionBack}
+                    onOpenAiSettings={handleOpenGeneralSettings}
+                    onOpenStudio={handleOpenAppearance}
+                    onToggleVpn={handleToggleVpn}
+                    onQuickProbe={handleQuickProbeAction}
+                    onReleaseMemory={handleReleaseMemorySafe}
+                    onSwitchNode={handleSwitchNode}
+                    onExecuteAction={handleExecuteAiAction}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
             </div>
           )}
 
@@ -3281,27 +3438,36 @@ export function App() {
               onAnimationEnd={handleTabAnimationEnd}
               className={activeTab === 'proxies' ? pageEnterClass : 'hidden'}
             >
-              <ProxiesView
-                isActive={activeTab === 'proxies'}
-                appHidden={appHidden}
-                reducedEffects={prefs.reducedEffects}
-                batchProgress={batchProgress}
-                onOpenProfiles={handleOpenProfiles}
-                mode={general.mode}
-                activeProfileId={activeProfileId}
-                proxyGroups={proxyGroups}
-                delays={delays}
-                pinnedNodes={pinnedNodes}
-                accentHex={accentHex}
-                batchTesting={batchTesting}
-                unifiedDelay={general.unifiedDelay ?? vpnSettings.unifiedDelay}
-                onSelectProxy={handleSelectProxySafe}
-                onTestSingle={handleTestSingle}
-                onTestGroup={handleTestGroupSafe}
-                onCancelTestGroup={handleCancelTestGroup}
-                onTogglePin={handleTogglePin}
-                onChangeMode={handleChangeModeSafe}
-              />
+              <TabErrorBoundary
+                resetKey={activeTab}
+                fallbackLabel={t('status.error')}
+                retryLabel={t('settings.core.refreshMem')}
+              >
+                <Suspense fallback={<div className="min-h-[240px]" />}>
+                  <ProxiesView
+                    isActive={activeTab === 'proxies'}
+                    tabSettled={tabSettled}
+                    appHidden={appHidden}
+                    reducedEffects={prefs.reducedEffects}
+                    batchProgress={batchProgress}
+                    onOpenProfiles={handleOpenProfiles}
+                    mode={general.mode}
+                    activeProfileId={activeProfileId}
+                    proxyGroups={proxyGroups}
+                    delays={delays}
+                    pinnedNodes={pinnedNodes}
+                    accentHex={accentHex}
+                    batchTesting={batchTesting}
+                    unifiedDelay={general.unifiedDelay ?? vpnSettings.unifiedDelay}
+                    onSelectProxy={handleSelectProxySafe}
+                    onTestSingle={handleTestSingle}
+                    onTestGroup={handleTestGroupSafe}
+                    onCancelTestGroup={handleCancelTestGroup}
+                    onTogglePin={handleTogglePin}
+                    onChangeMode={handleChangeModeSafe}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
             </div>
           )}
 
@@ -3314,34 +3480,43 @@ export function App() {
               onAnimationEnd={handleTabAnimationEnd}
               className={activeTab === 'profiles' ? pageEnterClass : 'hidden'}
             >
-              <ProfilesBypassView
-                isActive={activeTab === 'profiles'}
-                appHidden={appHidden}
-                reducedEffects={prefs.reducedEffects}
-                profiles={profiles}
-                activeProfileId={activeProfileId}
-                warnings={warnings}
-                apps={apps}
-                appsLoading={appsLoading}
-                bypassPackages={bypassPackages}
-                bypassMode={vpnSettings.bypassMode}
-                vpnState={vpn.state}
-                bypassDirty={bypassDirty}
-                isNative={concordRpc.isNative}
-                accentHex={accentHex}
-                onImportUrl={handleImportUrl}
-                onImportYaml={handleImportYaml}
-                onPickNativeFile={handlePickNativeProfile}
-                onSelectProfile={handleSelectProfile}
-                onRefreshProfile={handleRefreshProfile}
-                onRefreshAllProfiles={handleRefreshAllProfiles}
-                onDeleteProfile={handleDeleteProfile}
-                onToggleBypass={handleToggleBypass}
-                onClearBypass={handleClearBypass}
-                onSetBypassPackagesBulk={handleSetBypassPackagesBulk}
-                onChangeBypassMode={handleChangeBypassMode}
-                onRestartVpn={handleRestartVpnSafe}
-              />
+              <TabErrorBoundary
+                resetKey={activeTab}
+                fallbackLabel={t('status.error')}
+                retryLabel={t('settings.core.refreshMem')}
+              >
+                <Suspense fallback={<div className="min-h-[240px]" />}>
+                  <ProfilesBypassView
+                    isActive={activeTab === 'profiles'}
+                    tabSettled={tabSettled}
+                    appHidden={appHidden}
+                    reducedEffects={prefs.reducedEffects}
+                    profiles={profiles}
+                    activeProfileId={activeProfileId}
+                    warnings={warnings}
+                    apps={apps}
+                    appsLoading={appsLoading}
+                    bypassPackages={bypassPackages}
+                    bypassMode={vpnSettings.bypassMode}
+                    vpnState={vpn.state}
+                    bypassDirty={bypassDirty}
+                    isNative={concordRpc.isNative}
+                    accentHex={accentHex}
+                    onImportUrl={handleImportUrl}
+                    onImportYaml={handleImportYaml}
+                    onPickNativeFile={handlePickNativeProfile}
+                    onSelectProfile={handleSelectProfile}
+                    onRefreshProfile={handleRefreshProfile}
+                    onRefreshAllProfiles={handleRefreshAllProfiles}
+                    onDeleteProfile={handleDeleteProfile}
+                    onToggleBypass={handleToggleBypass}
+                    onClearBypass={handleClearBypass}
+                    onSetBypassPackagesBulk={handleSetBypassPackagesBulk}
+                    onChangeBypassMode={handleChangeBypassMode}
+                    onRestartVpn={handleRestartVpnSafe}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
             </div>
           )}
 
@@ -3354,36 +3529,45 @@ export function App() {
               onAnimationEnd={handleTabAnimationEnd}
               className={pageEnterClass}
             >
-              <NetworkView
-                isActive={activeTab === 'network' && prefs.labEnabled}
-                appHidden={appHidden}
-                reducedEffects={prefs.reducedEffects}
-                initialSubTabSignal={labSubTabSignal}
-                onBackToSettings={handleBackToSettings}
-                connections={EMPTY_CONNECTIONS}
-                rulesCount={effectiveRulesCount}
-                onRulesCountChange={setRulesCount}
-                modules={modules}
-                composeReport={composeReport}
-                vpnState={vpn.state}
-                vpnSettings={vpnSettings}
-                stats={stats}
-                proxyGroups={proxyGroups}
-                bypassDirty={bypassDirty}
-                accentHex={accentHex}
-                isNative={concordRpc.isNative}
-                onUpdateVpnSettings={handleUpdateVpnSettings}
-                onRefreshVpnSettings={handleRefreshVpnSettings}
-                onRefreshStats={handleRefreshStats}
-                onRestartVpn={handleRestartVpnSafe}
-                onCloseConnection={handleCloseConnection}
-                onCloseAllConnections={handleCloseAllConnections}
-                onRefreshModules={handleRefreshModules}
-                onSyncRemoteModules={handleSyncRemoteModules}
-                onApplyCompose={handleApplyCompose}
-                onExportMitmCert={handleExportMitmCert}
-                onOpenCertSettings={handleOpenCertSettings}
-              />
+              <TabErrorBoundary
+                resetKey={activeTab}
+                fallbackLabel={t('status.error')}
+                retryLabel={t('settings.core.refreshMem')}
+              >
+                <Suspense fallback={<div className="min-h-[240px]" />}>
+                  <NetworkView
+                    isActive={activeTab === 'network' && prefs.labEnabled}
+                    tabSettled={tabSettled}
+                    appHidden={appHidden}
+                    reducedEffects={prefs.reducedEffects}
+                    initialSubTabSignal={labSubTabSignal}
+                    onBackToSettings={handleBackToSettings}
+                    connections={EMPTY_CONNECTIONS}
+                    rulesCount={effectiveRulesCount}
+                    onRulesCountChange={setRulesCount}
+                    modules={modules}
+                    composeReport={composeReport}
+                    vpnState={vpn.state}
+                    vpnSettings={vpnSettings}
+                    stats={stats}
+                    proxyGroups={proxyGroups}
+                    bypassDirty={bypassDirty}
+                    accentHex={accentHex}
+                    isNative={concordRpc.isNative}
+                    onUpdateVpnSettings={handleUpdateVpnSettings}
+                    onRefreshVpnSettings={handleRefreshVpnSettings}
+                    onRefreshStats={handleRefreshStats}
+                    onRestartVpn={handleRestartVpnSafe}
+                    onCloseConnection={handleCloseConnection}
+                    onCloseAllConnections={handleCloseAllConnections}
+                    onRefreshModules={handleRefreshModules}
+                    onSyncRemoteModules={handleSyncRemoteModules}
+                    onApplyCompose={handleApplyCompose}
+                    onExportMitmCert={handleExportMitmCert}
+                    onOpenCertSettings={handleOpenCertSettings}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
             </div>
           )}
 
@@ -3396,50 +3580,59 @@ export function App() {
               onAnimationEnd={handleTabAnimationEnd}
               className={activeTab === 'settings' ? pageEnterClass : 'hidden'}
             >
-              <SettingsView
-                isActive={activeTab === 'settings'}
-                appHidden={appHidden}
-                vpnState={vpn.state}
-                bypassDirty={bypassDirty}
-                initialCategory={settingsNavSignal.category}
-                categorySignal={settingsNavSignal}
-                coreResetKey={coreResetKey}
-                prefs={prefs}
-                vpnSettings={vpnSettings}
-                processMem={processMem}
-                isDark={isDark}
-                accentHex={accentHex}
-                packs={packs}
-                activePackId={activePackId}
-                bypassCount={bypassPackages.length}
-                isNative={concordRpc.isNative}
-                savedAt={settingsSavedAt}
-                labCardFocusSeq={labCardFocusSeq}
-                onOpenLab={handleOpenLab}
-                onUpdatePrefs={updatePrefs}
-                onUpdateVpnSettings={handleUpdateVpnSettings}
-                onRefreshVpnSettings={handleRefreshVpnSettings}
-                onOpenAiChat={handleOpenAiChat}
-                onOpenProfiles={handleOpenProfiles}
-                onRestartVpn={handleRestartVpn}
-                onResetAppearance={handleResetAppearance}
-                onBuildDiagnosticsSummary={handleBuildDiagnosticsSummary}
-                onClearDnsCache={handleClearDnsCache}
-                onFlushFakeIp={handleFlushFakeIp}
-                onUpdateGeoDb={handleUpdateGeoDb}
-                onSetPressure={handleSetPressure}
-                onReleaseMemory={handleReleaseMemory}
-                onRefreshMemory={handleRefreshMemory}
-                onExportPreferences={handleExportPreferences}
-                onImportPreferences={handleImportPreferences}
-                onPickNativePreferencesJson={
-                  concordRpc.isNative ? handlePickNativePreferencesJson : undefined
-                }
-                onImportPackZipFile={handleImportPackZipFile}
-                onPickNativePackZip={handlePickNativePackZip}
-                onActivatePack={handleActivatePack}
-                onDeletePack={handleDeletePack}
-              />
+              <TabErrorBoundary
+                resetKey={activeTab}
+                fallbackLabel={t('status.error')}
+                retryLabel={t('settings.core.refreshMem')}
+              >
+                <Suspense fallback={<div className="min-h-[240px]" />}>
+                  <SettingsView
+                    isActive={activeTab === 'settings'}
+                    tabSettled={tabSettled}
+                    appHidden={appHidden}
+                    vpnState={vpn.state}
+                    bypassDirty={bypassDirty}
+                    initialCategory={settingsNavSignal.category}
+                    categorySignal={settingsNavSignal}
+                    coreResetKey={coreResetKey}
+                    prefs={prefs}
+                    vpnSettings={vpnSettings}
+                    processMem={processMem}
+                    isDark={isDark}
+                    accentHex={accentHex}
+                    packs={packs}
+                    activePackId={activePackId}
+                    bypassCount={bypassPackages.length}
+                    isNative={concordRpc.isNative}
+                    savedAt={settingsSavedAt}
+                    labCardFocusSeq={labCardFocusSeq}
+                    onOpenLab={handleOpenLab}
+                    onUpdatePrefs={updatePrefs}
+                    onUpdateVpnSettings={handleUpdateVpnSettings}
+                    onRefreshVpnSettings={handleRefreshVpnSettings}
+                    onOpenAiChat={handleOpenAiChat}
+                    onOpenProfiles={handleOpenProfiles}
+                    onRestartVpn={handleRestartVpn}
+                    onResetAppearance={handleResetAppearance}
+                    onBuildDiagnosticsSummary={handleBuildDiagnosticsSummary}
+                    onClearDnsCache={handleClearDnsCache}
+                    onFlushFakeIp={handleFlushFakeIp}
+                    onUpdateGeoDb={handleUpdateGeoDb}
+                    onSetPressure={handleSetPressure}
+                    onReleaseMemory={handleReleaseMemory}
+                    onRefreshMemory={handleRefreshMemory}
+                    onExportPreferences={handleExportPreferences}
+                    onImportPreferences={handleImportPreferences}
+                    onPickNativePreferencesJson={
+                      concordRpc.isNative ? handlePickNativePreferencesJson : undefined
+                    }
+                    onImportPackZipFile={handleImportPackZipFile}
+                    onPickNativePackZip={handlePickNativePackZip}
+                    onActivatePack={handleActivatePack}
+                    onDeletePack={handleDeletePack}
+                  />
+                </Suspense>
+              </TabErrorBoundary>
             </div>
           )}
         </main>
@@ -3477,7 +3670,7 @@ export function App() {
                 aria-hidden="true"
                 data-mobile-nav-indicator=""
                 data-active-index={activeNavIdx}
-                className="prisme-nav-indicator pointer-events-none absolute inset-y-0 left-0 z-0 p-[2px]"
+                className="prisme-nav-indicator pointer-events-none absolute inset-y-0 left-0 z-0 p-[2px] duration-[280ms] ease-[var(--ease-glass-spring)] motion-reduce:transition-none"
                 style={
                   {
                     width: `calc(100% / ${navItems.length})`,
@@ -3486,7 +3679,7 @@ export function App() {
                   } as React.CSSProperties
                 }
               >
-                <div className="h-full w-full rounded-[22px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
+                <div className="h-full w-full rounded-[20px] border border-[color-mix(in_srgb,var(--prisme-accent)_26%,transparent)] bg-[var(--prisme-accent-soft)] shadow-[inset_0_1px_0_rgba(255,255,255,0.45)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]" />
               </div>
             )}
 
@@ -3503,7 +3696,7 @@ export function App() {
                   data-mobile-nav-tab={item.id}
                   onClick={() => navigateToTab(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`relative z-10 flex min-h-[48px] min-w-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-[22px] px-0 text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out active:scale-[0.97] sm:text-[11px] ${
+                  className={`relative z-10 flex h-[56px] min-w-0 cursor-pointer flex-col items-center justify-center gap-[2px] rounded-[22px] px-0 py-1 text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out [[data-glass-moving]_&]:transition-none active:scale-[0.97] sm:text-[11px] ${
                     active
                       ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                       : 'text-[var(--prisme-ink-muted)]'
@@ -3513,22 +3706,22 @@ export function App() {
                     <span
                       aria-hidden="true"
                       data-glass-highlight=""
-                      className="prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[20px] border border-[color-mix(in_srgb,var(--prisme-accent)_32%,transparent)] bg-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.8),0_2px_6px_-2px_rgba(24,20,16,0.08)] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0 dark:bg-[#242B3A] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_2px_8px_-2px_rgba(0,0,0,0.35)]"
+                      className="crystal-nav-highlight prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[20px] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0"
                     />
                   )}
-                  {/* Fixed 22px icon slot eliminates baseline shift on centered Companion jewel */}
-                  <span className="relative z-20 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center">
+                  {/* Uniform 30px icon slot encloses the 30px Companion jewel cleanly and aligns all 5 tab labels on one baseline */}
+                  <span className="relative z-20 inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center">
                     {isCompanionItem ? (
                       <span
                         data-companion-jewel="mobile"
                         data-companion-active={active ? 'true' : 'false'}
                       >
-                        <Icon className="size-[17px] shrink-0" />
+                        <Icon className="size-[16px] shrink-0" />
                       </span>
                     ) : (
                       <Icon
-                        className={`size-[18px] shrink-0 transition-transform duration-[360ms] ease-[var(--ease-glass-spring)] ${
-                          active ? '-translate-y-[1px] scale-[1.06]' : ''
+                        className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none ${
+                          active ? '-translate-y-[0.5px] scale-[1.06]' : ''
                         }`}
                       />
                     )}

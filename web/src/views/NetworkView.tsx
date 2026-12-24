@@ -70,6 +70,7 @@ type LabSubTab = 'connections' | 'rules' | 'logs' | 'modules' | 'compose' | 'tai
 
 interface NetworkViewProps {
   isActive?: boolean
+  tabSettled?: boolean
   appHidden?: boolean
   reducedEffects?: boolean
   onBackToSettings?: () => void
@@ -295,6 +296,7 @@ function LiteLabActionButton({
 
 export const NetworkView = memo(function NetworkView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   reducedEffects = false,
   onBackToSettings,
@@ -361,7 +363,8 @@ export const NetworkView = memo(function NetworkView({
   onRulesCountChangeRef.current = onRulesCountChange
 
   const controlsSuspended = !isActive || appHidden
-  const glassLive = !controlsSuspended && !reducedEffects
+  const staticGlassLive = !controlsSuspended && !reducedEffects
+  const glassLive = staticGlassLive && tabSettled
 
   useEffect(() => {
     if (vpnState !== 'CONNECTED') {
@@ -744,6 +747,7 @@ export const NetworkView = memo(function NetworkView({
       {subTab === 'tailscale' && (
         <TailscalePanel
           isActive={!controlsSuspended && subTab === 'tailscale'}
+          glassLive={staticGlassLive}
           vpnState={vpnState}
           vpnSettings={vpnSettings}
           stats={stats}
@@ -781,6 +785,7 @@ export const NetworkView = memo(function NetworkView({
               <GlassPopoverSelect
                 label={t('flows.transport')}
                 className="w-full"
+                glassLive={staticGlassLive}
                 value={connProto}
                 onValueChange={(v) => setConnProto(v ?? 'all')}
                 options={[
@@ -940,6 +945,7 @@ export const NetworkView = memo(function NetworkView({
               <GlassPopoverSelect
                 label={t('rules.typeLabel')}
                 className="w-full"
+                glassLive={staticGlassLive}
                 value={ruleType}
                 onValueChange={(v) => setRuleType(v ?? 'all')}
                 options={ruleTypes.map((rt) => ({
@@ -1400,6 +1406,7 @@ export const NetworkView = memo(function NetworkView({
             <GlassPopoverSelect
               label={t('compose.presetLabel')}
               className="w-full"
+              glassLive={staticGlassLive}
               value={selectedRecipe}
               onValueChange={(v) => {
                 if (v) handleSelectRecipe(v)
@@ -1500,6 +1507,7 @@ export const NetworkView = memo(function NetworkView({
               <GlassPopoverSelect
                 label={t('compose.opLabel')}
                 className="w-full"
+                glassLive={staticGlassLive}
                 value={newOp}
                 onValueChange={(v) => {
                   if (v) setNewOp(v as ComposeOp)
@@ -1599,7 +1607,7 @@ export const NetworkView = memo(function NetworkView({
             </div>
 
             <div className="w-fit max-w-full">
-              {glassLive ? (
+              {staticGlassLive ? (
                 <GlassTabs<LogLevel>
                   aria-label={t('logs.levelLabel')}
                   size="sm"
@@ -1701,6 +1709,7 @@ export const NetworkView = memo(function NetworkView({
                   <GlassPopoverSelect
                     label={t('dns.recordType')}
                     className="w-full"
+                    glassLive={staticGlassLive}
                     value={dnsQtype}
                     onValueChange={(v) => {
                       if (v) setDnsQtype(v)

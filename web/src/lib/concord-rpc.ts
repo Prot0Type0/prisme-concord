@@ -1821,8 +1821,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.5.1',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 17,
+          versionName: parsed.versionName || '0.6.0',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 18,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -1833,8 +1833,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.5.1',
-      versionCode: 17,
+      versionName: '0.6.0',
+      versionCode: 18,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',

@@ -46,6 +46,7 @@ import type {
 
 interface TailscalePanelProps {
   isActive?: boolean
+  glassLive?: boolean
   vpnState: VpnState
   vpnSettings: VpnSettings
   stats: CoreStats | null
@@ -105,6 +106,7 @@ function isPeerActiveExitNode(peer: MeshPeer, mesh: MeshStatus, configuredExit: 
 
 export function TailscalePanel({
   isActive = true,
+  glassLive = true,
   vpnState,
   vpnSettings,
   stats,
@@ -913,6 +915,7 @@ export function TailscalePanel({
               <GlassPopoverSelect
                 label={t('tailscale.dialerProxyLabel')}
                 className="w-full"
+                glassLive={glassLive}
                 value={vpnSettings.tailscaleDialerProxy}
                 onValueChange={(v) => {
                   const nextVal = v ?? ''

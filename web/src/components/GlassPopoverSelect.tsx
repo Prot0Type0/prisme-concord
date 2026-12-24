@@ -5,10 +5,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
+  type CSSProperties,
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
+import { GlassLayer } from '@/components/liquid-glass/glass-layer'
+import { POPOVER_GLASS_OPTICS } from '@/lib/glass-optics'
 
 export interface GlassPopoverOption {
   value: string
@@ -30,6 +34,7 @@ export interface GlassPopoverMenuProps {
   initialActiveIndex?: number
   ignoreOutsideRef?: RefObject<HTMLElement | null>
   disabled?: boolean
+  glassLive?: boolean
 }
 
 export interface GlassPopoverSelectProps {
@@ -46,6 +51,7 @@ export interface GlassPopoverSelectProps {
   renderTrigger?: null
   align?: 'start' | 'end'
   minWidth?: number
+  glassLive?: boolean
 }
 
 interface PopoverCoords {
@@ -56,6 +62,33 @@ interface PopoverCoords {
   maxHeight: number
 }
 
+const liteModeListeners = new Set<() => void>()
+let liteModeObserver: MutationObserver | null = null
+
+function readDocumentLiteMode(): boolean {
+  return typeof document !== 'undefined' && document.body?.dataset?.liteMode === 'true'
+}
+
+function subscribeDocumentLiteMode(listener: () => void): () => void {
+  liteModeListeners.add(listener)
+  if (!liteModeObserver && typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.body) {
+    liteModeObserver = new MutationObserver(() => {
+      for (const cb of liteModeListeners) cb()
+    })
+    liteModeObserver.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['data-lite-mode'],
+    })
+  }
+  return () => {
+    liteModeListeners.delete(listener)
+    if (liteModeListeners.size === 0 && liteModeObserver) {
+      liteModeObserver.disconnect()
+      liteModeObserver = null
+    }
+  }
+}
+
 function readSafeAreaPx(prop: '--safe-top' | '--safe-bottom'): number {
   if (typeof window === 'undefined' || typeof document === 'undefined') return 0
   const raw = window.getComputedStyle(document.documentElement).getPropertyValue(prop).trim()
@@ -64,8 +97,10 @@ function readSafeAreaPx(prop: '--safe-top' | '--safe-bottom'): number {
 }
 
 /**
- * Reusable 0-WebGL portaled crystal listbox anchored to any external trigger ref (e.g.,
+ * Reusable portaled Liquid Glass listbox anchored to any external trigger ref (e.g.,
  * `<GlassButtonGroupItem>` in the sticky header or `<GlassPopoverSelect>`'s internal trigger).
+ * Mounts a transient WebGL2 `<GlassLayer>` only while open outside Lite Mode (0 VRAM when closed),
+ * falling back to `.crystal-popover` in Lite Mode or when `glassLive={false}`.
  * Handles safe-area bounds, visualViewport flip/clamping, ResizeObserver tracking, and full
  * Arrow/Home/End/Escape keyboard navigation with focus restoration.
  */
@@ -84,9 +119,12 @@ export function GlassPopoverMenu({
   initialActiveIndex,
   ignoreOutsideRef,
   disabled = false,
+  glassLive = true,
 }: GlassPopoverMenuProps) {
   const [coords, setCoords] = useState<PopoverCoords | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
+  const activeIndexRef = useRef(activeIndex)
+  activeIndexRef.current = activeIndex
   const menuRef = useRef<HTMLDivElement | null>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const restoreFocusOnCloseRef = useRef(false)
@@ -94,6 +132,12 @@ export function GlassPopoverMenu({
   const listId = externalListId ?? generatedListId
 
   const selectedIndex = options.findIndex((o) => o.value === value)
+  const isLiteMode = useSyncExternalStore(
+    subscribeDocumentLiteMode,
+    readDocumentLiteMode,
+    () => false
+  )
+  const useWebGL = Boolean(glassLive && !isLiteMode)
 
   const closeMenu = useCallback(
     (restoreFocus = false) => {
@@ -135,29 +179,43 @@ export function GlassPopoverMenu({
     const spaceBelow = Math.max(0, visibleBottom - rect.bottom - gap - safeBottom)
     const spaceAbove = Math.max(0, rect.top - visibleTop - gap - safeTop)
     const openUpward = spaceBelow < 200 && spaceAbove > spaceBelow
-    const width = Math.min(Math.max(rect.width, minWidth), Math.max(120, viewportW - edgePad * 2))
+    const width = Math.round(
+      Math.min(Math.max(rect.width, minWidth), Math.max(120, viewportW - edgePad * 2))
+    )
     const rawLeft = align === 'end' ? rect.right - width : rect.left
-    const left = Math.max(
-      offsetLeft + edgePad,
-      Math.min(rawLeft, offsetLeft + viewportW - width - edgePad)
+    const left = Math.round(
+      Math.max(offsetLeft + edgePad, Math.min(rawLeft, offsetLeft + viewportW - width - edgePad))
     )
 
-    if (openUpward) {
-      const bottomOffset = Math.max(safeBottom, (window.innerHeight || viewportH) - rect.top + gap)
-      setCoords({
-        left,
-        width,
-        bottom: bottomOffset,
-        maxHeight: Math.min(240, Math.max(48, spaceAbove)),
-      })
-    } else {
-      setCoords({
-        left,
-        width,
-        top: Math.max(visibleTop + safeTop, rect.bottom + gap),
-        maxHeight: Math.min(240, Math.max(48, spaceBelow)),
-      })
-    }
+    const nextCoords: PopoverCoords = openUpward
+      ? {
+          left,
+          width,
+          bottom: Math.round(
+            Math.max(safeBottom, (window.innerHeight || viewportH) - rect.top + gap)
+          ),
+          maxHeight: Math.round(Math.min(240, Math.max(48, spaceAbove))),
+        }
+      : {
+          left,
+          width,
+          top: Math.round(Math.max(visibleTop + safeTop, rect.bottom + gap)),
+          maxHeight: Math.round(Math.min(240, Math.max(48, spaceBelow))),
+        }
+
+    setCoords((prev) => {
+      if (
+        prev &&
+        prev.left === nextCoords.left &&
+        prev.width === nextCoords.width &&
+        prev.top === nextCoords.top &&
+        prev.bottom === nextCoords.bottom &&
+        prev.maxHeight === nextCoords.maxHeight
+      ) {
+        return prev
+      }
+      return nextCoords
+    })
   }, [anchorRef, align, minWidth, onOpenChange])
 
   useEffect(() => {
@@ -197,14 +255,21 @@ export function GlassPopoverMenu({
       targetBtn.focus({ preventScroll: true })
       targetBtn.scrollIntoView({ block: 'nearest' })
     }
-  }, [open, coords, activeIndex])
+  }, [open, coords, activeIndex, useWebGL])
+
+  useEffect(() => {
+    if (!open || !coords || !useWebGL) return
+    menuRef.current?.dispatchEvent(new Event('glass-measure'))
+  }, [open, coords, useWebGL])
 
   useEffect(() => {
     if (!open) return
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null
       const inAnchor = Boolean(anchorRef.current && anchorRef.current.contains(target))
-      const inIgnored = Boolean(ignoreOutsideRef?.current && ignoreOutsideRef.current.contains(target))
+      const inIgnored = Boolean(
+        ignoreOutsideRef?.current && ignoreOutsideRef.current.contains(target)
+      )
       const inMenu = Boolean(menuRef.current && menuRef.current.contains(target))
       if (!inAnchor && !inIgnored && !inMenu) {
         closeMenu(false)
@@ -219,6 +284,9 @@ export function GlassPopoverMenu({
         return
       }
       if (e.key === 'Tab') {
+        // Return focus to the trigger synchronously before native Tab advances,
+        // keeping keyboard flow anchored in place instead of stranding at end of document.body.
+        anchorRef.current?.focus({ preventScroll: true })
         closeMenu(false)
         return
       }
@@ -237,10 +305,12 @@ export function GlassPopoverMenu({
         setActiveIndex(options.length - 1)
       } else if (e.key === 'Enter' || e.key === ' ') {
         const focusedInMenu =
-          menuRef.current && document.activeElement && menuRef.current.contains(document.activeElement)
+          menuRef.current &&
+          document.activeElement &&
+          menuRef.current.contains(document.activeElement)
         if (focusedInMenu) {
           e.preventDefault()
-          const picked = options[activeIndex]
+          const picked = options[activeIndexRef.current]
           if (picked) {
             onValueChange(picked.value)
           }
@@ -302,7 +372,6 @@ export function GlassPopoverMenu({
   }, [
     open,
     options,
-    activeIndex,
     anchorRef,
     ignoreOutsideRef,
     onValueChange,
@@ -311,56 +380,106 @@ export function GlassPopoverMenu({
     updateCoords,
   ])
 
+  const openUpward = coords?.top === undefined
+  const transformOrigin = `${openUpward ? 'bottom' : 'top'} ${align === 'end' ? 'right' : 'left'}`
+
+  optionRefs.current.length = options.length
+  const optionButtons = options.map((opt, idx) => {
+    const active = opt.value === value
+    const focused = idx === activeIndex
+    return (
+      <button
+        key={opt.value}
+        ref={(el) => {
+          optionRefs.current[idx] = el
+        }}
+        type="button"
+        role="option"
+        aria-selected={active}
+        tabIndex={focused ? 0 : -1}
+        onMouseEnter={() => setActiveIndex(idx)}
+        onClick={() => {
+          onValueChange(opt.value)
+          closeMenu(true)
+        }}
+        className={`flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[14px] px-3 text-left text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--prisme-accent)] ${
+          active
+            ? 'bg-white/55 font-semibold text-[var(--prisme-accent-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.85),inset_0_-1px_0_rgba(45,36,26,0.06),0_1px_4px_-1px_rgba(30,22,14,0.1)] dark:bg-white/14 dark:text-[var(--prisme-accent)] dark:shadow-[inset_0_1px_0_rgba(255,248,236,0.28),inset_0_-1px_0_rgba(0,0,0,0.28),0_2px_6px_-2px_rgba(0,0,0,0.4)]'
+            : 'text-[var(--prisme-ink)] hover:bg-black/[0.05] active:bg-black/[0.08] dark:hover:bg-white/[0.09] dark:active:bg-white/[0.14]'
+        }`}
+      >
+        <span className="truncate">{opt.label}</span>
+        {active && <Check aria-hidden="true" className="size-3.5 shrink-0" />}
+      </button>
+    )
+  })
+
   const menuContent =
     open && coords ? (
       <div
         ref={menuRef}
-        id={listId}
-        role="listbox"
-        aria-label={ariaLabel}
-        aria-labelledby={ariaLabelledBy}
-        data-glass-skip=""
+        data-glass-host={useWebGL ? '' : undefined}
         data-glass-popover-menu=""
+        data-glass-skip=""
         data-blur-chrome=""
-        style={{
-          position: 'fixed',
-          left: `${coords.left}px`,
-          width: `${coords.width}px`,
-          top: coords.top !== undefined ? `${coords.top}px` : undefined,
-          bottom: coords.bottom !== undefined ? `${coords.bottom}px` : undefined,
-          maxHeight: `${coords.maxHeight}px`,
-        }}
-        className="z-[90] flex flex-col gap-0.5 overflow-y-auto rounded-2xl border border-[var(--prisme-border-strong)] bg-[rgba(255,250,242,0.86)] p-1.5 shadow-[inset_0_1px_0_var(--crystal-hi),inset_0_-1px_0_var(--crystal-lo),0_20px_48px_-14px_rgba(30,22,14,0.28)] backdrop-blur-xl dark:bg-[rgba(16,21,31,0.88)] dark:shadow-[inset_0_1px_0_var(--crystal-hi),inset_0_-1px_0_var(--crystal-lo),0_22px_52px_-12px_rgba(0,0,0,0.72)]"
+        style={
+          useWebGL
+            ? {
+                position: 'fixed',
+                left: `${coords.left}px`,
+                width: `${coords.width}px`,
+                top: coords.top !== undefined ? `${coords.top}px` : undefined,
+                bottom: coords.bottom !== undefined ? `${coords.bottom}px` : undefined,
+              }
+            : ({
+                position: 'fixed',
+                left: `${coords.left}px`,
+                width: `${coords.width}px`,
+                top: coords.top !== undefined ? `${coords.top}px` : undefined,
+                bottom: coords.bottom !== undefined ? `${coords.bottom}px` : undefined,
+                transformOrigin,
+                '--popover-enter-y': openUpward ? '6px' : '-6px',
+                '--popover-enter-scale': '0.95',
+              } as CSSProperties)
+        }
+        className={
+          useWebGL
+            ? 'crystal-popover prisme-popover-glass-enter isolate z-[90] overflow-visible rounded-[22px]'
+            : 'crystal-popover prisme-popover-enter z-[90] overflow-hidden rounded-[22px]'
+        }
       >
-        {options.map((opt, idx) => {
-          const active = opt.value === value
-          const focused = idx === activeIndex
-          return (
-            <button
-              key={opt.value}
-              ref={(el) => {
-                optionRefs.current[idx] = el
-              }}
-              type="button"
-              role="option"
-              aria-selected={active}
-              tabIndex={focused ? 0 : -1}
-              onMouseEnter={() => setActiveIndex(idx)}
-              onClick={() => {
-                onValueChange(opt.value)
-                closeMenu(true)
-              }}
-              className={`flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-left text-xs font-medium transition-colors ${
-                active
-                  ? 'bg-[var(--prisme-accent-soft)] font-semibold text-[var(--prisme-accent-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_55%,transparent)]'
-                  : 'text-[var(--prisme-ink)] hover:bg-black/[0.04] dark:hover:bg-white/[0.08]'
-              }`}
-            >
-              <span className="truncate">{opt.label}</span>
-              {active && <Check className="size-3.5 shrink-0" />}
-            </button>
-          )
-        })}
+        {useWebGL && (
+          <GlassLayer
+            material="clear"
+            tint={0.58}
+            blur={9}
+            swell={false}
+            pull={false}
+            optics={POPOVER_GLASS_OPTICS}
+          />
+        )}
+        <div
+          key="listbox"
+          id={listId}
+          role="listbox"
+          aria-label={ariaLabel}
+          aria-labelledby={ariaLabelledBy}
+          style={
+            useWebGL
+              ? ({
+                  maxHeight: `${coords.maxHeight}px`,
+                  transformOrigin,
+                  '--popover-enter-y': openUpward ? '5px' : '-5px',
+                  '--popover-enter-scale': '0.985',
+                } as CSSProperties)
+              : { maxHeight: `${coords.maxHeight}px` }
+          }
+          className={`${
+            useWebGL ? 'prisme-popover-enter rounded-[22px] ' : ''
+          }relative z-10 flex flex-col gap-0.5 overflow-y-auto p-1.5`}
+        >
+          {optionButtons}
+        </div>
       </div>
     ) : null
 
@@ -370,7 +489,7 @@ export function GlassPopoverMenu({
 }
 
 /**
- * Lightweight 0-WebGL custom dropdown popover (strictly zero native <select>).
+ * Custom Liquid Glass dropdown popover (strictly zero native <select>).
  * Portals its listbox to `document.body` so `.bento-panel` stacking contexts never clip or
  * occlude options below sibling cards, preserving 44px touch targets, safe-area awareness,
  * visualViewport repositioning, and full Arrow/Home/End/Escape keyboard navigation.
@@ -389,6 +508,7 @@ export function GlassPopoverSelect({
   renderTrigger,
   align = 'start',
   minWidth = 108,
+  glassLive = true,
 }: GlassPopoverSelectProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const [initialActiveIndex, setInitialActiveIndex] = useState<number | undefined>(undefined)
@@ -446,6 +566,7 @@ export function GlassPopoverSelect({
         minWidth={minWidth}
         align={align}
         disabled={disabled}
+        glassLive={glassLive}
       />
     )
   }
@@ -477,11 +598,14 @@ export function GlassPopoverSelect({
           setInitialActiveIndex(undefined)
           setOpen(!open)
         }}
-        className="inline-flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--prisme-border-strong)] bg-[color-mix(in_srgb,var(--prisme-bg-elevated)_76%,var(--crystal-chip-rest))] px-3.5 text-left text-sm font-medium text-[var(--prisme-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_66%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_42%,transparent),0_4px_12px_-8px_rgba(30,22,14,0.18)] transition-[transform,background-color,border-color,box-shadow] duration-150 hover:bg-[var(--prisme-bg-elevated)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_56%,transparent),inset_0_-1px_0_var(--crystal-lo),0_6px_14px_-8px_rgba(0,0,0,0.48)] dark:hover:bg-white/[0.1]"
+        className="crystal-glass-btn lg-press inline-flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-2 rounded-full px-3.5 text-left text-sm font-medium text-[var(--prisme-ink)] disabled:cursor-not-allowed disabled:opacity-45"
       >
-        <span className="min-w-0 flex-1 truncate">{selectedOption?.label ?? value}</span>
+        <span className="relative z-10 min-w-0 flex-1 truncate">
+          {selectedOption?.label ?? value}
+        </span>
         <ChevronDown
-          className={`size-4 shrink-0 text-[var(--prisme-ink-muted)] transition-transform duration-150 ${
+          aria-hidden="true"
+          className={`relative z-10 size-4 shrink-0 text-[var(--prisme-ink-muted)] transition-transform duration-150 ${
             open ? 'rotate-180' : ''
           }`}
         />
@@ -502,6 +626,7 @@ export function GlassPopoverSelect({
         align={align}
         initialActiveIndex={initialActiveIndex}
         disabled={disabled}
+        glassLive={glassLive}
       />
     </div>
   )

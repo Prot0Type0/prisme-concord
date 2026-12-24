@@ -314,62 +314,124 @@ class VpnIpcAndMemoryTrimTest {
     }
 
     @Test
-    fun mainActivityPauseOnlyPausesWebViewWhileStopTrimsCaches() {
+    @Suppress("DEPRECATION")
+    fun mainActivityResumeReloadsDeferredWebViewAndStopTrimsBeforePausing() {
+        assertEquals(android.webkit.WebSettings.LOAD_NO_CACHE, MainActivity.WEBVIEW_CACHE_MODE)
+        assertEquals(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, MainActivity.STOP_MEMORY_TRIM_LEVEL)
+
+        // JS memory trim only dispatches when the page has finished loading and no reload is pending.
+        assertFalse(MainActivity.shouldDispatchJsMemoryTrim(webViewPageLoaded = false, pendingReload = false))
+        assertFalse(MainActivity.shouldDispatchJsMemoryTrim(webViewPageLoaded = true, pendingReload = true))
+        assertFalse(MainActivity.shouldDispatchJsMemoryTrim(webViewPageLoaded = false, pendingReload = true))
+        assertTrue(MainActivity.shouldDispatchJsMemoryTrim(webViewPageLoaded = true, pendingReload = false))
+
         val events = ArrayList<String>()
+        var pendingReload = true
 
-        MainActivity.dispatchPauseSequence(
-            canPauseWebView = true,
-            pauseWebView = { events.add("webView.onPause") },
+        // Returning via onResume after a PAUSED split-screen renderer kill must reload BEFORE webView.onResume().
+        assertTrue(
+            MainActivity.dispatchResumeSequence(
+                pendingReload = pendingReload,
+                canUseWebView = true,
+                clearPending = {
+                    pendingReload = false
+                    events.add("clearPending")
+                },
+                loadUrl = { events.add("loadUrl") },
+                resumeWebView = { events.add("webView.onResume") },
+            ),
         )
-        assertEquals(listOf("webView.onPause"), events)
+        assertFalse(pendingReload)
+        assertEquals(listOf("clearPending", "loadUrl", "webView.onResume"), events)
 
-        // Guarded pause skips when WebView is uninitialized or Activity is finishing/destroyed.
+        // Subsequent onResume without pending reload only resumes the WebView.
         events.clear()
-        MainActivity.dispatchPauseSequence(
-            canPauseWebView = false,
-            pauseWebView = { events.add("webView.onPause") },
+        assertFalse(
+            MainActivity.dispatchResumeSequence(
+                pendingReload = pendingReload,
+                canUseWebView = true,
+                clearPending = { events.add("clearPending") },
+                loadUrl = { events.add("loadUrl") },
+                resumeWebView = { events.add("webView.onResume") },
+            ),
+        )
+        assertEquals(listOf("webView.onResume"), events)
+
+        // Guarded resume skips when WebView is unavailable or Activity is finishing/destroyed.
+        events.clear()
+        assertFalse(
+            MainActivity.dispatchResumeSequence(
+                pendingReload = true,
+                canUseWebView = false,
+                clearPending = { events.add("clearPending") },
+                loadUrl = { events.add("loadUrl") },
+                resumeWebView = { events.add("webView.onResume") },
+            ),
         )
         assertTrue(events.isEmpty())
 
-        // Exception inside webView.onPause() is caught cleanly so Activity pause never crashes.
+        // Exception inside webView.onResume() is caught cleanly so Activity resume never crashes.
         events.clear()
-        MainActivity.dispatchPauseSequence(
-            canPauseWebView = true,
+        assertFalse(
+            MainActivity.dispatchResumeSequence(
+                pendingReload = false,
+                canUseWebView = true,
+                clearPending = {},
+                loadUrl = {},
+                resumeWebView = {
+                    events.add("webView.onResume-throw")
+                    throw IllegalStateException("WebView already destroyed")
+                },
+            ),
+        )
+        assertEquals(listOf("webView.onResume-throw"), events)
+
+        // Normal onStop evicts icons, flushes JS/WebGL caches BEFORE pausing WebView, clears RAM cache, then pauses IPC.
+        events.clear()
+        MainActivity.dispatchStopTrim(
+            isChangingConfigurations = false,
+            evictIcons = { events.add("evictIcons") },
+            dispatchJsMemoryTrim = { events.add("jsMemoryTrim(20)") },
+            pauseWebView = { events.add("webView.onPause") },
+            clearWebViewRamCache = { events.add("clearCache(false)") },
+            pauseIpc = { events.add("pauseIpc") },
+        )
+        assertEquals(
+            listOf("evictIcons", "jsMemoryTrim(20)", "webView.onPause", "clearCache(false)", "pauseIpc"),
+            events,
+        )
+
+        // JS trim, pauseWebView, and clearCache failures must not block subsequent cleanup or IPC pause.
+        events.clear()
+        MainActivity.dispatchStopTrim(
+            isChangingConfigurations = false,
+            evictIcons = { events.add("evictIcons") },
+            dispatchJsMemoryTrim = {
+                events.add("jsMemoryTrim-throw")
+                throw IllegalStateException("WebView JS bridge unavailable")
+            },
             pauseWebView = {
                 events.add("webView.onPause-throw")
                 throw IllegalStateException("WebView already destroyed")
             },
-        )
-        assertEquals(listOf("webView.onPause-throw"), events)
-
-        // Normal onStop evicts icon cache, clears RAM WebView cache, and pauses IPC.
-        events.clear()
-        MainActivity.dispatchStopTrim(
-            isChangingConfigurations = false,
-            evictIcons = { events.add("evictIcons") },
-            clearWebViewRamCache = { events.add("clearCache(false)") },
-            pauseIpc = { events.add("pauseIpc") },
-        )
-        assertEquals(listOf("evictIcons", "clearCache(false)", "pauseIpc"), events)
-
-        // clearCache failure must not block IPC pause.
-        events.clear()
-        MainActivity.dispatchStopTrim(
-            isChangingConfigurations = false,
-            evictIcons = { events.add("evictIcons") },
             clearWebViewRamCache = {
                 events.add("clearCache-throw")
                 throw IllegalStateException("WebView torn down")
             },
             pauseIpc = { events.add("pauseIpc") },
         )
-        assertEquals(listOf("evictIcons", "clearCache-throw", "pauseIpc"), events)
+        assertEquals(
+            listOf("evictIcons", "jsMemoryTrim-throw", "webView.onPause-throw", "clearCache-throw", "pauseIpc"),
+            events,
+        )
 
-        // Configuration change skips background stop trim and IPC pause.
+        // Configuration change skips background stop trim, WebView pause, and IPC pause.
         events.clear()
         MainActivity.dispatchStopTrim(
             isChangingConfigurations = true,
             evictIcons = { events.add("evictIcons") },
+            dispatchJsMemoryTrim = { events.add("jsMemoryTrim(20)") },
+            pauseWebView = { events.add("webView.onPause") },
             clearWebViewRamCache = { events.add("clearCache(false)") },
             pauseIpc = { events.add("pauseIpc") },
         )

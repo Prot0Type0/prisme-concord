@@ -1,5 +1,6 @@
-import { useMemo, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react'
+import { useMemo, useSyncExternalStore, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react'
 
+import { isLiteMode, subscribeLiteMode } from './engine'
 import { GlassLayer, type GlassMaterial, type GlassOptics } from './glass-layer'
 
 export type GlassCardProps = {
@@ -62,8 +63,14 @@ const fallback: Record<GlassMaterial, string> = {
     'border border-transparent bg-white/(--glass-card-tint) text-neutral-900 backdrop-blur-(--glass-card-blur) backdrop-saturate-150 dark:border-white/45 dark:bg-[#282828]/(--glass-card-tint-dark) dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
   tinted: '',
 }
+const liteFallback: Record<GlassMaterial, string> = {
+  clear:
+    'border border-black/10 bg-[#FFFBF4]/96 text-neutral-900 dark:border-white/15 dark:bg-[#141A24]/96 dark:text-white',
+  tinted: '',
+}
 
 export function GlassCard({ children, material = 'clear', tint, blur = BLUR, live = false, optics, className = '', style, ...rest }: GlassCardProps) {
+  const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
   // Rounded unless you bring your own corners: any `rounded-*` class replaces the default
   // (the stylesheet's order, not the class order, would otherwise decide which one wins).
   const corners = /(^|\s)!?rounded-/.test(className) ? '' : 'rounded-[28px]'
@@ -91,9 +98,9 @@ export function GlassCard({ children, material = 'clear', tint, blur = BLUR, liv
     [optics, tint],
   )
   return (
-    <div data-glass-host="" className={`${corners} ${fallback[material]} ${className}`} style={{ ...look, ...style }} {...rest}>
+    <div data-glass-host={lite ? undefined : ''} className={`${corners} ${lite ? liteFallback[material] : fallback[material]} ${className}`} style={{ ...look, ...style }} {...rest}>
       {/* The glass layer must be the host's first child. */}
-      <GlassLayer material={material} tint={tint ?? TINT} blur={blur} live={live} swell={false} optics={glass} />
+      {!lite && <GlassLayer material={material} tint={tint ?? TINT} blur={blur} live={live} swell={false} optics={glass} />}
       {/* The drop shadow, under the glass: an outer box-shadow never paints inside its own box. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 rounded-[inherit]" style={{ zIndex: -2, boxShadow: SHADOW }} />
       {children}

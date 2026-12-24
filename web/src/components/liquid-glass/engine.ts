@@ -1,3 +1,13 @@
+import { trimDomSnapshotMemory } from './dom-snapshot'
+
+function tabTransitionRemainingMs(): number {
+  if (typeof window === 'undefined') return 0
+  const until = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil
+  if (!until || !Number.isFinite(until)) return 0
+  const now = until > 1e11 ? Date.now() : performance.now()
+  return Math.max(0, until - now)
+}
+
 export type Rgb = [number, number, number]
 export type Rgba = [number, number, number, number]
 
@@ -265,6 +275,10 @@ export type GlassView = {
 export type GlassEngine = {
   add: (view: GlassView) => void
   remove: (view: GlassView) => void
+  /** Releases GPU textures held for an idle or offscreen view without unregistering it. */
+  release?: (view: GlassView) => void
+  /** Trims pooled scratch canvases, GPU framebuffers, and dormant view textures. */
+  trim?: (force?: boolean) => void
   /** Schedule a frame (call after changing state the springs read). */
   wake: () => void
   /**
@@ -1596,14 +1610,19 @@ void main() {
   float inside = min(uHalf.x, uHalf.y);
   vec3 seen = vec3(0.0);
   vec3 under = mirrors ? vec3(0.0) : uSurface;
-  for (int i = 0; i < 3; i++) {
-    float ahead = look * (0.4 + 0.3 * float(i));
-    vec2 at = rimAt + dir * ahead;
-    seen += (around(at, mirrorShape.z) * 0.4 + around(at + across, mirrorShape.z) * 0.3 + around(at - across, mirrorShape.z) * 0.3) * uSeen[i];
-    if (mirrors) {
-      vec2 below = rimAt - dir * min(ahead, inside);
-      under += (around(below, mirrorShape.z) * 0.4 + around(below + across, mirrorShape.z) * 0.3 + around(below - across, mirrorShape.z) * 0.3) * uSeen[i];
+  if (uReach > 0.0 || (uNearCount > 0.0 && mirrorShape.y > 0.0)) {
+    for (int i = 0; i < 3; i++) {
+      float ahead = look * (0.4 + 0.3 * float(i));
+      vec2 at = rimAt + dir * ahead;
+      seen += (around(at, mirrorShape.z) * 0.4 + around(at + across, mirrorShape.z) * 0.3 + around(at - across, mirrorShape.z) * 0.3) * uSeen[i];
+      if (mirrors) {
+        vec2 below = rimAt - dir * min(ahead, inside);
+        under += (around(below, mirrorShape.z) * 0.4 + around(below + across, mirrorShape.z) * 0.3 + around(below - across, mirrorShape.z) * 0.3) * uSeen[i];
+      }
     }
+  } else {
+    seen = uSurface;
+    under = uSurface;
   }
   vec3 lies = abs(under - uSurface);
   under = mix(uSurface, under, smoothstep(uUnder.x, uUnder.y, max(max(lies.r, lies.g), lies.b)));
@@ -1675,6 +1694,8 @@ void main() {
 
 function createEngine(): GlassEngine | null {
   const glCanvas = document.createElement('canvas')
+  glCanvas.width = 1
+  glCanvas.height = 1
   const gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false })
   if (!gl) return null
   const compile = (type: number, src: string) => {
@@ -1708,6 +1729,8 @@ function createEngine(): GlassEngine | null {
   // Each view keeps its own pair of textures, so a frame that only moves the light re-uses them.
   const layer = () => {
     const canvas = document.createElement('canvas')
+    canvas.width = 0
+    canvas.height = 0
     return { canvas, ctx: canvas.getContext('2d') }
   }
   const filters = (mipmapped: boolean) => {
@@ -1782,15 +1805,14 @@ function createEngine(): GlassEngine | null {
     if (mipmapped) gl.generateMipmap(gl.TEXTURE_2D)
     return part ?? null
   }
-  const back = layer()
   const front = layer()
-  if (!back.ctx || !front.ctx) return null
+  if (!front.ctx) return null
   // The pair is kept per size, for the sizes last drawn: one pair sized to every view in turn was
   // given a new backing store for each of them, on every frame. The front canvas is made when a
   // painter first asks for one.
   type Layer = ReturnType<typeof layer>
   type Layers = { back: Layer; front: Layer | null; used: number }
-  const LAYER_SIZES = 12
+  const LAYER_SIZES = 4
   const layersOf = new Map<string, Layers>()
   let layerUse = 0
   const sized = (w: number, h: number) => {
@@ -1825,12 +1847,12 @@ function createEngine(): GlassEngine | null {
    * smaller to begin with, `most` at most, and the shader reads it that many levels lower
    * (uBackSkip): a quarter or a sixteenth of the pixels to paint, upload and build mipmaps from,
    * on every frame of live glass. Glass that shows the page sharp anywhere (no frost, a frost
-   * mixed with the sharp bend, a blob with a glass of its own) keeps the full picture.
+   * mixed with the sharp bend below 0.85, a blob with a glass of its own) keeps the full picture.
    */
   const BACK_SKIP = { most: 2 }
   const backSkipOf = (m: GlassLens, dpr: number) => {
     const r = m.refraction
-    if (!r || m.blob?.material || clamp(r.blurMix ?? 1) < 1) return 0
+    if (!r || m.blob?.material || clamp(r.blurMix ?? 1) < 0.85) return 0
     const soft = Math.max(0, r.blur ?? 0) * Math.min(1, Math.max(0.05, m.tune?.frostEdge ?? 1)) * dpr
     return soft > 0 ? clamp(Math.floor(Math.log2(soft * 0.8) - 0.5), 0, BACK_SKIP.most) : 0
   }
@@ -1867,6 +1889,7 @@ function createEngine(): GlassEngine | null {
     top: number
     reach: number
     due: boolean
+    settled: boolean
     timer: number
     busy: boolean
   }
@@ -1886,6 +1909,8 @@ function createEngine(): GlassEngine | null {
   const GLANCE = 0.25
   const GLANCE_APART = 2
   const glance = document.createElement('canvas')
+  glance.width = 0
+  glance.height = 0
   const glanceCtx = glance.getContext('2d', { willReadFrequently: true })
   const glanceOf = (from: HTMLCanvasElement) => {
     if (!glanceCtx) return null
@@ -2076,12 +2101,69 @@ function createEngine(): GlassEngine | null {
       else gl.uniform4f(to, a, b, c, d)
     }
   }
-  /** What a view's canvas shows now: its uniforms (empty = nothing usable) and its CSS box. */
-  const shown = new WeakMap<GlassView, { sent: number[]; box: string }>()
+  /** What a view's canvas shows now: its uniforms (empty = nothing usable), its CSS box, and whether its lens is currently active. */
+  const shown = new WeakMap<GlassView, { sent: number[]; box: string; active: boolean }>()
 
   const views = new Set<GlassView>()
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const coarsePointer = typeof window !== 'undefined' ? window.matchMedia?.('(pointer: coarse)') : undefined
   let dead = false
+
+  const releaseMirrored = (v: GlassView) => {
+    const a = mirrored.get(v)
+    if (!a) return
+    mirrored.delete(v)
+    turning.delete(v)
+    clearTimeout(a.timer)
+    if (!dead) {
+      if (a.pic.tex) gl.deleteTexture(a.pic.tex)
+      if (a.was.tex) gl.deleteTexture(a.was.tex)
+      if (a.next.tex) gl.deleteTexture(a.next.tex)
+    }
+  }
+  const releasePainted = (v: GlassView) => {
+    const p = painted.get(v)
+    if (!p) return
+    painted.delete(v)
+    if (!dead) {
+      if (p.back.tex) gl.deleteTexture(p.back.tex)
+      if (p.front.tex) gl.deleteTexture(p.front.tex)
+    }
+  }
+  const releaseView = (v: GlassView) => {
+    releaseMirrored(v)
+    releasePainted(v)
+    const on = shown.get(v)
+    if (on) {
+      on.sent.length = 0
+      on.box = ''
+      on.active = false
+    }
+  }
+  let transitionTimer = 0
+  const deferredTransitionViews = new Map<GlassView, boolean>()
+  const runTransitionCatchup = () => {
+    transitionTimer = 0
+    if (dead) return
+    const remain = tabTransitionRemainingMs()
+    if (remain > 1) {
+      transitionTimer = window.setTimeout(runTransitionCatchup, Math.max(16, Math.ceil(remain) + 16))
+      return
+    }
+    let any = false
+    for (const [dv, shouldRepaint] of deferredTransitionViews) {
+      if (!views.has(dv)) continue
+      if (shouldRepaint) dv.repaint = true
+      any = true
+    }
+    deferredTransitionViews.clear()
+    if (any) wake()
+  }
+  const scheduleTransitionCatchup = (delayMs: number, v: GlassView, markRepaint: boolean) => {
+    deferredTransitionViews.set(v, (deferredTransitionViews.get(v) ?? false) || markRepaint)
+    if (transitionTimer) return
+    transitionTimer = window.setTimeout(runTransitionCatchup, Math.max(16, Math.ceil(delayMs) + 16))
+  }
 
   // Colour resolving: paint any CSS colour into a 1×1 canvas and read it back.
   const probeCanvas = document.createElement('canvas')
@@ -2625,12 +2707,16 @@ function createEngine(): GlassEngine | null {
   const draw = (v: GlassView, refresh: boolean, repaint: boolean, read?: GlassLens | null, kept = false, lightOnly = false) => {
     const m = read !== undefined ? read : v.lens(refresh)
     let on = shown.get(v)
-    if (!on) shown.set(v, (on = { sent: [], box: '' }))
+    if (!on) shown.set(v, (on = { sent: [], box: '', active: false }))
     if (!m || m.width < 2 || m.height < 2) {
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
       on.sent.length = 0
+      on.active = false
+      releasePainted(v)
+      releaseMirrored(v)
       return
     }
+    on.active = true
     // The canvas's box is written only when it changes.
     const box = `${m.left}|${m.top}|${m.width}|${m.height}`
     if (box !== on.box) {
@@ -2641,7 +2727,7 @@ function createEngine(): GlassEngine | null {
       st.width = `${m.width}px`
       st.height = `${m.height}px`
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, coarsePointer?.matches ? 1.5 : 2)
     const devW = Math.max(2, Math.round(m.width * dpr))
     const devH = Math.max(2, Math.round(m.height * dpr))
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -2654,6 +2740,7 @@ function createEngine(): GlassEngine | null {
     // the layers are painted here, on plain 2D canvases, and put into their textures at the end.
     const unit = m.unit
     const r = m.refraction
+    const transitionLeft = tabTransitionRemainingMs()
     /** The layers are the ones this view was last drawn with. */
     let fresh = true
     let p: Painted | undefined
@@ -2673,7 +2760,9 @@ function createEngine(): GlassEngine | null {
       const held = holds(p.held, part)
       if (pointer.active && Math.abs(pointer.x - m.screenX) <= m.width / 2 + POINTER_NEAR.reach && Math.abs(pointer.y - m.screenY) <= m.height / 2 + POINTER_NEAR.reach) p.near = now
       const away = lightOnly && now - p.near > POINTER_NEAR.after
-      fresh = !repaint && sized && held && (kept || away || now - p.at < REPAINT_EVERY)
+      const deferBackground = lightOnly && transitionLeft > 0
+      if (deferBackground && sized && held && now - p.at >= REPAINT_EVERY) scheduleTransitionCatchup(transitionLeft, v, true)
+      fresh = !repaint && sized && held && (kept || away || deferBackground || now - p.at < REPAINT_EVERY)
       if (!fresh) {
         // The page's picture, smaller where the frost never reads it at full size (BACK_SKIP),
         // and fitted to its canvas, so that it covers the glass's canvas exactly as before.
@@ -2715,7 +2804,9 @@ function createEngine(): GlassEngine | null {
     const clear = r ? clamp((1 - r.frost) / 0.4) : 0
     const mirror = m.strength * Math.max(0, m.tune?.mirror ?? 1) * clear
     const f = mirror > 1e-3 ? m.reflection : undefined
-    if (refresh && m.reflection && !f) {
+    if (mirror <= 1e-3 && (m.tune?.mirror ?? 1) <= 1e-3) {
+      releaseMirrored(v)
+    } else if (refresh && m.reflection && !f) {
       const idle = mirrored.get(v)
       if (idle) idle.due = true
     }
@@ -2751,6 +2842,7 @@ function createEngine(): GlassEngine | null {
             top: 0,
             reach: 0,
             due: true,
+            settled: false,
             timer: 0,
             busy: false,
           }),
@@ -2766,10 +2858,13 @@ function createEngine(): GlassEngine | null {
       if (a.due && a.w && v.around === 'moving' && !f.live) {
         // What surrounds it is still changing (see `around` on GlassView): the picture it has is
         // kept until that rests, and the one who said so says when.
+      } else if (a.due && transitionLeft > 0 && !f.live) {
+        // Defer non-urgent reflection recaptures until the active tab transition finishes.
+        scheduleTransitionCatchup(transitionLeft, v, true)
       } else if (a.due && a.w && busy && !f.live && now - a.at < AROUND_WAIT) {
         // It waits for all to be still (see AROUND_WAIT): the picture it has is kept meanwhile.
         a.busy = true
-      } else if (a.due && a.w && now - a.at < AROUND_EVERY) {
+      } else if (a.due && a.w && !a.settled && now - a.at < AROUND_EVERY) {
         if (!a.timer)
           a.timer = window.setTimeout(
             () => {
@@ -2782,6 +2877,7 @@ function createEngine(): GlassEngine | null {
           )
       } else if (a.due) {
         a.due = false
+        a.settled = false
         if (around.canvas.width !== aw || around.canvas.height !== ah) {
           around.canvas.width = aw
           around.canvas.height = ah
@@ -3091,6 +3187,7 @@ function createEngine(): GlassEngine | null {
     if (dead) return
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
+    const transitionLeft = tabTransitionRemainingMs()
     const still = reduced.matches
     const target = pointer.active && !still ? 1 : 0
     const before = pointer.mix
@@ -3135,18 +3232,26 @@ function createEngine(): GlassEngine | null {
       // not drawn: its fade is over by the time it is seen again.)
       let fading = turning.delete(v)
       if (!v.visible) continue
-      const again = v.repaint === true
+      const on = shown.get(v)
+      const stationaryDrawn = transitionLeft > 0 && !moving && !glowing && !v.dirty && !!on && on.sent.length > 0
+      const deferredRepaint = stationaryDrawn && v.repaint === true
+      if (deferredRepaint) scheduleTransitionCatchup(transitionLeft, v, false)
+      const again = !deferredRepaint && v.repaint === true
       // What surrounds it has changed (`around`): its picture of that is due, and the glass is
       // drawn for it as for a fade, with the layers it has. Glass that mirrors nothing has none.
       // One such picture a frame: each is a walk of the page around the glass, and the glasses
       // told on one frame (the buttons beside one list) take theirs a frame apart, which in a
       // fade of MIRROR.fade does not show; all on one frame made that frame late.
       if (v.around === 'changed') {
-        const a = mirrored.get(v)
-        if (a && walked) waiting = true
-        else {
-          v.around = undefined
-          if (a) walked = fading = a.due = true
+        if (stationaryDrawn) {
+          scheduleTransitionCatchup(transitionLeft, v, false)
+        } else {
+          const a = mirrored.get(v)
+          if (a && walked) waiting = true
+          else {
+            v.around = undefined
+            if (a) walked = fading = a.due = true
+          }
         }
       }
       if (moving || glowing || v.dirty || again || relight || fading) {
@@ -3154,7 +3259,7 @@ function createEngine(): GlassEngine | null {
         const kept = !(moving || glowing || v.dirty || again || relight)
         const refresh = v.dirty
         v.dirty = false
-        v.repaint = false
+        if (!deferredRepaint) v.repaint = false
         // Only the light moved: the layers are as they were, so they are not painted again.
         const lightOnly = !(moving || glowing || refresh || again)
         if (melts) due.push({ v, refresh, repaint: moving || refresh || again, kept, lightOnly })
@@ -3189,8 +3294,15 @@ function createEngine(): GlassEngine | null {
       for (const [v, a] of mirrored) {
         if (!a.busy) continue
         a.busy = false
+        const on = shown.get(v)
+        // Never reset a.at = 0 or schedule idle recaptures for invisible/dormant views (lens() === null).
+        if (!v.visible || !on || !on.active) continue
         a.due = true
-        a.at = 0
+        a.settled = true
+        if (transitionLeft > 0) {
+          scheduleTransitionCatchup(transitionLeft, v, true)
+          continue
+        }
         v.repaint = true
         again = true
       }
@@ -3236,91 +3348,80 @@ function createEngine(): GlassEngine | null {
     scrolling.beside.clear()
     if (any) wake()
   }
-  window.addEventListener(
-    'scroll',
-    (e) => {
-      const box = e.target instanceof Element ? e.target : null
-      if (!box || !mirrored.size) return
-      if (!scrolling.boxes.has(box)) {
-        scrolling.boxes.add(box)
-        let b: DOMRect | undefined
-        for (const [v, a] of mirrored) {
-          if (!v.visible || !a.w || scrolling.beside.has(v) || box.contains(v.canvas)) continue
-          b ??= box.getBoundingClientRect()
-          const c = v.canvas.getBoundingClientRect()
-          if (!(b.right > c.left - a.reach && b.left < c.right + a.reach && b.bottom > c.top - a.reach && b.top < c.bottom + a.reach)) continue
-          scrolling.beside.add(v)
-          v.around = 'moving'
-        }
+  const onWindowScroll = (e: Event) => {
+    const box = e.target instanceof Element ? e.target : null
+    if (!box || !mirrored.size) return
+    if (!scrolling.boxes.has(box)) {
+      scrolling.boxes.add(box)
+      let b: DOMRect | undefined
+      for (const [v, a] of mirrored) {
+        if (!v.visible || !a.w || scrolling.beside.has(v) || box.contains(v.canvas)) continue
+        b ??= box.getBoundingClientRect()
+        const c = v.canvas.getBoundingClientRect()
+        if (!(b.right > c.left - a.reach && b.left < c.right + a.reach && b.bottom > c.top - a.reach && b.top < c.bottom + a.reach)) continue
+        scrolling.beside.add(v)
+        v.around = 'moving'
       }
-      // (The event's own time; the wait runs for the boxes too, so that each is measured again on its next run.)
-      scrolling.at = e.timeStamp
-      if (!scrolling.timer) scrolling.timer = window.setTimeout(rested, AROUND_REST)
-    },
-    { passive: true, capture: true },
-  )
+    }
+    // (The event's own time; the wait runs for the boxes too, so that each is measured again on its next run.)
+    scrolling.at = e.timeStamp
+    if (!scrolling.timer) scrolling.timer = window.setTimeout(rested, AROUND_REST)
+  }
+  window.addEventListener('scroll', onWindowScroll, { passive: true, capture: true })
 
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      if (e.pointerType !== 'mouse') return
-      pointer.x = e.clientX
-      pointer.y = e.clientY
-      pointer.active = true
-      pointer.moved = true
-      wake()
-    },
-    { passive: true },
-  )
-  document.documentElement.addEventListener('pointerleave', () => {
+  const onMouseMove = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return
+    pointer.x = e.clientX
+    pointer.y = e.clientY
+    pointer.active = true
+    pointer.moved = true
+    wake()
+  }
+  const onDocPointerLeave = () => {
     pointer.active = false
     pointer.moved = true
     wake()
-  })
+  }
+  window.addEventListener('pointermove', onMouseMove, { passive: true })
+  document.documentElement.addEventListener('pointerleave', onDocPointerLeave)
   // Pull (PULL): a press holds the innermost glass under it that asks to be pulled, and it is
   // followed over the whole window until it lets go.
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!PULL.on || e.button !== 0 || reduced.matches || !(e.target instanceof Node) || HANDED_ON.has(e)) return
-      let held: GlassView | null = null
-      let heldHost: HTMLElement | null = null
-      for (const v of views) {
-        const host = hostOf(v)
-        if (v.pull !== true || !host || !host.contains(e.target) || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
-        if (pulls.get(v)?.by) return
-        if (!heldHost || heldHost.contains(host)) {
-          held = v
-          heldHost = host
-        }
+  const onPullDown = (e: PointerEvent) => {
+    if (!PULL.on || e.button !== 0 || reduced.matches || !(e.target instanceof Node) || HANDED_ON.has(e)) return
+    let held: GlassView | null = null
+    let heldHost: HTMLElement | null = null
+    for (const v of views) {
+      const host = hostOf(v)
+      if (v.pull !== true || !host || !host.contains(e.target) || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
+      if (pulls.get(v)?.by) return
+      if (!heldHost || heldHost.contains(host)) {
+        held = v
+        heldHost = host
       }
-      if (!held || !heldHost) return
-      const p = pulledOf(held)
-      // The host's own translate is read while the pull's is off it.
-      if (!p.moved) {
-        const own = getComputedStyle(heldHost).translate
-        p.own = !own || own === 'none' ? null : own.split(' ')
-      }
-      const at = restOf(heldHost, p)
-      p.by = { id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, cx: at.x, cy: at.y, lastX: at.x, lastY: at.y, size: Math.max(heldHost.offsetWidth, heldHost.offsetHeight) }
-      p.driftX = p.driftY = 0
-      held.held = true
+    }
+    if (!held || !heldHost) return
+    const p = pulledOf(held)
+    // The host's own translate is read while the pull's is off it.
+    if (!p.moved) {
+      const own = getComputedStyle(heldHost).translate
+      p.own = !own || own === 'none' ? null : own.split(' ')
+    }
+    const at = restOf(heldHost, p)
+    p.by = { id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, cx: at.x, cy: at.y, lastX: at.x, lastY: at.y, size: Math.max(heldHost.offsetWidth, heldHost.offsetHeight) }
+    p.driftX = p.driftY = 0
+    held.held = true
+    wake()
+  }
+  const onPullMove = (e: PointerEvent) => {
+    for (const p of pulls.values()) {
+      if (p.by?.id !== e.pointerId) continue
+      p.by.nowX = e.clientX
+      p.by.nowY = e.clientY
       wake()
-    },
-    { passive: true, capture: true },
-  )
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      for (const p of pulls.values()) {
-        if (p.by?.id !== e.pointerId) continue
-        p.by.nowX = e.clientX
-        p.by.nowY = e.clientY
-        wake()
-      }
-    },
-    { passive: true, capture: true },
-  )
+    }
+  }
+  window.addEventListener('pointerdown', onPullDown, { passive: true, capture: true })
+  window.addEventListener('pointermove', onPullMove, { passive: true, capture: true })
   const unhold = (e: PointerEvent) => {
     for (const [v, p] of pulls) {
       if (p.by?.id !== e.pointerId) continue
@@ -3336,30 +3437,24 @@ function createEngine(): GlassEngine | null {
     pointer.moved = true
     wake()
   }
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      // Only the held pointer counts (a lens may come under it): one that moves over the page without pressing asks for nothing.
-      if (!LIGHT.on || e.pointerId !== beam.id) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-      lightMoved()
-    },
-    { passive: true, capture: true },
-  )
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
-      beam.x = e.clientX
-      beam.y = e.clientY
-      beam.over = e.target
-      beam.id = e.pointerId
-      lightMoved()
-    },
-    { passive: true, capture: true },
-  )
+  const onLightMove = (e: PointerEvent) => {
+    // Only the held pointer counts (a lens may come under it): one that moves over the page without pressing asks for nothing.
+    if (!LIGHT.on || e.pointerId !== beam.id) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+    lightMoved()
+  }
+  const onLightDown = (e: PointerEvent) => {
+    if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
+    beam.x = e.clientX
+    beam.y = e.clientY
+    beam.over = e.target
+    beam.id = e.pointerId
+    lightMoved()
+  }
+  window.addEventListener('pointermove', onLightMove, { passive: true, capture: true })
+  window.addEventListener('pointerdown', onLightDown, { passive: true, capture: true })
   const lift = (e: PointerEvent) => {
     if (e.pointerId !== beam.id) return
     beam.id = -1
@@ -3370,29 +3465,26 @@ function createEngine(): GlassEngine | null {
   window.addEventListener('pointercancel', lift, { passive: true, capture: true })
   // A button's flash (GLOW): a press lights the innermost button under it where it lands, and
   // holds it until that pointer lets go; Space or Enter lights the focused button's centre.
-  window.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return
-      // A choice pressed inside a surface lights that surface around it.
-      const choice = e.target instanceof Element ? e.target.closest<HTMLElement>(CHOICES) : null
-      const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null
-      let hit: GlassView | null = null
-      let hitHost: HTMLElement | null = null
-      for (const v of views) {
-        const host = hostOf(v)
-        if (!host || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
-        if (v.button === true ? !(v.pressArea ?? host).contains(e.target) : !chosen || v.choices === false || !v.visible || !host.contains(chosen)) continue
-        if (!hitHost || hitHost.contains(host)) {
-          hit = v
-          hitHost = host
-        }
+  const onFlashDown = (e: PointerEvent) => {
+    if (e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return
+    // A choice pressed inside a surface lights that surface around it.
+    const choice = e.target instanceof Element ? e.target.closest<HTMLElement>(CHOICES) : null
+    const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null
+    let hit: GlassView | null = null
+    let hitHost: HTMLElement | null = null
+    for (const v of views) {
+      const host = hostOf(v)
+      if (!host || host.matches(':disabled, [data-disabled], [aria-disabled="true"]')) continue
+      if (v.button === true ? !(v.pressArea ?? host).contains(e.target) : !chosen || v.choices === false || !v.visible || !host.contains(chosen)) continue
+      if (!hitHost || hitHost.contains(host)) {
+        hit = v
+        hitHost = host
       }
-      const f = hit && flash(hit, e.clientX, e.clientY, hit.button === true ? undefined : (chosen ?? undefined))
-      if (f) f.by = e.pointerId
-    },
-    { passive: true, capture: true },
-  )
+    }
+    const f = hit && flash(hit, e.clientX, e.clientY, hit.button === true ? undefined : (chosen ?? undefined))
+    if (f) f.by = e.pointerId
+  }
+  window.addEventListener('pointerdown', onFlashDown, { passive: true, capture: true })
   const unflash = (e: PointerEvent) => {
     for (const f of flashes.values()) {
       if (f.by !== e.pointerId) continue
@@ -3436,16 +3528,13 @@ function createEngine(): GlassEngine | null {
     }
     wake()
   }
+  const onFlashFocusOut = () => {
+    for (const f of flashes.values()) f.key = false
+    wake()
+  }
   window.addEventListener('keydown', flashKey, true)
   window.addEventListener('keyup', flashKey, true)
-  window.addEventListener(
-    'focusout',
-    () => {
-      for (const f of flashes.values()) f.key = false
-      wake()
-    },
-    true,
-  )
+  window.addEventListener('focusout', onFlashFocusOut, true)
   // Space or Enter on the focused control lights the middle of its glass while the key is down.
   const key = (e: KeyboardEvent) => {
     if (e.key !== ' ' && e.key !== 'Enter') return
@@ -3462,27 +3551,166 @@ function createEngine(): GlassEngine | null {
     }
     wake()
   }
+  const onLightFocusOut = () => {
+    for (const s of lights.values()) s.key = false
+    wake()
+  }
   window.addEventListener('keydown', key, true)
   window.addEventListener('keyup', key, true)
-  window.addEventListener(
-    'focusout',
-    () => {
-      for (const s of lights.values()) s.key = false
-      wake()
-    },
-    true,
-  )
+  window.addEventListener('focusout', onLightFocusOut, true)
+  const trim = (force = false) => {
+    if (dead) {
+      trimDomSnapshotMemory()
+      return
+    }
+    const hidden = typeof document !== 'undefined' && document.hidden
+    const aggressive = force || hidden || views.size === 0
+    for (const o of layersOf.values()) {
+      o.back.canvas.width = 0
+      o.back.canvas.height = 0
+      if (o.front) {
+        o.front.canvas.width = 0
+        o.front.canvas.height = 0
+      }
+    }
+    layersOf.clear()
+    strip.canvas.width = 0
+    strip.canvas.height = 0
+    around.canvas.width = 0
+    around.canvas.height = 0
+    glance.width = 0
+    glance.height = 0
+    if (frostPic.tex) {
+      gl.activeTexture(gl.TEXTURE3)
+      gl.bindTexture(gl.TEXTURE_2D, blank.front)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.deleteTexture(frostPic.tex)
+      frostPic.tex = null
+    }
+    if (frostPic.fbo) {
+      gl.deleteFramebuffer(frostPic.fbo)
+      frostPic.fbo = null
+    }
+    frostPic.w = 0
+    frostPic.h = 0
+    if (frostPassHeld) {
+      gl.uniform4f(frostPassAt, 0, 1, 0, 0)
+      frostPassHeld = 0
+    }
+    for (const v of [...painted.keys()]) {
+      const on = shown.get(v)
+      if (aggressive || !v.visible || !on?.active) {
+        releasePainted(v)
+        if (on) on.sent.length = 0
+        if (views.has(v)) v.dirty = true
+      }
+    }
+    for (const v of [...mirrored.keys()]) {
+      const on = shown.get(v)
+      if (aggressive || !v.visible || !on?.active) {
+        releaseMirrored(v)
+        if (on) on.sent.length = 0
+        if (views.has(v)) v.dirty = true
+      }
+    }
+    if (aggressive) {
+      if (glCanvas.width !== 1 || glCanvas.height !== 1) {
+        glCanvas.width = 1
+        glCanvas.height = 1
+      }
+    } else {
+      let maxW = 1
+      let maxH = 1
+      for (const v of views) {
+        const on = shown.get(v)
+        if (!v.visible || !on?.active) continue
+        if (v.canvas.width > maxW) maxW = v.canvas.width
+        if (v.canvas.height > maxH) maxH = v.canvas.height
+      }
+      if (glCanvas.width > maxW || glCanvas.height > maxH) {
+        glCanvas.width = maxW
+        glCanvas.height = maxH
+      }
+    }
+    trimDomSnapshotMemory()
+  }
+
+  const onMemoryTrim = (e: Event) => {
+    const level = (e as CustomEvent<{ level?: number }>).detail?.level
+    trim(level === undefined || level >= 20)
+  }
+  const onVisibilityChange = () => {
+    if (document.hidden) trim(true)
+    else if (!dead && views.size > 0) wake()
+  }
+  window.addEventListener('prisme-memory-trim', onMemoryTrim)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
   // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
-  new MutationObserver(invalidateAll).observe(document.documentElement, {
+  const docThemeMo = new MutationObserver(invalidateAll)
+  docThemeMo.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class', 'data-theme', 'style'],
   })
-  new MutationObserver(invalidateAll).observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidateAll)
+  const bodyThemeMo = new MutationObserver(invalidateAll)
+  bodyThemeMo.observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
+  const darkMq = window.matchMedia('(prefers-color-scheme: dark)')
+  darkMq.addEventListener('change', invalidateAll)
+  coarsePointer?.addEventListener?.('change', invalidateAll)
   // A radial bend scales with the viewport.
   window.addEventListener('resize', invalidateAll, { passive: true })
   glCanvas.addEventListener('webglcontextlost', () => {
     dead = true
+    clearTimeout(transitionTimer)
+    transitionTimer = 0
+    clearTimeout(scrolling.timer)
+    scrolling.timer = 0
+    scrolling.boxes.clear()
+    scrolling.beside.clear()
+    deferredTransitionViews.clear()
+    docThemeMo.disconnect()
+    bodyThemeMo.disconnect()
+    darkMq.removeEventListener('change', invalidateAll)
+    coarsePointer?.removeEventListener?.('change', invalidateAll)
+    window.removeEventListener('resize', invalidateAll)
+    window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+    window.removeEventListener('scroll', onWindowScroll, { capture: true })
+    window.removeEventListener('pointermove', onMouseMove)
+    document.documentElement.removeEventListener('pointerleave', onDocPointerLeave)
+    window.removeEventListener('pointerdown', onPullDown, { capture: true })
+    window.removeEventListener('pointermove', onPullMove, { capture: true })
+    window.removeEventListener('pointerup', unhold, { capture: true })
+    window.removeEventListener('pointercancel', unhold, { capture: true })
+    window.removeEventListener('pointermove', onLightMove, { capture: true })
+    window.removeEventListener('pointerdown', onLightDown, { capture: true })
+    window.removeEventListener('pointerup', lift, { capture: true })
+    window.removeEventListener('pointercancel', lift, { capture: true })
+    window.removeEventListener('pointerdown', onFlashDown, { capture: true })
+    window.removeEventListener('pointerup', unflash, { capture: true })
+    window.removeEventListener('pointercancel', unflash, { capture: true })
+    window.removeEventListener('keydown', flashKey, true)
+    window.removeEventListener('keyup', flashKey, true)
+    window.removeEventListener('focusout', onFlashFocusOut, true)
+    window.removeEventListener('keydown', key, true)
+    window.removeEventListener('keyup', key, true)
+    window.removeEventListener('focusout', onLightFocusOut, true)
+    for (const o of layersOf.values()) {
+      o.back.canvas.width = 0
+      o.back.canvas.height = 0
+      if (o.front) {
+        o.front.canvas.width = 0
+        o.front.canvas.height = 0
+      }
+    }
+    layersOf.clear()
+    strip.canvas.width = 0
+    strip.canvas.height = 0
+    around.canvas.width = 0
+    around.canvas.height = 0
+    glance.width = 0
+    glance.height = 0
+    trimDomSnapshotMemory()
     for (const v of views) {
       v.lost()
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)
@@ -3507,6 +3735,7 @@ function createEngine(): GlassEngine | null {
     },
     remove: (v) => {
       views.delete(v)
+      deferredTransitionViews.delete(v)
       lights.delete(v)
       flashes.delete(v)
       // The glass that melted into it lets go.
@@ -3525,21 +3754,15 @@ function createEngine(): GlassEngine | null {
         if (host && pulled.moved) host.style.translate = ''
         if (host && pulled.scaled) host.style.scale = ''
       }
-      const a = mirrored.get(v)
-      if (a) {
-        mirrored.delete(v)
-        turning.delete(v)
-        clearTimeout(a.timer)
-        gl.deleteTexture(a.pic.tex)
-        gl.deleteTexture(a.was.tex)
-        gl.deleteTexture(a.next.tex)
+      releaseView(v)
+      if (views.size === 0) {
+        queueMicrotask(() => {
+          if (!dead && views.size === 0) trim(true)
+        })
       }
-      const p = painted.get(v)
-      if (!p) return
-      painted.delete(v)
-      gl.deleteTexture(p.back.tex)
-      gl.deleteTexture(p.front.tex)
     },
+    release: releaseView,
+    trim,
     wake,
     light: (v, how) => {
       // (Not asked whether it takes presses: a button that has just finished its action takes none, and is the one this is for.)
@@ -3557,11 +3780,49 @@ function createEngine(): GlassEngine | null {
   }
 }
 
+const liteModeListeners = new Set<() => void>()
+let liteModeObserver: MutationObserver | null = null
+let liteModeCached = false
+
+/** True when the app is running in Lite / Battery Saver mode (`body[data-lite-mode="true"]`). */
+export function isLiteMode(): boolean {
+  return typeof document !== 'undefined' && document.body?.dataset?.liteMode === 'true'
+}
+
+/** Subscribes to `body[data-lite-mode]` via one shared MutationObserver (zero per-host observers). */
+export function subscribeLiteMode(listener: () => void): () => void {
+  liteModeListeners.add(listener)
+  if (typeof document !== 'undefined' && document.body && !liteModeObserver) {
+    liteModeCached = isLiteMode()
+    liteModeObserver = new MutationObserver(() => {
+      const next = isLiteMode()
+      if (next === liteModeCached) return
+      liteModeCached = next
+      if (next) trimGlassEngineMemory(true)
+      liteModeListeners.forEach((cb) => cb())
+    })
+    liteModeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-lite-mode'] })
+  }
+  return () => {
+    liteModeListeners.delete(listener)
+    if (liteModeListeners.size === 0 && liteModeObserver) {
+      liteModeObserver.disconnect()
+      liteModeObserver = null
+    }
+  }
+}
+
 let engine: GlassEngine | null | undefined
 
-/** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
+/** The shared engine (created on first use, client only). `null` = no WebGL2 or Lite Mode: use the CSS look. */
 export function getGlassEngine(): GlassEngine | null {
-  if (typeof window === 'undefined') return null
+  if (typeof window === 'undefined' || isLiteMode()) return null
   if (engine === undefined) engine = createEngine()
   return engine
+}
+
+/** Releases pooled Liquid Glass canvases, GPU framebuffers, dormant textures, and DOM snapshot scratch buffers. */
+export function trimGlassEngineMemory(force = false): void {
+  if (engine?.trim) engine.trim(force)
+  else trimDomSnapshotMemory()
 }

@@ -27,6 +27,12 @@ import {
   Upload,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from '@/components/liquid-glass/glass-button-group'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
   GlassDialog,
@@ -279,6 +285,8 @@ function LiteActionButton({
 interface SettingsViewProps {
   /** Keep-alive visibility; leaving the tab auto-commits validated AI text drafts. */
   isActive?: boolean
+  /** False while a tab switch transition is gliding so WebGL2 hosts defer hydration. */
+  tabSettled?: boolean
   appHidden?: boolean
   vpnState?: VpnState
   bypassDirty?: boolean
@@ -331,6 +339,7 @@ const DELAY_URL_PRESETS = [
 
 export const SettingsView = memo(function SettingsView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   vpnState,
   bypassDirty = false,
@@ -372,7 +381,8 @@ export const SettingsView = memo(function SettingsView({
   onDeletePack,
 }: SettingsViewProps) {
   const { t, locale, langPref, setLangPref } = useI18n()
-  const glassLive = isActive && !appHidden && !prefs.reducedEffects
+  const staticGlassLive = isActive && !appHidden && !prefs.reducedEffects
+  const buttonGlassLive = staticGlassLive && tabSettled
   const helpCopy = SETTINGS_HELP_COPY[locale] ?? SETTINGS_HELP_COPY.en
   const renderCountRef = useRef(0)
   renderCountRef.current += 1
@@ -477,6 +487,7 @@ export const SettingsView = memo(function SettingsView({
   const prefsDebounceRef = useRef<number | null>(null)
   const pendingPrefsPatchRef = useRef<Partial<OpticalPreferences>>({})
   const modelsFetchSeqRef = useRef(0)
+  const fetchingModelsRef = useRef(false)
   const vpnSettingsRef = useRef(vpnSettings)
   vpnSettingsRef.current = vpnSettings
   const onUpdateVpnRef = useRef(onUpdateVpnSettings)
@@ -698,6 +709,7 @@ export const SettingsView = memo(function SettingsView({
   useEffect(() => setDraftAiPrompt(vpnSettings.aiSystemPrompt), [vpnSettings.aiSystemPrompt])
   useEffect(() => {
     modelsFetchSeqRef.current += 1
+    fetchingModelsRef.current = false
     setFetchingModels(false)
     setFetchedModels((prev) => (prev.length === 0 ? prev : []))
     setCustomModelMode(false)
@@ -707,28 +719,35 @@ export const SettingsView = memo(function SettingsView({
     enqueueAiOp(() => saveAiKeyCore(keyToSave, autoFetchModels, false))
 
   const handleFetchAiModels = async (silent = false) => {
+    if (fetchingModelsRef.current) return
     const providerAtStart = vpnSettingsRef.current.aiProvider
-    const prepOk = await enqueueAiOp(async () => {
-      if (aiDraftsRef.current.apiKey.trim()) {
-        const keyOk = await saveAiKeyCore(aiDraftsRef.current.apiKey, false, silent)
-        if (!keyOk) return false
-      }
-      const cleanBase = aiDraftsRef.current.baseUrl.trim()
-      if (cleanBase !== vpnSettingsRef.current.aiBaseUrl) {
-        const baseCheck = validateAiBaseUrl(cleanBase)
-        if (!baseCheck.ok) {
-          if (!silent) notifyError(t('errors.invalidAiBaseUrl'))
-          return false
-        }
-        if (!(await commitVpnSettings({ aiBaseUrl: cleanBase }))) return false
-      }
-      return true
-    })
-    if (!prepOk || vpnSettingsRef.current.aiProvider !== providerAtStart) return
-
     const seq = ++modelsFetchSeqRef.current
+    fetchingModelsRef.current = true
     setFetchingModels(true)
     try {
+      const prepOk = await enqueueAiOp(async () => {
+        if (seq !== modelsFetchSeqRef.current || vpnSettingsRef.current.aiProvider !== providerAtStart) {
+          return false
+        }
+        if (aiDraftsRef.current.apiKey.trim()) {
+          const keyOk = await saveAiKeyCore(aiDraftsRef.current.apiKey, false, silent)
+          if (!keyOk) return false
+        }
+        const cleanBase = aiDraftsRef.current.baseUrl.trim()
+        if (cleanBase !== vpnSettingsRef.current.aiBaseUrl) {
+          const baseCheck = validateAiBaseUrl(cleanBase)
+          if (!baseCheck.ok) {
+            if (!silent) notifyError(t('errors.invalidAiBaseUrl'))
+            return false
+          }
+          if (!(await commitVpnSettings({ aiBaseUrl: cleanBase }))) return false
+        }
+        return true
+      })
+      if (!prepOk || seq !== modelsFetchSeqRef.current || vpnSettingsRef.current.aiProvider !== providerAtStart) {
+        return
+      }
+
       const res = await concordRpc.listAiModels()
       if (seq !== modelsFetchSeqRef.current || vpnSettingsRef.current.aiProvider !== providerAtStart) {
         return
@@ -751,7 +770,10 @@ export const SettingsView = memo(function SettingsView({
       }
     } finally {
       if (seq === modelsFetchSeqRef.current) {
-        setFetchingModels(false)
+        fetchingModelsRef.current = false
+        if (mountedRef.current) {
+          setFetchingModels(false)
+        }
       }
     }
   }
@@ -900,16 +922,6 @@ export const SettingsView = memo(function SettingsView({
         ? trimmedTestUrl
         : 'custom'
 
-  if (!isActive) {
-    return (
-      <div
-        data-settings-view=""
-        className="min-h-[200px]"
-        aria-hidden="true"
-      />
-    )
-  }
-
   return (
     <div
       data-settings-view=""
@@ -934,7 +946,7 @@ export const SettingsView = memo(function SettingsView({
         </div>
 
         <div data-settings-tabs="" className="w-full py-0.5">
-          {glassLive ? (
+          {staticGlassLive ? (
             <GlassTabs<SettingsCategory>
               key={isDark ? 'd' : 'l'}
               aria-label={t('settings.title')}
@@ -994,7 +1006,7 @@ export const SettingsView = memo(function SettingsView({
       {category === 'general' && (
         <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
           <section className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
-            {glassLive ? (
+            {staticGlassLive ? (
               <GlassSelect
                 label={t('settings.general.langTitle')}
                 className="w-full"
@@ -1011,6 +1023,7 @@ export const SettingsView = memo(function SettingsView({
               />
             ) : (
               <GlassPopoverSelect
+                glassLive={false}
                 label={t('settings.general.langTitle')}
                 className="w-full"
                 value={langPref}
@@ -1094,7 +1107,7 @@ export const SettingsView = memo(function SettingsView({
           <section data-delay-settings-card="" className="bento-panel flex flex-col gap-5 rounded-[var(--r-panel)] p-5">
             <h2 className="text-base font-semibold">{t('settings.general.delayTitle')}</h2>
 
-            {glassLive ? (
+            {staticGlassLive ? (
               <GlassSelect
                 label={t('settings.general.delayPreset')}
                 className="w-full"
@@ -1117,6 +1130,7 @@ export const SettingsView = memo(function SettingsView({
               />
             ) : (
               <GlassPopoverSelect
+                glassLive={false}
                 label={t('settings.general.delayPreset')}
                 className="w-full"
                 value={delayPresetSelectValue}
@@ -1275,7 +1289,7 @@ export const SettingsView = memo(function SettingsView({
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium">{t('settings.ai.provider')}</span>
                     <div data-ai-provider-tabs="" className="w-fit max-w-full">
-                      {glassLive ? (
+                      {staticGlassLive ? (
                         <GlassTabs<AiProvider>
                           aria-label={t('settings.ai.provider')}
                           size="md"
@@ -1355,20 +1369,35 @@ export const SettingsView = memo(function SettingsView({
                       <label htmlFor="ai-model-input" className="text-xs font-medium">
                         {t('settings.ai.model')}
                       </label>
-                      <GlassPillButton
-                        size="sm"
-                        data-ai-fetch-models=""
-                        disabled={fetchingModels}
-                        icon={<RefreshCw className={fetchingModels ? 'size-3.5 animate-spin' : 'size-3.5'} />}
-                        onClick={() => void handleFetchAiModels(false)}
-                      >
-                        {fetchingModels ? t('settings.ai.fetchingModels') : t('settings.ai.fetchModels')}
-                      </GlassPillButton>
+                      {buttonGlassLive ? (
+                        <GlassButton
+                          material="clear"
+                          size="sm"
+                          data-ai-fetch-models=""
+                          disabled={fetchingModels}
+                          icon={<RefreshCw className={fetchingModels ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                          iconPosition="start"
+                          className="!h-11 min-h-[44px] max-w-full !px-3.5 text-xs font-medium"
+                          onClick={() => void handleFetchAiModels(false)}
+                        >
+                          {fetchingModels ? t('settings.ai.fetchingModels') : t('settings.ai.fetchModels')}
+                        </GlassButton>
+                      ) : (
+                        <GlassPillButton
+                          size="sm"
+                          data-ai-fetch-models=""
+                          disabled={fetchingModels}
+                          icon={<RefreshCw className={fetchingModels ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                          onClick={() => void handleFetchAiModels(false)}
+                        >
+                          {fetchingModels ? t('settings.ai.fetchingModels') : t('settings.ai.fetchModels')}
+                        </GlassPillButton>
+                      )}
                     </div>
 
                     {fetchedModels.length > 0 && (
                       <div data-ai-model-select-wrap="">
-                        {glassLive ? (
+                        {staticGlassLive ? (
                           <GlassSelect
                             label={t('settings.ai.modelSelectLabel')}
                             className="w-full"
@@ -1399,6 +1428,7 @@ export const SettingsView = memo(function SettingsView({
                           />
                         ) : (
                           <GlassPopoverSelect
+                            glassLive={false}
                             label={t('settings.ai.modelSelectLabel')}
                             className="w-full"
                             value={
@@ -1484,22 +1514,53 @@ export const SettingsView = memo(function SettingsView({
                     />
 
                     <div data-ai-key-actions="" className="flex flex-wrap gap-2">
-                      <GlassPillButton
-                        size="sm"
-                        disabled={savingAiKey || !draftAiKey.trim()}
-                        onClick={() => void handleSaveAiKey(draftAiKey)}
-                      >
-                        {t('settings.ai.apiKeySave')}
-                      </GlassPillButton>
-                      {vpnSettings.aiHasApiKey && (
-                        <GlassPillButton
+                      {buttonGlassLive ? (
+                        <GlassButtonGroup
+                          material="clear"
                           size="sm"
-                          disabled={savingAiKey}
-                          icon={<Trash2 className="size-3.5" />}
-                          onClick={() => void handleSaveAiKey('')}
+                          aria-label={t('settings.ai.apiKey')}
+                          disabled={savingAiKey || (!draftAiKey.trim() && !vpnSettings.aiHasApiKey)}
+                          className="max-w-full !p-0.5"
                         >
-                          {t('settings.ai.apiKeyClear')}
-                        </GlassPillButton>
+                          <GlassButtonGroupItem
+                            disabled={savingAiKey || !draftAiKey.trim()}
+                            className="!h-11 min-h-[44px] !gap-1.5 !px-3.5 text-xs font-medium"
+                            onClick={() => void handleSaveAiKey(draftAiKey)}
+                          >
+                            {t('settings.ai.apiKeySave')}
+                          </GlassButtonGroupItem>
+                          {vpnSettings.aiHasApiKey && <GlassButtonGroupSeparator />}
+                          {vpnSettings.aiHasApiKey && (
+                            <GlassButtonGroupItem
+                              disabled={savingAiKey}
+                              className="!h-11 min-h-[44px] !gap-1.5 !px-3.5 text-xs font-medium"
+                              onClick={() => void handleSaveAiKey('')}
+                            >
+                              <Trash2 className="size-3.5" />
+                              {t('settings.ai.apiKeyClear')}
+                            </GlassButtonGroupItem>
+                          )}
+                        </GlassButtonGroup>
+                      ) : (
+                        <>
+                          <GlassPillButton
+                            size="sm"
+                            disabled={savingAiKey || !draftAiKey.trim()}
+                            onClick={() => void handleSaveAiKey(draftAiKey)}
+                          >
+                            {t('settings.ai.apiKeySave')}
+                          </GlassPillButton>
+                          {vpnSettings.aiHasApiKey && (
+                            <GlassPillButton
+                              size="sm"
+                              disabled={savingAiKey}
+                              icon={<Trash2 className="size-3.5" />}
+                              onClick={() => void handleSaveAiKey('')}
+                            >
+                              {t('settings.ai.apiKeyClear')}
+                            </GlassPillButton>
+                          )}
+                        </>
                       )}
                     </div>
 
@@ -1527,30 +1588,59 @@ export const SettingsView = memo(function SettingsView({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <GlassPillButton
-                      size="sm"
-                      data-ai-save-config=""
-                      data-ai-dirty={isAiDirty ? 'true' : 'false'}
-                      tone={isAiDirty ? 'accent' : 'default'}
-                      accentHex={accentHex}
-                      disabled={!isAiDirty}
-                      icon={isAiDirty ? undefined : <Check className="size-3.5" />}
-                      onClick={() => void handleSaveAiConfig()}
-                    >
-                      {isAiDirty ? t('settings.ai.saveConfig') : t('settings.savedBadge')}
-                    </GlassPillButton>
-                    {onOpenAiChat && (
+                    {buttonGlassLive ? (
+                      <GlassButton
+                        material="clear"
+                        size="sm"
+                        data-ai-save-config=""
+                        data-ai-dirty={isAiDirty ? 'true' : 'false'}
+                        disabled={!isAiDirty}
+                        icon={isAiDirty ? undefined : <Check className="size-3.5" />}
+                        iconPosition="start"
+                        className="!h-11 min-h-[44px] max-w-full !px-3.5 text-xs font-medium disabled:!opacity-55"
+                        onClick={() => void handleSaveAiConfig()}
+                      >
+                        {isAiDirty ? t('settings.ai.saveConfig') : t('settings.savedBadge')}
+                      </GlassButton>
+                    ) : (
                       <GlassPillButton
                         size="sm"
-                        data-ai-open-chat=""
-                        tone="accent"
+                        data-ai-save-config=""
+                        data-ai-dirty={isAiDirty ? 'true' : 'false'}
+                        tone={isAiDirty ? 'accent' : 'default'}
                         accentHex={accentHex}
-                        icon={<Sparkles className="size-3.5" />}
-                        onClick={() => void handleOpenAiChatWithAutoSave()}
+                        disabled={!isAiDirty}
+                        icon={isAiDirty ? undefined : <Check className="size-3.5" />}
+                        onClick={() => void handleSaveAiConfig()}
                       >
-                        {t('companion.aiOpen')}
+                        {isAiDirty ? t('settings.ai.saveConfig') : t('settings.savedBadge')}
                       </GlassPillButton>
                     )}
+                    {onOpenAiChat &&
+                      (buttonGlassLive ? (
+                        <GlassButton
+                          material="clear"
+                          size="sm"
+                          data-ai-open-chat=""
+                          icon={<Sparkles className="size-3.5 text-[var(--prisme-accent-ink)]" />}
+                          iconPosition="start"
+                          className="!h-11 min-h-[44px] max-w-full border border-[color-mix(in_srgb,var(--prisme-accent)_48%,transparent)] !px-3.5 text-xs font-semibold text-[var(--prisme-ink)]"
+                          onClick={() => void handleOpenAiChatWithAutoSave()}
+                        >
+                          {t('companion.aiOpen')}
+                        </GlassButton>
+                      ) : (
+                        <GlassPillButton
+                          size="sm"
+                          data-ai-open-chat=""
+                          tone="accent"
+                          accentHex={accentHex}
+                          icon={<Sparkles className="size-3.5" />}
+                          onClick={() => void handleOpenAiChatWithAutoSave()}
+                        >
+                          {t('companion.aiOpen')}
+                        </GlassPillButton>
+                      ))}
                   </div>
                 </div>
               </div>
@@ -1579,27 +1669,56 @@ export const SettingsView = memo(function SettingsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <GlassPillButton
-                  size="md"
-                  disabled={checkingUpdate}
-                  icon={<RefreshCw className={checkingUpdate ? 'size-4 animate-spin' : 'size-4'} />}
-                  onClick={() => void handleCheckUpdates()}
-                >
-                  {checkingUpdate ? t('settings.about.checking') : t('settings.about.checkUpdates')}
-                </GlassPillButton>
-
-                {appMeta.githubUrl && (
+                {buttonGlassLive ? (
+                  <GlassButton
+                    material="clear"
+                    size="md"
+                    disabled={checkingUpdate}
+                    icon={<RefreshCw className={checkingUpdate ? 'size-4 animate-spin' : 'size-4'} />}
+                    iconPosition="start"
+                    className="!h-11 min-h-[44px] max-w-full !px-4 text-xs font-medium"
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    {checkingUpdate ? t('settings.about.checking') : t('settings.about.checkUpdates')}
+                  </GlassButton>
+                ) : (
                   <GlassPillButton
                     size="md"
-                    icon={<ExternalLink className="size-4" />}
-                    onClick={() => {
-                      const res = concordRpc.openExternalUrl(appMeta.githubUrl)
-                      if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
-                    }}
+                    disabled={checkingUpdate}
+                    icon={<RefreshCw className={checkingUpdate ? 'size-4 animate-spin' : 'size-4'} />}
+                    onClick={() => void handleCheckUpdates()}
                   >
-                    {t('settings.about.openGithub')}
+                    {checkingUpdate ? t('settings.about.checking') : t('settings.about.checkUpdates')}
                   </GlassPillButton>
                 )}
+
+                {appMeta.githubUrl &&
+                  (buttonGlassLive ? (
+                    <GlassButton
+                      material="clear"
+                      size="md"
+                      icon={<ExternalLink className="size-4" />}
+                      iconPosition="start"
+                      className="!h-11 min-h-[44px] max-w-full !px-4 text-xs font-medium"
+                      onClick={() => {
+                        const res = concordRpc.openExternalUrl(appMeta.githubUrl)
+                        if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
+                      }}
+                    >
+                      {t('settings.about.openGithub')}
+                    </GlassButton>
+                  ) : (
+                    <GlassPillButton
+                      size="md"
+                      icon={<ExternalLink className="size-4" />}
+                      onClick={() => {
+                        const res = concordRpc.openExternalUrl(appMeta.githubUrl)
+                        if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
+                      }}
+                    >
+                      {t('settings.about.openGithub')}
+                    </GlassPillButton>
+                  ))}
               </div>
             </div>
 
@@ -1624,22 +1743,18 @@ export const SettingsView = memo(function SettingsView({
                         {t('settings.about.updateAvailable')}: v{updateResult.latestVersion}
                       </span>
                       {updateResult.releaseUrl && (
-                        <button
-                          type="button"
+                        <GlassPillButton
+                          size="sm"
+                          tone="accent"
+                          accentHex={accentHex}
+                          icon={<ExternalLink className="size-3.5" />}
                           onClick={() => {
                             const res = concordRpc.openExternalUrl(updateResult.releaseUrl!)
                             if (!res.ok) notifyError(res.error || t('errors.openBrowserFailed'))
                           }}
-                          className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
-                          style={{
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            color: accentHex,
-                          }}
                         >
-                          <ExternalLink className="size-3.5" />
-                          <span>{t('settings.about.openRelease')}</span>
-                        </button>
+                          {t('settings.about.openRelease')}
+                        </GlassPillButton>
                       )}
                     </div>
                     {updateResult.notes && (
@@ -1725,7 +1840,7 @@ export const SettingsView = memo(function SettingsView({
                 )}
               </div>
               <div data-settings-bypass-mode="" className="w-fit max-w-full">
-                {glassLive ? (
+                {staticGlassLive ? (
                   <GlassTabs<BypassMode>
                     aria-label={t('settings.vpn.routingTitle')}
                     size="md"
@@ -1786,7 +1901,7 @@ export const SettingsView = memo(function SettingsView({
               )}
             </div>
 
-            {glassLive ? (
+            {staticGlassLive ? (
               <GlassSelect
                 label={t('settings.vpn.mtuLabel')}
                 className="w-full"
@@ -1803,6 +1918,7 @@ export const SettingsView = memo(function SettingsView({
               />
             ) : (
               <GlassPopoverSelect
+                glassLive={false}
                 label={t('settings.vpn.mtuLabel')}
                 className="w-full"
                 value={String(vpnSettings.mtu)}
@@ -1843,7 +1959,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
 
             <div className="flex flex-col gap-2.5 border-t border-[var(--prisme-border)] pt-4">
-              {glassLive ? (
+              {staticGlassLive ? (
                 <GlassSelect
                   label={t('settings.vpn.mixedPort')}
                   className="w-full"
@@ -1884,6 +2000,7 @@ export const SettingsView = memo(function SettingsView({
                 />
               ) : (
                 <GlassPopoverSelect
+                  glassLive={false}
                   label={t('settings.vpn.mixedPort')}
                   className="w-full"
                   value={
@@ -2003,7 +2120,7 @@ export const SettingsView = memo(function SettingsView({
                   {t('settings.vpn.flushFakeIp')}
                 </GlassPillButton>
 
-                {glassLive ? (
+                {buttonGlassLive ? (
                   <GlassActionButton
                     size="lg"
                     material="tinted"
@@ -2060,7 +2177,7 @@ export const SettingsView = memo(function SettingsView({
               {t('settings.core.runtimeTitle')}
             </h2>
 
-            {glassLive ? (
+            {staticGlassLive ? (
               <GlassSelect
                 label={t('settings.core.logLevel')}
                 className="w-full"
@@ -2078,6 +2195,7 @@ export const SettingsView = memo(function SettingsView({
               />
             ) : (
               <GlassPopoverSelect
+                glassLive={false}
                 label={t('settings.core.logLevel')}
                 className="w-full"
                 value={vpnSettings.logLevel}
@@ -2094,7 +2212,7 @@ export const SettingsView = memo(function SettingsView({
               />
             )}
 
-            {glassLive ? (
+            {staticGlassLive ? (
               <GlassSelect
                 label={t('settings.core.findProcess')}
                 className="w-full"
@@ -2110,6 +2228,7 @@ export const SettingsView = memo(function SettingsView({
               />
             ) : (
               <GlassPopoverSelect
+                glassLive={false}
                 label={t('settings.core.findProcess')}
                 className="w-full"
                 value={vpnSettings.findProcessMode}
@@ -2201,7 +2320,7 @@ export const SettingsView = memo(function SettingsView({
             )}
 
             <div className="flex flex-col gap-1.5">
-              {glassLive ? (
+              {staticGlassLive ? (
                 <GlassSelect
                   label={stripRpcSuffix(t('settings.core.pressureLabel'))}
                   className="w-full"
@@ -2233,6 +2352,7 @@ export const SettingsView = memo(function SettingsView({
                 />
               ) : (
                 <GlassPopoverSelect
+                  glassLive={false}
                   label={stripRpcSuffix(t('settings.core.pressureLabel'))}
                   className="w-full"
                   value={pressureLevel}
@@ -2268,7 +2388,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {glassLive ? (
+              {buttonGlassLive ? (
                 <GlassActionButton
                   size="lg"
                   material="tinted"
@@ -2333,7 +2453,7 @@ export const SettingsView = memo(function SettingsView({
                   {t('studio.appearanceMode')}
                 </span>
                 <div className="w-fit max-w-full">
-                  {glassLive ? (
+                  {staticGlassLive ? (
                     <GlassTabs<ThemeMode>
                       aria-label={t('studio.appearanceMode')}
                       size="lg"
@@ -2478,7 +2598,7 @@ export const SettingsView = memo(function SettingsView({
                     {t('settings.appearance.tabMotion')}
                   </span>
                   <div data-settings-tab-motion="" className="w-fit max-w-full">
-                    {glassLive ? (
+                    {staticGlassLive ? (
                       <GlassTabs<TabTransitionStyle>
                         aria-label={t('settings.appearance.tabMotion')}
                         size="md"
@@ -2524,7 +2644,7 @@ export const SettingsView = memo(function SettingsView({
                   <span className="absolute right-4 -bottom-8 size-32 rounded-full bg-sky-400/50" />
                 </div>
 
-                {glassLive ? (
+                {staticGlassLive ? (
                   <GlassCard
                     tint={Math.max(0.18, Math.min(0.92, draftGlassTint / 100))}
                     blur={draftGlassBlur}
@@ -2599,7 +2719,7 @@ export const SettingsView = memo(function SettingsView({
               </h2>
 
               <div className="flex flex-wrap items-center gap-3">
-                {glassLive ? (
+                {buttonGlassLive ? (
                   <GlassActionButton
                     size="lg"
                     material={importingPack ? 'clear' : 'tinted'}
@@ -2807,27 +2927,46 @@ export const SettingsView = memo(function SettingsView({
 
         <div
           aria-hidden={!prefs.labEnabled}
-          className={`grid transition-[grid-template-rows,opacity] duration-300 ease-[var(--ease-glass)] motion-reduce:transition-none ${
+          className={`-mx-2 grid transition-[grid-template-rows,opacity] duration-300 ease-[var(--ease-glass)] motion-reduce:transition-none ${
             prefs.labEnabled
               ? 'grid-rows-[1fr] opacity-100'
               : 'pointer-events-none grid-rows-[0fr] opacity-0'
           }`}
         >
-          <div className="overflow-hidden">
-            <button
-              type="button"
-              data-settings-open-lab=""
-              tabIndex={prefs.labEnabled ? 0 : -1}
-              disabled={!prefs.labEnabled}
-              onClick={() => onOpenLab?.()}
-              className="crystal-capsule lg-press flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-tile)] px-4 text-sm font-semibold text-[var(--prisme-ink)] active:scale-[0.98]"
-            >
-              <span className="flex min-w-0 items-center gap-2.5">
-                <FlaskConical className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
-                <span className="truncate">{t('settings.lab.open')}</span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-[var(--prisme-ink-muted)]" />
-            </button>
+          <div className={prefs.labEnabled ? 'overflow-visible' : 'overflow-hidden'}>
+            <div className="px-2 py-1.5">
+              {buttonGlassLive && prefs.labEnabled ? (
+                <GlassButton
+                  material="clear"
+                  size="md"
+                  data-settings-open-lab=""
+                  tabIndex={0}
+                  onClick={() => onOpenLab?.()}
+                  className="!flex !h-12 min-h-[48px] w-full !justify-between gap-3 rounded-[var(--r-tile)] !px-4 text-sm font-semibold [&>[data-glass-in]]:min-w-0"
+                >
+                  <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <FlaskConical className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
+                    <span className="truncate">{t('settings.lab.open')}</span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 opacity-70" />
+                </GlassButton>
+              ) : (
+                <button
+                  type="button"
+                  data-settings-open-lab=""
+                  tabIndex={prefs.labEnabled ? 0 : -1}
+                  disabled={!prefs.labEnabled}
+                  onClick={() => onOpenLab?.()}
+                  className="crystal-glass-btn lg-press flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-tile)] px-4 text-sm font-semibold text-[var(--prisme-ink)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span className="relative z-10 flex min-w-0 items-center gap-2.5">
+                    <FlaskConical className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
+                    <span className="truncate">{t('settings.lab.open')}</span>
+                  </span>
+                  <ChevronRight className="relative z-10 size-4 shrink-0 text-[var(--prisme-ink-muted)]" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </section>

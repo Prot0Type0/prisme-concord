@@ -82,6 +82,7 @@ import type {
 
 interface OverviewViewProps {
   isActive?: boolean
+  tabSettled?: boolean
   appHidden?: boolean
   suspendLive2d?: boolean
   activeChainLabel?: string
@@ -395,6 +396,7 @@ const parseIpSummary = parseOutboundIpSummary
 
 export const OverviewView = memo(function OverviewView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   suspendLive2d = false,
   activeChainLabel,
@@ -444,7 +446,8 @@ export const OverviewView = memo(function OverviewView({
 }: OverviewViewProps) {
   const { t } = useI18n()
   const liveActive = isActive && !appHidden
-  const glassLive = liveActive && !prefs.reducedEffects
+  const staticGlassLive = liveActive && !prefs.reducedEffects
+  const glassLive = staticGlassLive && tabSettled
   const [internalEditing, setInternalEditing] = useState(false)
   const editing = controlledEditing !== undefined ? controlledEditing : internalEditing
   const setEditing = (next: boolean) => {
@@ -1780,7 +1783,7 @@ export const OverviewView = memo(function OverviewView({
                         iconPosition="start"
                         data-overview-add-profile-cta=""
                         title={t('overview.addProfileToStart')}
-                        className="max-w-full !px-3 bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] [&>[data-glass-in]]:min-w-0"
+                        className="!h-[42px] !min-h-[42px] max-w-full !px-3.5 bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] [&>[data-glass-in]]:min-w-0"
                         onClick={() => onOpenProfiles?.()}
                       >
                         <span className="min-w-0 truncate">{t('overview.addProfileToStart')}</span>
@@ -1791,7 +1794,7 @@ export const OverviewView = memo(function OverviewView({
                         data-overview-add-profile-cta=""
                         title={t('overview.addProfileToStart')}
                         onClick={() => onOpenProfiles?.()}
-                        className="lg-press inline-flex h-8 max-w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[var(--prisme-primary-fill)] px-3 text-[13px] font-semibold text-[var(--prisme-on-primary)] shadow-sm transition-[transform,opacity] duration-150 active:scale-[0.97]"
+                        className="lg-press inline-flex h-[42px] min-h-[42px] max-w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[var(--prisme-primary-fill)] px-3.5 text-[13px] font-semibold text-[var(--prisme-on-primary)] shadow-sm transition-[transform,opacity] duration-150 active:scale-[0.97]"
                       >
                         <FolderPlus className="size-3.5 shrink-0" />
                         <span className="min-w-0 truncate">{t('overview.addProfileToStart')}</span>
@@ -1799,7 +1802,7 @@ export const OverviewView = memo(function OverviewView({
                     )
                   ) : glassLive ? (
                     <GlassActionButton
-                      size="sm"
+                      size="md"
                       material={isBusy ? 'clear' : 'tinted'}
                       resetKey={vpn.state}
                       resetAfter={900}
@@ -1814,13 +1817,13 @@ export const OverviewView = memo(function OverviewView({
                       pendingLabel={isConnected ? t('vpn.stopping') : t('vpn.starting')}
                       successLabel={isConnected ? t('vpn.stopped') : t('vpn.connected')}
                       data-overview-vpn-cta={vpn.state}
-                      className={
+                      className={`!pl-4 ${
                         isBusy
                           ? ''
                           : isConnected
                             ? 'bg-emerald-700 text-white dark:bg-emerald-500 dark:text-neutral-950'
                             : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                      }
+                      }`}
                       onAction={onToggleVpn}
                     >
                       {vpn.state === 'STARTING'
@@ -1835,7 +1838,7 @@ export const OverviewView = memo(function OverviewView({
                       disabled={isBusy}
                       data-overview-vpn-cta={vpn.state}
                       onClick={() => void onToggleVpn()}
-                      className={`lg-press inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold transition-[transform,color,background-color,border-color,opacity] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${
+                      className={`lg-press inline-flex h-10 min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-[13px] font-semibold transition-[transform,color,background-color,border-color,opacity] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${
                         isBusy
                           ? 'crystal-capsule'
                           : isConnected
@@ -2084,7 +2087,7 @@ export const OverviewView = memo(function OverviewView({
                       {t('vpn.routingMode')}
                     </span>
                     <div className="w-full">
-                      {glassLive ? (
+                      {staticGlassLive ? (
                         <GlassTabs<TunnelMode>
                           aria-label={t('vpn.routingMode')}
                           size="lg"
@@ -2497,6 +2500,7 @@ export const OverviewView = memo(function OverviewView({
               ) : (
                 <LiveCompanionStageSlot
                   isActive={liveActive}
+                  glassLive={glassLive}
                   fallbackTraffic={traffic}
                   activePack={activePack}
                   vpnState={vpn.state}
@@ -2559,48 +2563,91 @@ export const OverviewView = memo(function OverviewView({
 
                 <div className={`flex shrink-0 flex-wrap items-center gap-1.5 ${isHalf ? 'w-full' : 'ml-auto'}`}>
                   {aiEnabled && onOpenAiChat ? (
-                    <button
-                      type="button"
-                      data-companion-ai-btn=""
-                      aria-label={t('companion.aiOpen')}
-                      onClick={onOpenAiChat}
-                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
-                      style={{
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: 'var(--prisme-accent-ink)',
-                      }}
-                    >
-                      <Sparkles className="size-3.5 shrink-0" />
-                      <span>{isHalf ? 'AI' : t('nav.companion.short')}</span>
-                    </button>
+                    glassLive ? (
+                      <GlassButton
+                        size="sm"
+                        material="clear"
+                        data-companion-ai-btn=""
+                        aria-label={t('companion.aiOpen')}
+                        icon={<Sparkles className="size-3.5 shrink-0" style={{ color: accentHex }} />}
+                        iconPosition="start"
+                        onClick={onOpenAiChat}
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--prisme-accent) 48%, transparent)',
+                        }}
+                        className="!h-11 !min-h-[44px] !px-3.5 border text-xs font-semibold [&>[data-glass-in]]:min-w-0"
+                      >
+                        <span className="min-w-0 truncate">{isHalf ? 'AI' : t('nav.companion.short')}</span>
+                      </GlassButton>
+                    ) : (
+                      <GlassPillButton
+                        size="sm"
+                        tone="accent"
+                        accentHex={accentHex}
+                        data-companion-ai-btn=""
+                        aria-label={t('companion.aiOpen')}
+                        icon={<Sparkles className="size-3.5 shrink-0" />}
+                        onClick={onOpenAiChat}
+                      >
+                        {isHalf ? 'AI' : t('nav.companion.short')}
+                      </GlassPillButton>
+                    )
                   ) : !aiEnabled && onEnableLocalCompanion ? (
-                    <button
-                      type="button"
-                      data-companion-enable-local-btn=""
-                      onClick={onEnableLocalCompanion}
-                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
-                      style={{
-                        borderColor: accentHex,
-                        backgroundColor: 'var(--prisme-accent-soft)',
-                        color: 'var(--prisme-accent-ink)',
-                      }}
-                    >
-                      <Sparkles className="size-3.5 shrink-0" />
-                      <span className="truncate">{t('companion.enableLocalCta')}</span>
-                    </button>
+                    glassLive ? (
+                      <GlassButton
+                        size="sm"
+                        material="clear"
+                        data-companion-enable-local-btn=""
+                        icon={<Sparkles className="size-3.5 shrink-0" style={{ color: accentHex }} />}
+                        iconPosition="start"
+                        onClick={onEnableLocalCompanion}
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--prisme-accent) 48%, transparent)',
+                        }}
+                        className="!h-11 !min-h-[44px] max-w-full !px-3.5 border text-xs font-semibold [&>[data-glass-in]]:min-w-0"
+                      >
+                        <span className="min-w-0 truncate">{t('companion.enableLocalCta')}</span>
+                      </GlassButton>
+                    ) : (
+                      <GlassPillButton
+                        size="sm"
+                        tone="accent"
+                        accentHex={accentHex}
+                        data-companion-enable-local-btn=""
+                        icon={<Sparkles className="size-3.5 shrink-0" />}
+                        onClick={onEnableLocalCompanion}
+                        className="max-w-full [&>span:last-child]:truncate"
+                      >
+                        {t('companion.enableLocalCta')}
+                      </GlassPillButton>
+                    )
                   ) : null}
 
-                  <button
-                    type="button"
-                    onClick={onOpenStudio}
-                    className={`lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
-                      isHalf ? 'flex-1' : ''
-                    }`}
-                  >
-                    <span className="truncate">{t('stage.openStudio')}</span>
-                    <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)]" />
-                  </button>
+                  {glassLive ? (
+                    <GlassButton
+                      size="sm"
+                      material="clear"
+                      icon={<ChevronRight className="size-3.5 shrink-0 opacity-70" />}
+                      iconPosition="end"
+                      onClick={onOpenStudio}
+                      className={`!h-11 !min-h-[44px] !px-3.5 text-xs font-medium [&>[data-glass-in]]:min-w-0 ${
+                        isHalf ? 'flex-1' : ''
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">{t('stage.openStudio')}</span>
+                    </GlassButton>
+                  ) : (
+                    <GlassPillButton
+                      size="sm"
+                      onClick={onOpenStudio}
+                      className={isHalf ? 'flex-1' : ''}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-1">
+                        <span className="min-w-0 truncate">{t('stage.openStudio')}</span>
+                        <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)]" />
+                      </span>
+                    </GlassPillButton>
+                  )}
                 </div>
               </div>
             )
@@ -2826,44 +2873,41 @@ export const OverviewView = memo(function OverviewView({
             </p>
 
             <div className="flex shrink-0 items-center justify-end gap-2">
-              <button
-                type="button"
+              <GlassPillButton
+                size="sm"
                 data-overview-reset-layout=""
+                icon={<RotateCcw className="size-3.5 shrink-0" />}
                 onClick={handleResetLayout}
-                className="lg-press inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                className="whitespace-nowrap"
               >
-                <RotateCcw className="size-3.5 shrink-0" />
-                <span>{t('overview.resetLayout')}</span>
-              </button>
+                {t('overview.resetLayout')}
+              </GlassPillButton>
 
-              <button
-                type="button"
+              <GlassPillButton
+                size="sm"
+                tone="accent"
+                accentHex={accentHex}
                 data-overview-edit-done=""
                 data-edit-layout-toggle="on"
+                icon={<Check className="size-3.5 shrink-0" />}
                 onClick={() => toggleEditMode(false)}
-                className="lg-press inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
-                style={{
-                  borderColor: accentHex,
-                  backgroundColor: 'var(--prisme-accent-soft)',
-                  color: 'var(--prisme-accent-ink)',
-                }}
+                className="shrink-0 whitespace-nowrap"
               >
-                <Check className="size-3.5 shrink-0" />
-                <span>{t('overview.editDone')}</span>
-              </button>
+                {t('overview.editDone')}
+              </GlassPillButton>
             </div>
           </>
         ) : (
-          <button
-            type="button"
+          <GlassPillButton
+            size="sm"
             data-overview-edit-toggle=""
             data-edit-layout-toggle="off"
+            icon={<SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />}
             onClick={() => toggleEditMode(true)}
-            className="lg-press inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-[var(--prisme-bg-subpanel)] px-3 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:text-[var(--prisme-ink)] active:scale-[0.97]"
+            className="whitespace-nowrap"
           >
-            <SlidersHorizontal className="size-3.5 shrink-0" style={{ color: accentHex }} />
-            <span>{t('overview.editLayout')}</span>
-          </button>
+            {t('overview.editLayout')}
+          </GlassPillButton>
         )}
       </div>
 

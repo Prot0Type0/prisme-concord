@@ -23,6 +23,7 @@ import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassLayer, type GlassOptics } from '@/components/liquid-glass/glass-layer'
 import { GlassField } from '@/components/GlassField'
+import { GlassPillButton } from '@/components/GlassPillButton'
 import { getDelayTextClass } from '@/lib/format'
 import { CRYSTAL_GLASS_OPTICS } from '@/lib/glass-optics'
 import { useI18n } from '@/lib/i18n'
@@ -31,6 +32,7 @@ import type { GroupInfo, ProxyGroups, TunnelMode } from '@/lib/types'
 
 interface ProxiesViewProps {
   isActive?: boolean
+  tabSettled?: boolean
   appHidden?: boolean
   reducedEffects?: boolean
   batchProgress?: { done: number; total: number } | null
@@ -66,6 +68,7 @@ type RegionCode = 'HK' | 'JP' | 'SG' | 'TW' | 'US' | 'EU' | 'KR' | 'OTHER'
 const DENSITY_KEY = 'prisme-proxy-density-v1'
 const SORT_KEY = 'prisme-proxy-sort-v1'
 const HIDE_TIMEOUT_KEY = 'prisme-proxy-hide-timeout-v1'
+const PROXY_PAGE_SIZE = 80
 
 const NESTED_GROUP_TYPES = new Set(['URLTest', 'Selector', 'Fallback', 'LoadBalance', 'Relay'])
 
@@ -387,6 +390,7 @@ const SORT_CYCLE: ProxySortMode[] = ['default', 'latency', 'name']
 
 export const ProxiesView = memo(function ProxiesView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   reducedEffects = false,
   batchProgress = null,
@@ -407,7 +411,10 @@ export const ProxiesView = memo(function ProxiesView({
 }: ProxiesViewProps) {
   const { t } = useI18n()
   const glassActive = isActive && !appHidden
-  const glassLive = glassActive && !reducedEffects
+  const staticGlassLive = glassActive && !reducedEffects
+  const glassLive = staticGlassLive && tabSettled
+  const isActiveRef = useRef(isActive)
+  isActiveRef.current = isActive
   const activeGroupPillOptics = useMemo<GlassOptics>(
     () => ({
       ...CRYSTAL_GLASS_OPTICS,
@@ -457,9 +464,11 @@ export const ProxiesView = memo(function ProxiesView({
   const [testingNodes, setTestingNodes] = useState<Record<string, boolean>>({})
   const [showScrollTop, setShowScrollTop] = useState(false)
   const [locatedNodeName, setLocatedNodeName] = useState<string | null>(null)
+  const [visibleNodeCount, setVisibleNodeCount] = useState(PROXY_PAGE_SIZE)
 
   const nodeCardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const groupTabRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const loadMoreNodesRef = useRef<HTMLDivElement | null>(null)
   const pendingLocateNodeRef = useRef<string | null>(null)
   const locateTimerRef = useRef<number | null>(null)
 
@@ -531,6 +540,22 @@ export const ProxiesView = memo(function ProxiesView({
       }
     }
   }, [isActive, clearLongPress, clearLocateHighlight])
+
+  // Trim rendered proxy window only on explicit memory trim while off-tab (preserves saved scrollY across routine tab switches)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMemoryTrim = () => {
+      if (!isActiveRef.current) {
+        setVisibleNodeCount(PROXY_PAGE_SIZE)
+      }
+    }
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    return () => window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+  }, [])
+
+  useEffect(() => {
+    setVisibleNodeCount(PROXY_PAGE_SIZE)
+  }, [selectedGroupName, query, regionFilter, hideTimeout, sortMode])
 
   // Track scroll depth ONLY while Proxies tab is active for one-handed floating quick-actions
   useEffect(() => {
@@ -681,6 +706,28 @@ export const ProxiesView = memo(function ProxiesView({
     return { filteredMembers: list, hiddenTimeoutCount: timeoutHidden }
   }, [allMembers, nodeTypeMap, regionFilter, pinnedSet, hideTimeout, delays, query, sortMode])
 
+  const visibleMembers = useMemo(
+    () => filteredMembers.slice(0, visibleNodeCount),
+    [filteredMembers, visibleNodeCount]
+  )
+  const hasMoreNodes = visibleNodeCount < filteredMembers.length
+
+  useEffect(() => {
+    if (!isActive || appHidden || !hasMoreNodes) return
+    const sentinel = loadMoreNodesRef.current
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleNodeCount((prev) => Math.min(filteredMembers.length, prev + PROXY_PAGE_SIZE))
+        }
+      },
+      { rootMargin: '400px' }
+    )
+    io.observe(sentinel)
+    return () => io.disconnect()
+  }, [isActive, appHidden, hasMoreNodes, filteredMembers.length, visibleNodeCount])
+
   const testableMembers = useMemo(
     () => allMembers.filter((n) => n !== 'REJECT'),
     [allMembers]
@@ -707,14 +754,25 @@ export const ProxiesView = memo(function ProxiesView({
     return true
   }, [])
 
-  // Finish deferred locate after conflicting search/region/hideTimeout filters clear
+  // Finish deferred locate after conflicting search/region/hideTimeout filters clear or window expands
   useEffect(() => {
     const pending = pendingLocateNodeRef.current
     if (!pending) return
+    const idx = filteredMembers.findIndex((m) => m.name === pending)
+    if (idx < 0) {
+      if (!query && regionFilter === 'ALL' && !hideTimeout) {
+        pendingLocateNodeRef.current = null
+      }
+      return
+    }
+    if (idx >= visibleNodeCount) {
+      setVisibleNodeCount(Math.min(filteredMembers.length, idx + PROXY_PAGE_SIZE))
+      return
+    }
     if (scrollAndHighlightNode(pending)) {
       pendingLocateNodeRef.current = null
     }
-  }, [filteredMembers, density, selectedGroupName, scrollAndHighlightNode])
+  }, [filteredMembers, visibleNodeCount, density, selectedGroupName, query, regionFilter, hideTimeout, scrollAndHighlightNode])
 
   const handleSetHideTimeout = useCallback((next: boolean) => {
     setHideTimeout(next)
@@ -728,20 +786,32 @@ export const ProxiesView = memo(function ProxiesView({
   const handleLocateActive = useCallback(() => {
     const target = activeGroup?.now
     if (!target) return
-    const isVisible = filteredMembers.some((m) => m.name === target)
-    if (isVisible && scrollAndHighlightNode(target)) {
+    const idx = filteredMembers.findIndex((m) => m.name === target)
+    if (idx >= 0) {
+      if (idx >= visibleNodeCount) {
+        pendingLocateNodeRef.current = target
+        setVisibleNodeCount(Math.min(filteredMembers.length, idx + PROXY_PAGE_SIZE))
+        return
+      }
+      if (scrollAndHighlightNode(target)) {
+        pendingLocateNodeRef.current = null
+        return
+      }
+    }
+    // Clear conflicting filters so the active node becomes visible and centered; abort if none apply
+    const d = delays[target]
+    const shouldClearTimeout = hideTimeout && typeof d === 'number' && d < 0
+    if (!query && regionFilter === 'ALL' && !shouldClearTimeout) {
       pendingLocateNodeRef.current = null
       return
     }
-    // Clear conflicting filters so the active node becomes visible and centered
     pendingLocateNodeRef.current = target
     if (query) setQuery('')
     if (regionFilter !== 'ALL') setRegionFilter('ALL')
-    const d = delays[target]
-    if (hideTimeout && typeof d === 'number' && d < 0) {
+    if (shouldClearTimeout) {
       handleSetHideTimeout(false)
     }
-  }, [activeGroup?.now, filteredMembers, scrollAndHighlightNode, query, regionFilter, delays, hideTimeout, handleSetHideTimeout])
+  }, [activeGroup?.now, filteredMembers, visibleNodeCount, scrollAndHighlightNode, query, regionFilter, delays, hideTimeout, handleSetHideTimeout])
 
   const drillIntoGroup = useCallback(
     (childGroupName: string) => {
@@ -1003,7 +1073,7 @@ export const ProxiesView = memo(function ProxiesView({
             {/* Row 2: Compact WebGL2 GlassInput (or 0-WebGL GlassField in Lite Mode) + Locate Active + Sort + Density */}
             <div className="flex items-center gap-2">
               <div className="min-w-0 flex-1">
-                {glassLive ? (
+                {staticGlassLive ? (
                   <GlassInput
                     id="proxy-search-input"
                     size="md"
@@ -1208,368 +1278,398 @@ export const ProxiesView = memo(function ProxiesView({
             </div>
           )}
 
-          {/* Node Cards: High-Density Multi-Column Frosted Glass `.bento-panel` Grid OR Detailed List */}
+          {/* Node Cards: High-Density Multi-Column Crystal `.bento-tile` Grid OR Detailed List (incremental 80+80 windowing) */}
           {filteredMembers.length === 0 ? (
             <div className="bento-panel rounded-[var(--r-panel)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
               {t('proxies.empty')}
             </div>
-          ) : density === 'compact' ? (
-            <div
-              data-proxy-grid="compact"
-              className="grid grid-cols-2 gap-2 pb-16 min-[700px]:grid-cols-3 lg:grid-cols-4"
-            >
-              {filteredMembers.map(({ name: nodeName, info, region }) => {
-                const isSelected = activeGroup?.now === nodeName
-                const isLocated = locatedNodeName === nodeName
-                const isPinned = pinnedSet.has(nodeName)
-                const delayVal = delays[nodeName]
-                const latency = formatProxyLatency(delayVal, t('proxies.timeout'), t('proxies.error'))
-                const isTesting = Boolean(testingNodes[nodeName])
-                const badge = shortBadgeForNode(nodeName, region, info?.type)
-                const display = cleanNodeDisplayMap.get(nodeName)
-                const displayName = display?.displayName ?? formatCleanNodeName(nodeName, region, info?.type)
-                const protocolLabel = display?.protocolVariant
-                  ? `${info?.type ?? 'Proxy'} · ${display.protocolVariant}`
-                  : (info?.type ?? 'Proxy')
-                const rawChild = groupByName.get(nodeName)
-                const childGroup =
-                  rawChild &&
-                  rawChild.name !== activeGroup?.name &&
-                  NESTED_GROUP_TYPES.has(rawChild.type)
-                    ? rawChild
-                    : null
+          ) : (
+            <div className="flex flex-col gap-3 pb-16">
+              {density === 'compact' ? (
+                <div
+                  data-proxy-grid="compact"
+                  data-total-filtered={filteredMembers.length}
+                  data-rendered-nodes={visibleMembers.length}
+                  className="grid grid-cols-2 gap-2 min-[700px]:grid-cols-3 lg:grid-cols-4"
+                >
+                  {visibleMembers.map(({ name: nodeName, info, region }) => {
+                    const isSelected = activeGroup?.now === nodeName
+                    const isLocated = locatedNodeName === nodeName
+                    const isPinned = pinnedSet.has(nodeName)
+                    const delayVal = delays[nodeName]
+                    const latency = formatProxyLatency(delayVal, t('proxies.timeout'), t('proxies.error'))
+                    const isTesting = Boolean(testingNodes[nodeName])
+                    const badge = shortBadgeForNode(nodeName, region, info?.type)
+                    const display = cleanNodeDisplayMap.get(nodeName)
+                    const displayName = display?.displayName ?? formatCleanNodeName(nodeName, region, info?.type)
+                    const protocolLabel = display?.protocolVariant
+                      ? `${info?.type ?? 'Proxy'} · ${display.protocolVariant}`
+                      : (info?.type ?? 'Proxy')
+                    const rawChild = groupByName.get(nodeName)
+                    const childGroup =
+                      rawChild &&
+                      rawChild.name !== activeGroup?.name &&
+                      NESTED_GROUP_TYPES.has(rawChild.type)
+                        ? rawChild
+                        : null
 
-                return (
-                  <div
-                    key={nodeName}
-                    ref={(node) => {
-                      if (node) nodeCardRefs.current.set(nodeName, node)
-                      else nodeCardRefs.current.delete(nodeName)
-                    }}
-                    data-proxy-card="compact"
-                    data-proxy-selected={isSelected ? 'true' : undefined}
-                    className={`bento-panel lg-press group prisme-cv-proxy relative flex min-h-[58px] select-none flex-col justify-between rounded-[var(--r-tile)] px-2.5 py-2 transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.97] ${
-                      isLocated
-                        ? 'ring-2 ring-[var(--prisme-accent)] ring-offset-2 ring-offset-transparent'
-                        : ''
-                    }`}
-                    style={
-                      isSelected
-                        ? {
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            boxShadow:
-                              'inset 0 0 0 1.5px var(--prisme-accent), 0 6px 18px -10px var(--prisme-accent)',
-                          }
-                        : undefined
-                    }
-                    onContextMenu={(e) => e.preventDefault()}
-                    onPointerDown={(e) => {
-                      updatePressLightCoords(e)
-                      if (e.pointerType === 'mouse' && e.button !== 0) return
-                      const target = e.target as HTMLElement | null
-                      if (target?.closest('[data-card-aux-btn]')) return
-                      longPressTriggeredRef.current = false
-                      clearLongPress()
-                      longPressPointerRef.current = {
-                        pointerId: e.pointerId,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                      }
-                      longPressTimerRef.current = window.setTimeout(() => {
-                        longPressTimerRef.current = null
-                        longPressPointerRef.current = null
-                        longPressTriggeredRef.current = true
-                        try {
-                          navigator.vibrate?.(10)
-                        } catch {
-                          // ignore unsupported vibration
+                    return (
+                      <div
+                        key={nodeName}
+                        ref={(node) => {
+                          if (node) nodeCardRefs.current.set(nodeName, node)
+                          else nodeCardRefs.current.delete(nodeName)
+                        }}
+                        data-proxy-card="compact"
+                        data-proxy-selected={isSelected ? 'true' : undefined}
+                        className={`bento-tile lg-press group prisme-cv-proxy relative flex min-h-[58px] select-none flex-col justify-between rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] px-2.5 py-2 transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.97] ${
+                          isLocated
+                            ? 'ring-2 ring-[var(--prisme-accent)] ring-offset-2 ring-offset-transparent'
+                            : ''
+                        }`}
+                        style={
+                          isSelected
+                            ? {
+                                borderColor: accentHex,
+                                backgroundColor: 'var(--prisme-accent-soft)',
+                                boxShadow:
+                                  'inset 0 0 0 1.5px var(--prisme-accent), 0 6px 18px -10px var(--prisme-accent)',
+                              }
+                            : undefined
                         }
-                        onTogglePin(nodeName)
-                      }, 460)
-                    }}
-                    onPointerMove={(e) => {
-                      const lp = longPressPointerRef.current
-                      if (!lp || lp.pointerId !== e.pointerId) return
-                      if (Math.hypot(e.clientX - lp.startX, e.clientY - lp.startY) > 8) {
-                        clearLongPress()
-                      }
-                    }}
-                    onPointerUp={finishLongPressPointer}
-                    onPointerLeave={finishLongPressPointer}
-                    onPointerCancel={finishLongPressPointer}
-                  >
-                    {/* Row 1: Region badge + clean 1-line truncated node name + ★ pin (only shown when pinned or hovered/focused) */}
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={!canSelectInActiveGroup}
-                        title={nodeName}
-                        aria-label={nodeName}
-                        onClick={() => {
-                          if (longPressTriggeredRef.current) {
-                            longPressTriggeredRef.current = false
-                            return
+                        onContextMenu={(e) => e.preventDefault()}
+                        onPointerDown={(e) => {
+                          updatePressLightCoords(e)
+                          if (e.pointerType === 'mouse' && e.button !== 0) return
+                          const target = e.target as HTMLElement | null
+                          if (target?.closest('[data-card-aux-btn]')) return
+                          longPressTriggeredRef.current = false
+                          clearLongPress()
+                          longPressPointerRef.current = {
+                            pointerId: e.pointerId,
+                            startX: e.clientX,
+                            startY: e.clientY,
                           }
-                          if (activeGroup && canSelectInActiveGroup) {
-                            void onSelectProxy(activeGroup.name, nodeName)
+                          longPressTimerRef.current = window.setTimeout(() => {
+                            longPressTimerRef.current = null
+                            longPressPointerRef.current = null
+                            longPressTriggeredRef.current = true
+                            try {
+                              navigator.vibrate?.(10)
+                            } catch {
+                              // ignore unsupported vibration
+                            }
+                            onTogglePin(nodeName)
+                          }, 460)
+                        }}
+                        onPointerMove={(e) => {
+                          const lp = longPressPointerRef.current
+                          if (!lp || lp.pointerId !== e.pointerId) return
+                          if (Math.hypot(e.clientX - lp.startX, e.clientY - lp.startY) > 8) {
+                            clearLongPress()
                           }
                         }}
-                        className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${
-                          canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
-                        }`}
+                        onPointerUp={finishLongPressPointer}
+                        onPointerLeave={finishLongPressPointer}
+                        onPointerCancel={finishLongPressPointer}
                       >
-                        <span
-                          className="inline-flex shrink-0 items-center justify-center rounded px-1 py-0.5 font-mono text-[9.5px] font-bold tracking-tight"
-                          style={{
-                            backgroundColor: isSelected ? accentHex : 'var(--prisme-accent-soft)',
-                            color: isSelected ? '#ffffff' : accentHex,
-                          }}
-                        >
-                          {badge}
-                        </span>
-                        <span className="truncate text-[12px] leading-tight font-semibold">
-                          {displayName}
-                        </span>
-                      </button>
+                        {/* Row 1: Region badge + clean 1-line truncated node name + ★ pin (only shown when pinned or hovered/focused) */}
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!canSelectInActiveGroup}
+                            title={nodeName}
+                            aria-label={nodeName}
+                            onClick={() => {
+                              if (longPressTriggeredRef.current) {
+                                longPressTriggeredRef.current = false
+                                return
+                              }
+                              if (activeGroup && canSelectInActiveGroup) {
+                                void onSelectProxy(activeGroup.name, nodeName)
+                              }
+                            }}
+                            className={`flex min-w-0 flex-1 items-center gap-1.5 text-left ${
+                              canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                            }`}
+                          >
+                            <span
+                              className="inline-flex shrink-0 items-center justify-center rounded px-1 py-0.5 font-mono text-[9.5px] font-bold tracking-tight"
+                              style={{
+                                backgroundColor: isSelected ? accentHex : 'var(--prisme-accent-soft)',
+                                color: isSelected ? '#ffffff' : accentHex,
+                              }}
+                            >
+                              {badge}
+                            </span>
+                            <span className="truncate text-[12px] leading-tight font-semibold">
+                              {displayName}
+                            </span>
+                          </button>
 
-                      <button
-                        type="button"
-                        data-card-aux-btn=""
-                        aria-label={isPinned ? t('proxies.pinned') : t('proxies.pin')}
-                        aria-pressed={isPinned}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onTogglePin(nodeName)
-                        }}
-                        className={`-m-1.5 inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-1.5 transition-[opacity,transform,color,background-color,border-color] duration-150 hover:bg-black/[0.06] active:scale-[0.97] dark:hover:bg-white/[0.1] ${
-                          isPinned
-                            ? 'opacity-100'
-                            : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100'
-                        }`}
-                        style={{
-                          color: isPinned ? accentHex : 'var(--prisme-ink-subtle)',
-                        }}
-                      >
-                        <Star className={`size-3.5 ${isPinned ? 'fill-current' : ''}`} />
-                      </button>
-                    </div>
-
-                    {/* Row 2: Micro protocol + nested group target + drill-down chevron + calibrated latency */}
-                    <div className="mt-1 flex items-center justify-between gap-1">
-                      <button
-                        type="button"
-                        disabled={!canSelectInActiveGroup}
-                        title={childGroup?.now ? `${nodeName} → ${childGroup.now}` : nodeName}
-                        aria-label={nodeName}
-                        onClick={() => {
-                          if (longPressTriggeredRef.current) {
-                            longPressTriggeredRef.current = false
-                            return
-                          }
-                          if (activeGroup && canSelectInActiveGroup) {
-                            void onSelectProxy(activeGroup.name, nodeName)
-                          }
-                        }}
-                        className={`flex min-w-0 flex-1 items-center gap-1 text-left ${
-                          canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
-                        }`}
-                      >
-                        {isSelected && (
-                          <Check
-                            className="size-3 shrink-0"
-                            style={{ color: accentHex }}
-                            aria-label={t('proxies.current')}
-                          />
-                        )}
-                        <span className="truncate font-mono text-[10px] uppercase text-[var(--prisme-ink-muted)]">
-                          {childGroup?.now ? `→ ${childGroup.now}` : protocolLabel}
-                        </span>
-                      </button>
-
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        {childGroup && (
                           <button
                             type="button"
                             data-card-aux-btn=""
-                            data-proxy-open-group={childGroup.name}
-                            aria-label={`${t('proxies.openGroup')}: ${childGroup.name}`}
-                            title={t('proxies.openGroup')}
+                            aria-label={isPinned ? t('proxies.pinned') : t('proxies.pin')}
+                            aria-pressed={isPinned}
                             onClick={(e) => {
                               e.stopPropagation()
-                              drillIntoGroup(childGroup.name)
+                              onTogglePin(nodeName)
                             }}
-                            className="-my-1.5 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.06] hover:text-[var(--prisme-ink)] dark:hover:bg-white/[0.1]"
+                            className={`-m-1.5 inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-1.5 transition-[opacity,transform,color,background-color,border-color] duration-150 hover:bg-black/[0.06] active:scale-[0.97] dark:hover:bg-white/[0.1] ${
+                              isPinned
+                                ? 'opacity-100'
+                                : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100'
+                            }`}
+                            style={{
+                              color: isPinned ? accentHex : 'var(--prisme-ink-subtle)',
+                            }}
                           >
-                            <ChevronRight className="size-3.5" />
+                            <Star className={`size-3.5 ${isPinned ? 'fill-current' : ''}`} />
                           </button>
-                        )}
-
-                        <button
-                          type="button"
-                          data-card-aux-btn=""
-                          disabled={isTesting}
-                          aria-label={`${t('proxies.ping')} ${nodeName}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handleTestSingleNode(nodeName)
-                          }}
-                          className="-m-1.5 inline-flex min-h-[36px] shrink-0 cursor-pointer items-center justify-end px-2 py-1.5 text-[11px] font-semibold tabular-nums transition-opacity hover:opacity-80"
-                        >
-                          <span className={latency.className}>{isTesting ? '…' : latency.label}</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            <div data-proxy-grid="list" className="grid grid-cols-1 gap-2 pb-16 min-[960px]:grid-cols-2">
-              {filteredMembers.map(({ name: nodeName, info, region }) => {
-                const isSelected = activeGroup?.now === nodeName
-                const isLocated = locatedNodeName === nodeName
-                const isPinned = pinnedSet.has(nodeName)
-                const delayVal = delays[nodeName]
-                const latency = formatProxyLatency(delayVal, t('proxies.timeout'), t('proxies.error'))
-                const isTesting = Boolean(testingNodes[nodeName])
-                const badge = shortBadgeForNode(nodeName, region, info?.type)
-                const display = cleanNodeDisplayMap.get(nodeName)
-                const displayName = display?.displayName ?? formatCleanNodeName(nodeName, region, info?.type)
-                const protocolLabel = display?.protocolVariant
-                  ? `${info?.type ?? 'Proxy'} · ${display.protocolVariant}`
-                  : (info?.type ?? 'Proxy')
-                const rawChild = groupByName.get(nodeName)
-                const childGroup =
-                  rawChild &&
-                  rawChild.name !== activeGroup?.name &&
-                  NESTED_GROUP_TYPES.has(rawChild.type)
-                    ? rawChild
-                    : null
-
-                return (
-                  <div
-                    key={nodeName}
-                    ref={(node) => {
-                      if (node) nodeCardRefs.current.set(nodeName, node)
-                      else nodeCardRefs.current.delete(nodeName)
-                    }}
-                    data-proxy-card="list"
-                    data-proxy-selected={isSelected ? 'true' : undefined}
-                    onPointerDown={updatePressLightCoords}
-                    className={`bento-panel lg-press prisme-cv-proxy flex items-center justify-between gap-2.5 rounded-[var(--r-tile)] px-3.5 py-2.5 transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.97] ${
-                      isLocated
-                        ? 'ring-2 ring-[var(--prisme-accent)] ring-offset-2 ring-offset-transparent'
-                        : ''
-                    }`}
-                    style={
-                      isSelected
-                        ? {
-                            borderColor: accentHex,
-                            backgroundColor: 'var(--prisme-accent-soft)',
-                            boxShadow:
-                              'inset 0 0 0 1.5px var(--prisme-accent), 0 6px 18px -10px var(--prisme-accent)',
-                          }
-                        : undefined
-                    }
-                  >
-                    <button
-                      type="button"
-                      disabled={!canSelectInActiveGroup}
-                      title={childGroup?.now ? `${nodeName} → ${childGroup.now}` : nodeName}
-                      aria-label={nodeName}
-                      onClick={() => {
-                        if (activeGroup && canSelectInActiveGroup) {
-                          void onSelectProxy(activeGroup.name, nodeName)
-                        }
-                      }}
-                      className={`flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left ${
-                        canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
-                      }`}
-                    >
-                      <span
-                        className="inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--r-inset)] font-mono text-[11px] font-bold"
-                        style={{
-                          backgroundColor: isSelected ? accentHex : 'var(--prisme-accent-soft)',
-                          color: isSelected ? '#ffffff' : accentHex,
-                        }}
-                      >
-                        {badge}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-sm font-semibold">{displayName}</span>
-                          {isSelected && (
-                            <Check className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                          )}
                         </div>
-                        <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
-                          <span className="shrink-0 rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
-                            {protocolLabel}
-                          </span>
-                          {childGroup?.now ? (
-                            <span
-                              data-proxy-nested-target=""
-                              className="truncate font-medium text-[var(--prisme-accent-ink)]"
-                            >
-                              → {childGroup.now}
-                            </span>
-                          ) : info?.provider ? (
-                            <span className="truncate">{info.provider}</span>
-                          ) : null}
-                        </p>
-                      </div>
-                    </button>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {childGroup && (
+                        {/* Row 2: Micro protocol + nested group target + drill-down chevron + calibrated latency */}
+                        <div className="mt-1 flex items-center justify-between gap-1">
+                          <button
+                            type="button"
+                            disabled={!canSelectInActiveGroup}
+                            title={childGroup?.now ? `${nodeName} → ${childGroup.now}` : nodeName}
+                            aria-label={nodeName}
+                            onClick={() => {
+                              if (longPressTriggeredRef.current) {
+                                longPressTriggeredRef.current = false
+                                return
+                              }
+                              if (activeGroup && canSelectInActiveGroup) {
+                                void onSelectProxy(activeGroup.name, nodeName)
+                              }
+                            }}
+                            className={`flex min-w-0 flex-1 items-center gap-1 text-left ${
+                              canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                            }`}
+                          >
+                            {isSelected && (
+                              <Check
+                                className="size-3 shrink-0"
+                                style={{ color: accentHex }}
+                                aria-label={t('proxies.current')}
+                              />
+                            )}
+                            <span className="truncate font-mono text-[10px] uppercase text-[var(--prisme-ink-muted)]">
+                              {childGroup?.now ? `→ ${childGroup.now}` : protocolLabel}
+                            </span>
+                          </button>
+
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {childGroup && (
+                              <button
+                                type="button"
+                                data-card-aux-btn=""
+                                data-proxy-open-group={childGroup.name}
+                                aria-label={`${t('proxies.openGroup')}: ${childGroup.name}`}
+                                title={t('proxies.openGroup')}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  drillIntoGroup(childGroup.name)
+                                }}
+                                className="-my-1.5 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.06] hover:text-[var(--prisme-ink)] dark:hover:bg-white/[0.1]"
+                              >
+                                <ChevronRight className="size-3.5" />
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              data-card-aux-btn=""
+                              disabled={isTesting}
+                              aria-label={`${t('proxies.ping')} ${nodeName}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleTestSingleNode(nodeName)
+                              }}
+                              className="-m-1.5 inline-flex min-h-[36px] shrink-0 cursor-pointer items-center justify-end px-2 py-1.5 text-[11px] font-semibold tabular-nums transition-opacity hover:opacity-80"
+                            >
+                              <span className={latency.className}>{isTesting ? '…' : latency.label}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div
+                  data-proxy-grid="list"
+                  data-total-filtered={filteredMembers.length}
+                  data-rendered-nodes={visibleMembers.length}
+                  className="grid grid-cols-1 gap-2 min-[960px]:grid-cols-2"
+                >
+                  {visibleMembers.map(({ name: nodeName, info, region }) => {
+                    const isSelected = activeGroup?.now === nodeName
+                    const isLocated = locatedNodeName === nodeName
+                    const isPinned = pinnedSet.has(nodeName)
+                    const delayVal = delays[nodeName]
+                    const latency = formatProxyLatency(delayVal, t('proxies.timeout'), t('proxies.error'))
+                    const isTesting = Boolean(testingNodes[nodeName])
+                    const badge = shortBadgeForNode(nodeName, region, info?.type)
+                    const display = cleanNodeDisplayMap.get(nodeName)
+                    const displayName = display?.displayName ?? formatCleanNodeName(nodeName, region, info?.type)
+                    const protocolLabel = display?.protocolVariant
+                      ? `${info?.type ?? 'Proxy'} · ${display.protocolVariant}`
+                      : (info?.type ?? 'Proxy')
+                    const rawChild = groupByName.get(nodeName)
+                    const childGroup =
+                      rawChild &&
+                      rawChild.name !== activeGroup?.name &&
+                      NESTED_GROUP_TYPES.has(rawChild.type)
+                        ? rawChild
+                        : null
+
+                    return (
+                      <div
+                        key={nodeName}
+                        ref={(node) => {
+                          if (node) nodeCardRefs.current.set(nodeName, node)
+                          else nodeCardRefs.current.delete(nodeName)
+                        }}
+                        data-proxy-card="list"
+                        data-proxy-selected={isSelected ? 'true' : undefined}
+                        onPointerDown={updatePressLightCoords}
+                        className={`bento-tile lg-press prisme-cv-proxy flex items-center justify-between gap-2.5 rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] px-3.5 py-2.5 transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.97] ${
+                          isLocated
+                            ? 'ring-2 ring-[var(--prisme-accent)] ring-offset-2 ring-offset-transparent'
+                            : ''
+                        }`}
+                        style={
+                          isSelected
+                            ? {
+                                borderColor: accentHex,
+                                backgroundColor: 'var(--prisme-accent-soft)',
+                                boxShadow:
+                                  'inset 0 0 0 1.5px var(--prisme-accent), 0 6px 18px -10px var(--prisme-accent)',
+                              }
+                            : undefined
+                        }
+                      >
                         <button
                           type="button"
-                          data-proxy-open-group={childGroup.name}
-                          aria-label={`${t('proxies.openGroup')}: ${childGroup.name}`}
-                          title={t('proxies.openGroup')}
-                          onClick={() => drillIntoGroup(childGroup.name)}
-                          className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                          disabled={!canSelectInActiveGroup}
+                          title={childGroup?.now ? `${nodeName} → ${childGroup.now}` : nodeName}
+                          aria-label={nodeName}
+                          onClick={() => {
+                            if (activeGroup && canSelectInActiveGroup) {
+                              void onSelectProxy(activeGroup.name, nodeName)
+                            }
+                          }}
+                          className={`flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left ${
+                            canSelectInActiveGroup ? 'cursor-pointer' : 'cursor-default'
+                          }`}
                         >
-                          <ChevronRight className="size-4" />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        aria-label={isPinned ? t('proxies.pinned') : t('proxies.pin')}
-                        aria-pressed={isPinned}
-                        onClick={() => onTogglePin(nodeName)}
-                        className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-                        style={{ color: isPinned ? accentHex : 'var(--prisme-ink-muted)' }}
-                      >
-                        <Star className={`size-4 ${isPinned ? 'fill-current' : ''}`} />
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isTesting}
-                        aria-label={`${t('proxies.ping')} ${nodeName}`}
-                        onClick={() => {
-                          void handleTestSingleNode(nodeName)
-                        }}
-                        className="inline-flex min-h-[44px] min-w-[60px] cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs font-semibold tabular-nums transition-[transform,opacity] duration-150 hover:opacity-80 active:scale-[0.97]"
-                      >
-                        {isTesting ? (
-                          <span className="text-[var(--prisme-ink-muted)]">…</span>
-                        ) : delayVal === undefined ? (
-                          <span className="inline-flex items-center gap-1 text-[var(--prisme-ink-muted)]">
-                            <Gauge className="size-3.5" />
-                            <span>{t('proxies.ping')}</span>
+                          <span
+                            className="inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--r-inset)] font-mono text-[11px] font-bold"
+                            style={{
+                              backgroundColor: isSelected ? accentHex : 'var(--prisme-accent-soft)',
+                              color: isSelected ? '#ffffff' : accentHex,
+                            }}
+                          >
+                            {badge}
                           </span>
-                        ) : (
-                          <span className={latency.className}>{latency.label}</span>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                )
-              })}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate text-sm font-semibold">{displayName}</span>
+                              {isSelected && (
+                                <Check className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                              )}
+                            </div>
+                            <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
+                              <span className="shrink-0 rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase dark:bg-white/[0.08]">
+                                {protocolLabel}
+                              </span>
+                              {childGroup?.now ? (
+                                <span
+                                  data-proxy-nested-target=""
+                                  className="truncate font-medium text-[var(--prisme-accent-ink)]"
+                                >
+                                  → {childGroup.now}
+                                </span>
+                              ) : info?.provider ? (
+                                <span className="truncate">{info.provider}</span>
+                              ) : null}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {childGroup && (
+                            <button
+                              type="button"
+                              data-proxy-open-group={childGroup.name}
+                              aria-label={`${t('proxies.openGroup')}: ${childGroup.name}`}
+                              title={t('proxies.openGroup')}
+                              onClick={() => drillIntoGroup(childGroup.name)}
+                              className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                            >
+                              <ChevronRight className="size-4" />
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            aria-label={isPinned ? t('proxies.pinned') : t('proxies.pin')}
+                            aria-pressed={isPinned}
+                            onClick={() => onTogglePin(nodeName)}
+                            className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                            style={{ color: isPinned ? accentHex : 'var(--prisme-ink-muted)' }}
+                          >
+                            <Star className={`size-4 ${isPinned ? 'fill-current' : ''}`} />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isTesting}
+                            aria-label={`${t('proxies.ping')} ${nodeName}`}
+                            onClick={() => {
+                              void handleTestSingleNode(nodeName)
+                            }}
+                            className="inline-flex min-h-[44px] min-w-[60px] cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs font-semibold tabular-nums transition-[transform,opacity] duration-150 hover:opacity-80 active:scale-[0.97]"
+                          >
+                            {isTesting ? (
+                              <span className="text-[var(--prisme-ink-muted)]">…</span>
+                            ) : delayVal === undefined ? (
+                              <span className="inline-flex items-center gap-1 text-[var(--prisme-ink-muted)]">
+                                <Gauge className="size-3.5" />
+                                <span>{t('proxies.ping')}</span>
+                              </span>
+                            ) : (
+                              <span className={latency.className}>{latency.label}</span>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {hasMoreNodes && (
+                <div
+                  ref={loadMoreNodesRef}
+                  data-proxy-load-more=""
+                  className="flex justify-center pt-1"
+                >
+                  <GlassPillButton
+                    size="sm"
+                    onClick={() =>
+                      setVisibleNodeCount((prev) => Math.min(filteredMembers.length, prev + PROXY_PAGE_SIZE))
+                    }
+                    className="tabular-nums"
+                  >
+                    +{Math.min(PROXY_PAGE_SIZE, filteredMembers.length - visibleNodeCount)} (
+                    {visibleMembers.length}/{filteredMembers.length})
+                  </GlassPillButton>
+                </div>
+              )}
             </div>
           )}
 

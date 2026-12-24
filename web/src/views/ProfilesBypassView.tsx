@@ -33,7 +33,7 @@ import {
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
-import { GlassToggle } from '@/components/GlassToggle'
+import { GlassSwitchControl, GlassToggle } from '@/components/GlassToggle'
 import { concordRpc } from '@/lib/concord-rpc'
 import { formatBytes, formatRelativeTime, formatSubscriptionExpiry } from '@/lib/format'
 import { GLASS_TAB_HIGHLIGHT, MODAL_OPTICS } from '@/lib/glass-optics'
@@ -43,6 +43,7 @@ import type { BypassMode, CoreWarning, InstalledAppInfo, ProfileRecord, VpnState
 
 interface ProfilesBypassViewProps {
   isActive?: boolean
+  tabSettled?: boolean
   appHidden?: boolean
   reducedEffects?: boolean
   profiles: ProfileRecord[]
@@ -135,6 +136,7 @@ function saveDismissedWarnings(map: Record<string, string>): void {
 
 export const ProfilesBypassView = memo(function ProfilesBypassView({
   isActive = true,
+  tabSettled = true,
   appHidden = false,
   reducedEffects = false,
   profiles,
@@ -162,7 +164,8 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   onRestartVpn,
 }: ProfilesBypassViewProps) {
   const { t, locale } = useI18n()
-  const glassLive = isActive && !appHidden && !reducedEffects
+  const staticGlassLive = isActive && !appHidden && !reducedEffects
+  const glassLive = staticGlassLive && tabSettled
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
   const [importingUrl, setImportingUrl] = useState(false)
@@ -524,16 +527,6 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   )
   const canImportUrl = subUrl.trim().length > 0
   const showAppsLoading = appsLoading && apps.length === 0
-
-  if (!isActive) {
-    return (
-      <div
-        data-profiles-view=""
-        className="min-h-[200px]"
-        aria-hidden="true"
-      />
-    )
-  }
 
   return (
     <div data-profiles-view="" className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
@@ -919,7 +912,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
 
           <div className="flex flex-col gap-2.5">
             <div data-bypass-mode-chips="" className="w-fit max-w-full">
-              {glassLive ? (
+              {staticGlassLive ? (
                 <GlassTabs<BypassMode>
                   aria-label={t('settings.vpn.routingTitle')}
                   size="md"
@@ -1126,11 +1119,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             ref={appListRef}
             data-bypass-app-list=""
             data-total-filtered={filteredApps.length}
-            data-rendered-apps={visibleApps.length}
+            data-rendered-apps={isActive ? visibleApps.length : 0}
             aria-busy={showAppsLoading}
             className="flex max-h-[460px] flex-col gap-2 overflow-y-auto pr-0.5"
           >
-            {showAppsLoading ? (
+            {!isActive ? null : showAppsLoading ? (
               <p
                 role="status"
                 data-bypass-apps-loading=""
@@ -1178,27 +1171,15 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={selected}
-                        aria-label={`${app.label} (${app.packageName})`}
-                        onClick={() => onToggleBypass(app.packageName)}
-                        className="relative inline-flex min-h-[44px] min-w-[54px] shrink-0 cursor-pointer items-center justify-end"
-                      >
-                        <span
-                          className="relative inline-flex h-7 w-12 items-center rounded-full p-0.5 transition-colors"
-                          style={{
-                            backgroundColor: selected ? accentHex : 'rgba(128, 128, 128, 0.28)',
-                          }}
-                        >
-                          <span
-                            className={`inline-block size-6 rounded-full bg-white shadow-sm transition-transform ${
-                              selected ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </span>
-                      </button>
+                      <GlassSwitchControl
+                        size="sm"
+                        checked={selected}
+                        color={accentHex}
+                        ariaLabel={`${app.label} (${app.packageName})`}
+                        onChange={() => {
+                          onToggleBypass(app.packageName)
+                        }}
+                      />
                     </div>
                   )
                 })}
