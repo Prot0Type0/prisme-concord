@@ -21,7 +21,10 @@ import {
 } from 'lucide-react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
+import { GlassLayer, type GlassOptics } from '@/components/liquid-glass/glass-layer'
+import { GlassField } from '@/components/GlassField'
 import { getDelayTextClass } from '@/lib/format'
+import { CRYSTAL_GLASS_OPTICS } from '@/lib/glass-optics'
 import { useI18n } from '@/lib/i18n'
 import { getOrderedProxyGroups, pickDefaultProxyGroup } from '@/lib/proxy-selection'
 import type { GroupInfo, ProxyGroups, TunnelMode } from '@/lib/types'
@@ -29,6 +32,7 @@ import type { GroupInfo, ProxyGroups, TunnelMode } from '@/lib/types'
 interface ProxiesViewProps {
   isActive?: boolean
   appHidden?: boolean
+  reducedEffects?: boolean
   batchProgress?: { done: number; total: number } | null
   onOpenProfiles?: () => void
   proxyGroups: ProxyGroups
@@ -384,6 +388,7 @@ const SORT_CYCLE: ProxySortMode[] = ['default', 'latency', 'name']
 export const ProxiesView = memo(function ProxiesView({
   isActive = true,
   appHidden = false,
+  reducedEffects = false,
   batchProgress = null,
   onOpenProfiles,
   proxyGroups,
@@ -402,6 +407,22 @@ export const ProxiesView = memo(function ProxiesView({
 }: ProxiesViewProps) {
   const { t } = useI18n()
   const glassActive = isActive && !appHidden
+  const glassLive = glassActive && !reducedEffects
+  const activeGroupPillOptics = useMemo<GlassOptics>(
+    () => ({
+      ...CRYSTAL_GLASS_OPTICS,
+      shadow: 0,
+      borderColor: accentHex,
+      borderAlpha: 0.52,
+      borderWidth: 1,
+      dark: {
+        ...CRYSTAL_GLASS_OPTICS.dark,
+        borderColor: accentHex,
+        borderAlpha: 0.52,
+      },
+    }),
+    [accentHex]
+  )
 
   const visibleGroups = useMemo(() => {
     const ordered = getOrderedProxyGroups(proxyGroups)
@@ -823,7 +844,7 @@ export const ProxiesView = memo(function ProxiesView({
               type="button"
               data-proxies-switch-rule=""
               onClick={() => void onChangeMode('rule')}
-              className="lg-press inline-flex min-h-[36px] shrink-0 cursor-pointer items-center rounded-full border border-amber-500/35 bg-amber-500/15 px-3 text-xs font-semibold text-amber-900 transition-[transform,colors] duration-150 hover:bg-amber-500/25 active:scale-[0.97] dark:text-amber-100"
+              className="lg-press inline-flex min-h-[36px] shrink-0 cursor-pointer items-center rounded-full border border-amber-500/35 bg-amber-500/15 px-3 text-xs font-semibold text-amber-900 transition-[transform,color,background-color,border-color] duration-150 hover:bg-amber-500/25 active:scale-[0.97] dark:text-amber-100"
             >
               {t('proxies.switchToRule')}
             </button>
@@ -865,20 +886,21 @@ export const ProxiesView = memo(function ProxiesView({
         </section>
       ) : (
         <>
-          {/* Elevated L3 Liquid Glass Control Bar (sticky on >=720px; offscreen WebGL gated cleanly) */}
+          {/* Elevated L3 Liquid Glass Control Bar (sticky on >=720px; offscreen & Lite WebGL gated cleanly) */}
           <section
             data-blur-chrome=""
             className="prisme-chrome flex flex-col gap-2.5 rounded-[var(--r-panel)] px-3.5 py-3 min-[720px]:sticky min-[720px]:top-[calc(var(--safe-top)+74px)] min-[720px]:z-20"
           >
-            {/* Row 1: Horizontal scrollable policy group pills + WebGL2 GlassButton */}
+            {/* Row 1: Horizontal scrollable policy group pills (active tab gets 1 bounded WebGL2 GlassLayer) + Batch Test */}
             <div className="flex items-center gap-2.5">
               <div
                 role="tablist"
                 aria-label={t('proxies.policyGroup')}
-                className="prisme-scroll-tabs min-w-0 flex-1 gap-2 py-0.5 pr-8"
+                className="prisme-scroll-tabs -ml-2.5 min-w-0 flex-1 gap-2 py-2.5 pr-8 pl-2.5"
               >
                 {visibleGroups.map((g) => {
                   const active = g.name === activeGroup?.name
+                  const useGlassPill = active && glassLive
                   return (
                     <button
                       key={g.name}
@@ -889,6 +911,7 @@ export const ProxiesView = memo(function ProxiesView({
                       type="button"
                       role="tab"
                       aria-selected={active}
+                      data-glass-host={useGlassPill ? '' : undefined}
                       onPointerDown={updatePressLightCoords}
                       onClick={() => {
                         userPickedGroupRef.current = true
@@ -897,8 +920,19 @@ export const ProxiesView = memo(function ProxiesView({
                         setRegionFilter('ALL')
                         centerGroupTab(g.name)
                       }}
-                      className="prisme-chip lg-press min-h-[40px] shrink-0"
+                      className={
+                        useGlassPill
+                          ? 'relative isolate inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 overflow-visible rounded-full border border-[color-mix(in_srgb,var(--prisme-accent)_52%,transparent)] bg-[var(--prisme-accent-soft)] px-3 text-xs font-semibold whitespace-nowrap text-[var(--prisme-accent-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_68%,transparent)] transition-colors duration-150 select-none'
+                          : 'prisme-chip lg-press min-h-[40px] shrink-0'
+                      }
                     >
+                      {useGlassPill && (
+                        <GlassLayer
+                          material="clear"
+                          pull={false}
+                          optics={activeGroupPillOptics}
+                        />
+                      )}
                       <span className="max-w-[128px] truncate">{g.name}</span>
                       <span className="text-[10px] tabular-nums opacity-70">{g.all?.length ?? 0}</span>
                     </button>
@@ -907,50 +941,91 @@ export const ProxiesView = memo(function ProxiesView({
               </div>
 
               <div className="shrink-0">
-                <GlassButton
-                  size="md"
-                  material="tinted"
-                  disabled={!glassActive}
-                  data-proxy-batch-btn={batchTesting ? 'running' : 'idle'}
-                  aria-label={batchTesting ? t('proxies.cancelTest') : t('proxies.testLatency')}
-                  className={
-                    batchTesting
-                      ? 'min-h-[44px] bg-rose-600 text-white dark:bg-rose-500 dark:text-neutral-950'
-                      : 'min-h-[44px] bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                  }
-                  onClick={triggerBatchToggle}
-                >
-                  <span className="inline-flex items-center gap-1.5 tabular-nums">
-                    {batchTesting ? (
-                      <>
-                        <Loader2 className="size-3.5 animate-spin" />
-                        <span>{batchLabel}</span>
-                        <X className="size-3.5" />
-                      </>
-                    ) : (
-                      <>
-                        <Zap className="size-3.5" />
-                        <span>{batchLabel}</span>
-                      </>
-                    )}
-                  </span>
-                </GlassButton>
+                {glassLive ? (
+                  <GlassButton
+                    size="md"
+                    material="tinted"
+                    data-proxy-batch-btn={batchTesting ? 'running' : 'idle'}
+                    aria-label={batchTesting ? t('proxies.cancelTest') : t('proxies.testLatency')}
+                    className={
+                      batchTesting
+                        ? 'min-h-[44px] bg-rose-600 text-white dark:bg-rose-500 dark:text-neutral-950'
+                        : 'min-h-[44px] bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                    }
+                    onClick={triggerBatchToggle}
+                  >
+                    <span className="inline-flex items-center gap-1.5 tabular-nums">
+                      {batchTesting ? (
+                        <>
+                          <Loader2 className="size-3.5 animate-spin" />
+                          <span>{batchLabel}</span>
+                          <X className="size-3.5" />
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="size-3.5" />
+                          <span>{batchLabel}</span>
+                        </>
+                      )}
+                    </span>
+                  </GlassButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-proxy-batch-btn={batchTesting ? 'running' : 'idle'}
+                    aria-label={batchTesting ? t('proxies.cancelTest') : t('proxies.testLatency')}
+                    onClick={triggerBatchToggle}
+                    className={`lg-press inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-full px-5 text-sm font-semibold whitespace-nowrap shadow-sm transition-[transform,color,background-color,opacity] duration-150 select-none active:scale-[0.97] ${
+                      batchTesting
+                        ? 'bg-rose-600 text-white dark:bg-rose-500 dark:text-neutral-950'
+                        : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 tabular-nums">
+                      {batchTesting ? (
+                        <>
+                          <Loader2 className="size-3.5 animate-spin" />
+                          <span>{batchLabel}</span>
+                          <X className="size-3.5" />
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="size-3.5" />
+                          <span>{batchLabel}</span>
+                        </>
+                      )}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* Row 2: Compact WebGL2 GlassInput Search + Locate Active + Sort + Density Toggle */}
+            {/* Row 2: Compact WebGL2 GlassInput (or 0-WebGL GlassField in Lite Mode) + Locate Active + Sort + Density */}
             <div className="flex items-center gap-2">
               <div className="min-w-0 flex-1">
-                {glassActive ? (
+                {glassLive ? (
                   <GlassInput
                     id="proxy-search-input"
                     size="md"
                     className="w-full"
                     inputClassName="text-ellipsis"
+                    aria-label={t('proxies.filterNodes')}
                     placeholder={t('proxies.searchPlaceholder')}
                     start={<Search className="size-3.5 opacity-60" />}
                     value={query}
                     onValueChange={setQuery}
+                  />
+                ) : isActive ? (
+                  <GlassField
+                    id="proxy-search-input"
+                    size="md"
+                    className="w-full"
+                    aria-label={t('proxies.filterNodes')}
+                    placeholder={t('proxies.searchPlaceholder')}
+                    start={<Search className="size-3.5 opacity-60" />}
+                    value={query}
+                    onValueChange={setQuery}
+                    clearable
                   />
                 ) : (
                   <div
@@ -968,7 +1043,7 @@ export const ProxiesView = memo(function ProxiesView({
                 onClick={handleLocateActive}
                 aria-label={t('proxies.locateActive')}
                 title={t('proxies.locateActive')}
-                className="lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] px-2.5 text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
+                className="lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] px-2.5 text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/[0.08]"
               >
                 <LocateFixed className="size-4" style={{ color: accentHex }} />
               </button>
@@ -996,7 +1071,7 @@ export const ProxiesView = memo(function ProxiesView({
                 }
                 title={density === 'compact' ? t('proxies.view.list') : t('proxies.view.compact')}
                 data-density={density}
-                className="lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] px-2.5 text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                className="lg-press inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] px-2.5 text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
               >
                 {density === 'compact' ? (
                   <List className="size-4" />
@@ -1007,8 +1082,8 @@ export const ProxiesView = memo(function ProxiesView({
             </div>
 
             {/* Row 3: Dynamic Region Chips + ★ Pinned + Persistent Hide Timeout + Active Exit Counter */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="prisme-scroll-tabs min-w-0 flex-1 gap-1.5 pr-16">
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="prisme-scroll-tabs min-w-0 flex-1 gap-1.5 pr-8">
                 <button
                   type="button"
                   aria-pressed={regionFilter === 'ALL'}
@@ -1071,7 +1146,7 @@ export const ProxiesView = memo(function ProxiesView({
                 </button>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
+              <div className="flex shrink-0 items-center gap-1.5 border-l border-[var(--prisme-border)] pl-2.5 text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
                 {hideTimeout && hiddenTimeoutCount > 0 && (
                   <span className="hidden text-[10px] text-[var(--prisme-ink-subtle)] sm:inline">
                     {hiddenTimeoutCount} {t('proxies.hiddenTimeoutCount')}
@@ -1267,7 +1342,7 @@ export const ProxiesView = memo(function ProxiesView({
                           e.stopPropagation()
                           onTogglePin(nodeName)
                         }}
-                        className={`-m-1.5 inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-1.5 transition-[opacity,transform,colors] duration-150 hover:bg-black/[0.06] active:scale-[0.97] dark:hover:bg-white/[0.1] ${
+                        className={`-m-1.5 inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full p-1.5 transition-[opacity,transform,color,background-color,border-color] duration-150 hover:bg-black/[0.06] active:scale-[0.97] dark:hover:bg-white/[0.1] ${
                           isPinned
                             ? 'opacity-100'
                             : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100'
@@ -1435,8 +1510,7 @@ export const ProxiesView = memo(function ProxiesView({
                           {childGroup?.now ? (
                             <span
                               data-proxy-nested-target=""
-                              className="truncate font-medium"
-                              style={{ color: accentHex }}
+                              className="truncate font-medium text-[var(--prisme-accent-ink)]"
                             >
                               → {childGroup.now}
                             </span>
@@ -1455,7 +1529,7 @@ export const ProxiesView = memo(function ProxiesView({
                           aria-label={`${t('proxies.openGroup')}: ${childGroup.name}`}
                           title={t('proxies.openGroup')}
                           onClick={() => drillIntoGroup(childGroup.name)}
-                          className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                          className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                         >
                           <ChevronRight className="size-4" />
                         </button>
@@ -1466,7 +1540,7 @@ export const ProxiesView = memo(function ProxiesView({
                         aria-label={isPinned ? t('proxies.pinned') : t('proxies.pin')}
                         aria-pressed={isPinned}
                         onClick={() => onTogglePin(nodeName)}
-                        className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                        className="lg-press inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                         style={{ color: isPinned ? accentHex : 'var(--prisme-ink-muted)' }}
                       >
                         <Star className={`size-4 ${isPinned ? 'fill-current' : ''}`} />

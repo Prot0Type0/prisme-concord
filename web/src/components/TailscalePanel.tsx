@@ -1103,13 +1103,13 @@ export function TailscalePanel({
                             aria-pressed={isExit}
                             disabled={togglingMesh}
                             onClick={() => void handleToggleExitNode(peer)}
-                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
+                            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45"
                             style={
                               isExit
                                 ? {
                                     borderColor: accentHex,
                                     backgroundColor: 'var(--prisme-accent-soft)',
-                                    color: accentHex,
+                                    color: 'var(--prisme-accent-ink)',
                                   }
                                 : {
                                     borderColor: 'var(--prisme-border-strong)',

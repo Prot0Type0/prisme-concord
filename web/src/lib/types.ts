@@ -766,6 +766,7 @@ export interface OpticalPreferences {
   backdropIntensity: number
   reducedEffects: boolean
   tabTransition?: TabTransitionStyle
+  labEnabled?: boolean
 }
 
 export interface NativePrismeBridge {

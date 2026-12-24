@@ -1,3 +1,4 @@
+@layer theme, base, components, prisme, utilities;
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -14,18 +15,19 @@
   --r-tile: 16px;
   --r-inset: 12px;
   --prisme-bg: #efe8dc;
-  --prisme-bg-elevated: rgba(248, 244, 236, 0.76);
-  --prisme-bg-panel: rgba(255, 251, 244, 0.62);
-  --prisme-bg-subpanel: rgba(255, 255, 255, 0.42);
-  --prisme-panel-blur: 6px;
+  --prisme-bg-elevated: rgba(255, 248, 238, 0.54);
+  --prisme-bg-panel: rgba(255, 248, 238, 0.48);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.27);
+  --prisme-panel-blur: 10px;
   --prisme-border: rgba(45, 36, 26, 0.12);
   --prisme-border-strong: rgba(45, 36, 26, 0.18);
   --prisme-ink: #1e1914;
-  --prisme-ink-muted: #655b50;
-  --prisme-ink-subtle: #8b7f71;
+  --prisme-ink-muted: #52483d;
+  --prisme-ink-subtle: #62574b;
   --prisme-primary-fill: #2a231c;
   --prisme-on-primary: #fffbf4;
   --prisme-accent: #a67c46;
+  --prisme-accent-ink: color-mix(in srgb, var(--prisme-accent) 62%, var(--prisme-ink));
   --prisme-accent-soft: rgba(166, 124, 70, 0.14);
   --prisme-backdrop-strength: 0.82;
   --prisme-wallpaper-opacity: 0.82;
@@ -34,11 +36,28 @@
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
   --glass-surface: #efe8dc;
-  /* Liquid Glass Materiality Tokens — Champagne Pearl (Light) */
+  --glass-tint: #fff8ee;
+  /* Liquid Glass & Crystal Materiality Tokens — Champagne Pearl (Light) */
+  --crystal-hi: rgba(255, 255, 255, 0.94);
+  --crystal-lo: rgba(110, 84, 52, 0.14);
+  --crystal-body: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(255, 255, 255, 0.06) 44%,
+    transparent 68%,
+    rgba(166, 124, 70, 0.05) 100%
+  );
+  --crystal-facet: linear-gradient(
+    112deg,
+    transparent 0 38%,
+    rgba(255, 255, 255, 0.14) 38.6% 51%,
+    transparent 51.6%
+  );
+  --crystal-chip-rest: rgba(255, 252, 247, 0.42);
   --lg-rim-hi: rgba(255, 255, 255, 0.78);
   --lg-rim-lo: rgba(45, 36, 26, 0.09);
   --lg-sheen: rgba(255, 253, 248, 0.34);
-  --lg-vibrancy: saturate(1.55) brightness(1.03);
+  --lg-vibrancy: saturate(1.65) brightness(1.03);
   --lg-e1: 0 10px 30px -18px rgba(30, 22, 14, 0.16), 0 2px 6px -2px rgba(30, 22, 14, 0.06);
   --lg-e3: 0 20px 44px -16px rgba(30, 22, 14, 0.24), 0 4px 12px -4px rgba(30, 22, 14, 0.1);
   --lg-press-glow: rgba(255, 255, 255, 0.3);
@@ -50,8 +69,9 @@
     rgba(255, 255, 255, 0.04),
     rgba(244, 114, 182, 0.08)
   );
-  /* Silky Motion Curves */
+  /* Silky Motion Curves (upgraded to CSS linear() spring on document.body at boot) */
   --ease-glass: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-glass-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 }
@@ -59,18 +79,19 @@
 :root.dark {
   color-scheme: dark;
   --prisme-bg: #0b0e14;
-  --prisme-bg-elevated: rgba(14, 18, 27, 0.76);
-  --prisme-bg-panel: rgba(18, 23, 33, 0.62);
-  --prisme-bg-subpanel: rgba(255, 255, 255, 0.08);
-  --prisme-panel-blur: 6px;
+  --prisme-bg-elevated: rgba(18, 23, 33, 0.54);
+  --prisme-bg-panel: rgba(18, 23, 33, 0.48);
+  --prisme-bg-subpanel: rgba(255, 255, 255, 0.1);
+  --prisme-panel-blur: 10px;
   --prisme-border: rgba(240, 234, 224, 0.1);
   --prisme-border-strong: rgba(240, 234, 224, 0.18);
   --prisme-ink: #f3eee6;
-  --prisme-ink-muted: #a6a096;
-  --prisme-ink-subtle: #8a847a;
+  --prisme-ink-muted: #b8b2a7;
+  --prisme-ink-subtle: #a39d92;
   --prisme-primary-fill: #efe7da;
   --prisme-on-primary: #141210;
   --prisme-accent: #d8b47e;
+  --prisme-accent-ink: var(--prisme-accent);
   --prisme-accent-soft: rgba(216, 180, 126, 0.18);
   --prisme-backdrop-strength: 0.82;
   --prisme-wallpaper-opacity: 0.82;
@@ -79,11 +100,28 @@
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
   --glass-surface: #0b0e14;
-  /* Liquid Glass Materiality Tokens — Obsidian Prism (Dark) */
+  --glass-tint: #121721;
+  /* Liquid Glass & Crystal Materiality Tokens — Obsidian Prism (Dark) */
+  --crystal-hi: rgba(255, 248, 236, 0.28);
+  --crystal-lo: rgba(0, 0, 0, 0.52);
+  --crystal-body: linear-gradient(
+    180deg,
+    rgba(255, 248, 236, 0.085) 0%,
+    rgba(255, 248, 236, 0.02) 44%,
+    transparent 68%,
+    rgba(0, 0, 0, 0.14) 100%
+  );
+  --crystal-facet: linear-gradient(
+    112deg,
+    transparent 0 38%,
+    rgba(255, 248, 236, 0.045) 38.6% 51%,
+    transparent 51.6%
+  );
+  --crystal-chip-rest: rgba(255, 255, 255, 0.065);
   --lg-rim-hi: rgba(255, 248, 236, 0.24);
   --lg-rim-lo: rgba(0, 0, 0, 0.42);
   --lg-sheen: rgba(255, 248, 236, 0.075);
-  --lg-vibrancy: saturate(1.38) brightness(0.94);
+  --lg-vibrancy: saturate(1.48) brightness(0.96);
   --lg-e1: 0 16px 36px -18px rgba(0, 0, 0, 0.65), 0 2px 8px -2px rgba(0, 0, 0, 0.35);
   --lg-e3: 0 24px 52px -14px rgba(0, 0, 0, 0.76), 0 6px 16px -4px rgba(0, 0, 0, 0.48);
   --lg-press-glow: rgba(255, 255, 255, 0.16);
@@ -95,6 +133,17 @@
     rgba(255, 255, 255, 0.05),
     rgba(244, 114, 182, 0.12)
   );
+}
+
+/* Contrast boost when user slides Card Glass Opacity below 42% */
+body[data-glass-thin='true'] {
+  --prisme-ink-muted: #473e34;
+  --prisme-ink-subtle: #554b40;
+}
+
+:root.dark body[data-glass-thin='true'] {
+  --prisme-ink-muted: #c6c0b5;
+  --prisme-ink-subtle: #b4aea3;
 }
 
 /* Day-1 carried scroll: window is the sole scrolling container */
@@ -147,25 +196,18 @@ body {
   overscroll-behavior-y: none;
 }
 
-/* 3-Level Liquid Glass Surfaces & Interactive Primitives (layered so Tailwind fixed/sticky/padding utilities compose cleanly) */
-@layer components {
-  /* L1: Translucent frosted editorial panels synced live to user opacity & blur sliders */
+/* 3-Level Crystal & Liquid Glass Surfaces (placed in @layer prisme above Preflight @layer base and below @layer utilities) */
+@layer prisme {
+  /* L1: Translucent crystal editorial panels synced live to user opacity & blur sliders */
   .bento-panel {
     position: relative;
-    background:
-      linear-gradient(
-        135deg,
-        var(--lg-sheen) 0%,
-        transparent 32%,
-        transparent 70%,
-        color-mix(in srgb, var(--lg-sheen) 42%, transparent) 100%
-      ),
-      var(--prisme-bg-panel);
+    background: var(--crystal-body), var(--prisme-bg-panel);
     border: 1px solid var(--prisme-border);
     box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 62%, transparent),
       inset 0 -1px 0 var(--lg-rim-lo),
       var(--lg-e1);
-    backdrop-filter: blur(var(--prisme-panel-blur, 6px)) var(--lg-vibrancy);
+    backdrop-filter: blur(var(--prisme-panel-blur, 10px)) var(--lg-vibrancy);
     contain: layout style;
   }
 
@@ -189,33 +231,41 @@ body {
     pointer-events: none;
   }
 
-  /* L2: Inset zero-blur tiles & subpanels with crisp top-edge hairline specular */
+  /* L2: Inset zero-blur tiles & subpanels with crisp top-edge crystal specular */
   .bento-tile {
     backdrop-filter: none;
-    background: var(--prisme-bg-subpanel);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 22%, transparent), transparent 62%),
+      var(--prisme-bg-subpanel);
     border: 1px solid var(--prisme-border);
     border-radius: var(--r-tile);
-    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--lg-rim-hi) 55%, transparent);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 58%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, var(--crystal-lo) 45%, transparent);
     contain: layout style;
   }
 
   .bento-subpanel {
-    background: var(--prisme-bg-subpanel);
+    backdrop-filter: none;
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 22%, transparent), transparent 62%),
+      var(--prisme-bg-subpanel);
     border: 1px solid var(--prisme-border);
-    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--lg-rim-hi) 55%, transparent);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 58%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, var(--crystal-lo) 45%, transparent);
   }
 
-  /* L3: Floating elevated chrome (Sticky Header, Floating Capsule Dock, Side Rail, Sticky Control Bar) */
+  /* L3: Floating elevated crystal chrome (Sticky Header, Floating Capsule Dock, Side Rail, Sticky Control Bar) */
   .prisme-chrome {
     position: relative;
-    background:
-      linear-gradient(160deg, var(--lg-sheen) 0%, transparent 45%),
-      var(--prisme-bg-elevated);
+    background: var(--crystal-facet), var(--crystal-body), var(--prisme-bg-elevated);
     border: 1px solid var(--prisme-border-strong);
     box-shadow:
-      inset 0 -1px 0 var(--lg-rim-lo),
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 68%, transparent),
+      inset 0 -1px 0 var(--crystal-lo),
       var(--lg-e3);
-    backdrop-filter: blur(18px) var(--lg-vibrancy);
+    backdrop-filter: blur(20px) var(--lg-vibrancy);
   }
 
   .prisme-chrome::before {
@@ -279,7 +329,7 @@ body {
     transition: opacity 120ms var(--ease-out-strong);
   }
 
-  /* Shared selectable filter / sort / mode chip */
+  /* Shared selectable filter / sort / mode crystal chip */
   .prisme-chip {
     position: relative;
     display: inline-flex;
@@ -290,7 +340,10 @@ body {
     padding: 0 0.75rem;
     border-radius: 9999px;
     border: 1px solid var(--prisme-border);
-    background: transparent;
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 26%, transparent), transparent 64%),
+      var(--crystal-chip-rest);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 52%, transparent);
     color: var(--prisme-ink-muted);
     font-size: 0.75rem;
     font-weight: 500;
@@ -300,15 +353,22 @@ body {
       transform 150ms var(--ease-out-strong),
       background-color 150ms ease,
       border-color 150ms ease,
-      color 150ms ease;
+      color 150ms ease,
+      box-shadow 150ms ease;
   }
 
   .prisme-chip:hover:not(:disabled) {
-    background: rgba(0, 0, 0, 0.04);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 36%, transparent), transparent 64%),
+      color-mix(in srgb, var(--crystal-chip-rest) 84%, rgba(0, 0, 0, 0.06));
+    color: var(--prisme-ink);
   }
 
   :root.dark .prisme-chip:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.07);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 34%, transparent), transparent 64%),
+      rgba(255, 255, 255, 0.11);
+    color: var(--prisme-ink);
   }
 
   .prisme-chip:active:not(:disabled) {
@@ -317,15 +377,73 @@ body {
 
   .prisme-chip[aria-pressed='true'],
   .prisme-chip[aria-selected='true'] {
-    border-color: var(--prisme-accent);
-    background: var(--prisme-accent-soft);
-    color: var(--prisme-accent);
+    border-color: color-mix(in srgb, var(--prisme-accent) 52%, transparent);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 38%, transparent), transparent 68%),
+      var(--prisme-accent-soft);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 68%, transparent),
+      0 2px 8px -4px color-mix(in srgb, var(--prisme-accent) 45%, transparent);
+    color: var(--prisme-accent-ink);
     font-weight: 600;
+  }
+
+  :root.dark .prisme-chip[aria-pressed='true'],
+  :root.dark .prisme-chip[aria-selected='true'] {
+    background:
+      linear-gradient(180deg, rgba(255, 248, 236, 0.09), transparent 68%),
+      var(--prisme-accent-soft);
   }
 
   .prisme-chip:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  /* Lite / fallback crystal twin for Liquid Glass button groups & pills (0-WebGL, 0-blur) */
+  .crystal-capsule {
+    position: relative;
+    border: 1px solid var(--prisme-border-strong);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 34%, transparent), transparent 64%),
+      var(--crystal-chip-rest);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 72%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, var(--crystal-lo) 52%, transparent),
+      0 4px 14px -8px rgba(30, 22, 14, 0.22);
+    color: var(--prisme-ink);
+    transition:
+      transform 150ms var(--ease-out-strong),
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  :root.dark .crystal-capsule {
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 62%, transparent),
+      inset 0 -1px 0 var(--crystal-lo),
+      0 6px 16px -8px rgba(0, 0, 0, 0.56);
+  }
+
+  .crystal-capsule:hover:not(:disabled) {
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 46%, transparent), transparent 64%),
+      color-mix(in srgb, var(--crystal-chip-rest) 82%, var(--prisme-bg-elevated));
+  }
+
+  .crystal-capsule[aria-pressed='true'],
+  .crystal-capsule[aria-selected='true'],
+  .crystal-capsule[data-selected='true'] {
+    border-color: color-mix(in srgb, var(--prisme-accent) 52%, transparent);
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--crystal-hi) 40%, transparent), transparent 68%),
+      var(--prisme-accent-soft);
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 70%, transparent),
+      0 4px 12px -6px color-mix(in srgb, var(--prisme-accent) 48%, transparent);
+    color: var(--prisme-accent-ink);
   }
 }
 
@@ -404,53 +522,204 @@ body[data-lite-mode='true'] [data-blur-chrome] {
     outline: 2px solid var(--prisme-accent);
     outline-offset: 2px;
   }
+
+  /* Prevent <GlassSelect> <SelectValue> from wrapping to 2 lines inside its fixed h-12 pill on 360px screens */
+  button[data-glass-host][role='combobox'][aria-haspopup='listbox'] {
+    gap: 0.5rem;
+  }
+
+  button[data-glass-host][role='combobox'][aria-haspopup='listbox'] > span:not([aria-hidden]) {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+  }
 }
 
-/* 60fps GPU Sliding Nav Indicators (CSS fallback when Lite Mode or WebGL Lens disabled) */
+/* 60fps GPU Sliding Nav Indicators synced to Liquid Glass spring physics */
 .prisme-nav-indicator {
   transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
-  transition: transform 280ms var(--ease-glass);
+  transition: transform 420ms var(--ease-glass-spring);
   will-change: transform;
 }
 
 .prisme-rail-indicator {
   transform: translate3d(0, calc(var(--active-idx, 0) * 100%), 0);
-  transition: transform 280ms var(--ease-glass);
+  transition: transform 420ms var(--ease-glass-spring);
   will-change: transform;
 }
 
-/* Silky 220ms Directional Page Transitions — opacity settles in first 65%, strictly ends at transform: none so fixed GlassDialog & sticky headers are never trapped */
-@keyframes prisme-page-enter-right {
-  0% {
-    opacity: 0.01;
-    transform: translate3d(12px, 0, 0);
+/* Centered Companion Jewel centerpiece (0-WebGL faceted crystal orb aligned inside fixed icon slot) */
+[data-companion-jewel] {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--prisme-accent-ink);
+  background:
+    radial-gradient(120% 90% at 30% 18%, rgba(255, 255, 255, 0.82), transparent 48%),
+    linear-gradient(
+      155deg,
+      color-mix(in srgb, var(--prisme-accent) 20%, #fffbf4),
+      color-mix(in srgb, var(--prisme-accent) 36%, rgba(255, 248, 238, 0.62))
+    );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    inset 0 -1px 0 color-mix(in srgb, var(--prisme-accent) 34%, transparent),
+    0 4px 12px -4px color-mix(in srgb, var(--prisme-accent) 48%, transparent);
+  --jewel-ty: -2px;
+  --jewel-scale: 1;
+  transform: translate3d(-50%, calc(-50% + var(--jewel-ty)), 0) scale(var(--jewel-scale));
+  transition:
+    transform 360ms var(--ease-glass-spring),
+    box-shadow 240ms ease,
+    color 200ms ease;
+}
+
+:root.dark [data-companion-jewel] {
+  color: var(--prisme-accent);
+  background:
+    radial-gradient(120% 90% at 30% 18%, rgba(255, 248, 236, 0.24), transparent 48%),
+    linear-gradient(
+      155deg,
+      color-mix(in srgb, var(--prisme-accent) 32%, #1a2030),
+      color-mix(in srgb, var(--prisme-accent) 16%, #0b0e14)
+    );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 248, 236, 0.28),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45),
+    0 4px 14px -4px color-mix(in srgb, var(--prisme-accent) 42%, transparent);
+}
+
+[data-companion-jewel]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from 215deg,
+    color-mix(in srgb, var(--prisme-accent) 76%, #ffffff),
+    rgba(244, 114, 182, 0.42),
+    rgba(56, 189, 248, 0.44),
+    color-mix(in srgb, var(--prisme-accent) 76%, #ffffff)
+  );
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0.78;
+  pointer-events: none;
+  transition: opacity 220ms ease;
+}
+
+:root.dark [data-companion-jewel]::before {
+  opacity: 0.88;
+}
+
+[data-companion-jewel][data-companion-active='true'] {
+  color: #ffffff;
+  background:
+    radial-gradient(120% 90% at 30% 18%, rgba(255, 255, 255, 0.46), transparent 50%),
+    var(--prisme-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.18),
+    0 6px 16px -4px color-mix(in srgb, var(--prisme-accent) 68%, transparent);
+  --jewel-ty: -3px;
+  --jewel-scale: 1.05;
+}
+
+:root.dark [data-companion-jewel][data-companion-active='true'] {
+  color: #0b0e14;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.26),
+    0 6px 18px -4px color-mix(in srgb, var(--prisme-accent) 65%, transparent);
+}
+
+[data-companion-jewel][data-companion-active='true']::before {
+  opacity: 1;
+}
+
+@media (min-width: 720px) {
+  [data-companion-jewel] {
+    width: 30px;
+    height: 30px;
+    --jewel-ty: -1px;
   }
-  65% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 1;
-    transform: none;
+
+  [data-companion-jewel][data-companion-active='true'] {
+    --jewel-ty: -2px;
+    --jewel-scale: 1.05;
   }
 }
 
-@keyframes prisme-page-enter-left {
-  0% {
-    opacity: 0.01;
-    transform: translate3d(-12px, 0, 0);
+@media (min-width: 1024px) {
+  [data-companion-jewel] {
+    width: 30px;
+    height: 30px;
+    --jewel-ty: 0px;
   }
-  65% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 1;
-    transform: none;
+
+  [data-companion-jewel][data-companion-active='true'] {
+    --jewel-ty: 0px;
+    --jewel-scale: 1.06;
   }
 }
 
-@keyframes prisme-page-enter-fade {
+body[data-lite-mode='true'] [data-companion-jewel]::before {
+  display: none;
+}
+
+body[data-lite-mode='true'] [data-companion-jewel] {
+  border: 1px solid color-mix(in srgb, var(--prisme-accent) 48%, transparent);
+  box-shadow: none;
+}
+
+body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true'] {
+  border-color: var(--prisme-accent);
+  box-shadow: none;
+}
+
+/* Silky Harmonized Dual-Track Page Transitions — strictly ends at transform: none so fixed GlassDialog & sticky headers are never trapped */
+@keyframes prisme-tab-shift {
   from {
-    opacity: 0.01;
+    transform: translate3d(calc(var(--tab-dir, 1) * clamp(18px, 3vw, 28px)), 0, 0);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes prisme-tab-in {
+  from {
+    opacity: 0.18;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes prisme-tab-fade-in {
+  from {
+    opacity: 0.08;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes prisme-hl-in {
+  from {
+    opacity: 0;
   }
   to {
     opacity: 1;
@@ -469,15 +738,25 @@ body[data-lite-mode='true'] [data-blur-chrome] {
 }
 
 .prisme-page-enter-right {
-  animation: prisme-page-enter-right 220ms var(--ease-glass);
+  --tab-dir: 1;
+  animation:
+    prisme-tab-shift 420ms var(--ease-glass-spring),
+    prisme-tab-in 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .prisme-page-enter-left {
-  animation: prisme-page-enter-left 220ms var(--ease-glass);
+  --tab-dir: -1;
+  animation:
+    prisme-tab-shift 420ms var(--ease-glass-spring),
+    prisme-tab-in 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .prisme-page-enter-fade {
-  animation: prisme-page-enter-fade 180ms var(--ease-glass);
+  animation: prisme-tab-fade-in 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.prisme-hl-enter {
+  animation: prisme-hl-in 160ms ease-out both;
 }
 
 .prisme-edit-badge-in {
@@ -488,13 +767,20 @@ body[data-lite-mode='true'] [data-blur-chrome] {
   .prisme-page-enter-right,
   .prisme-page-enter-left,
   .prisme-page-enter-fade,
+  .prisme-hl-enter,
   .prisme-edit-badge-in {
     animation: none !important;
   }
 
   .prisme-nav-indicator,
-  .prisme-rail-indicator {
+  .prisme-rail-indicator,
+  [data-companion-jewel],
+  [data-companion-jewel]::before {
     transition: none !important;
+  }
+
+  [data-companion-jewel][data-companion-active='true'] {
+    --jewel-scale: 1;
   }
 
   .prisme-chip:active:not(:disabled),

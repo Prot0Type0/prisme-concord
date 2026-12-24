@@ -95,7 +95,80 @@ object VpnIpcServer {
     private val activeClients = AtomicInteger(0)
     private val idleSyncSeq = AtomicLong(0L)
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val pressureMutex = Mutex()
+
+    internal class MemoryPressureController(
+        private val isReady: () -> Boolean,
+        private val setPressure: suspend (Int) -> Unit,
+        private val releaseMemory: suspend () -> Unit,
+        private val onError: (String, Throwable) -> Unit = { _, _ -> },
+    ) {
+        private val mutex = Mutex()
+        private val nextSeq = AtomicLong(0L)
+        private var lastAppliedSeq = 0L
+
+        fun allocateSeq(): Long = nextSeq.incrementAndGet()
+
+        suspend fun apply(
+            level: Int,
+            release: Boolean = false,
+            seq: Long = allocateSeq(),
+            guard: () -> Boolean = { true },
+        ): Boolean {
+            val clamped = level.coerceIn(0, 3)
+            return mutex.withLock {
+                if (seq <= lastAppliedSeq || !guard() || !isReady()) {
+                    return@withLock false
+                }
+                lastAppliedSeq = seq
+                runCatchingNonCancellation { setPressure(clamped) }
+                    .onFailure { onError("core.setPressure($clamped)", it) }
+                if (release || clamped >= 2) {
+                    runCatchingNonCancellation { releaseMemory() }
+                        .onFailure { onError("core.releaseMemory()", it) }
+                }
+                true
+            }
+        }
+    }
+
+    private val pressureController = MemoryPressureController(
+        isReady = { ConcordCore.isReady },
+        setPressure = { level -> ConcordCore.setPressure(level) },
+        releaseMemory = { ConcordCore.releaseMemory() },
+        onError = { op, err -> Log.w(TAG, "$op failed: ${err.message}") },
+    )
+
+    internal suspend fun applyMemoryPressure(
+        level: Int,
+        release: Boolean = false,
+        seq: Long = pressureController.allocateSeq(),
+        guard: () -> Boolean = { true },
+    ): Boolean {
+        return pressureController.apply(
+            level = level,
+            release = release,
+            seq = seq,
+            guard = guard,
+        )
+    }
+
+    internal fun submitMemoryPressureAsync(
+        level: Int,
+        release: Boolean = false,
+        guard: () -> Boolean = { true },
+    ) {
+        if (!ConcordCore.isReady) return
+        val seq = pressureController.allocateSeq()
+        serverScope.launch {
+            pressureController.apply(
+                level = level,
+                release = release,
+                seq = seq,
+                guard = guard,
+            )
+        }
+    }
+
     private val autoProvisionLock = Any()
     private var autoProvisionedMixedPort: Int = 0
     private var preAutoProvisionBindAddress: String? = null
@@ -447,11 +520,11 @@ object VpnIpcServer {
                 if (clientClosed.get()) return@launch
                 if (initResult.isSuccess) {
                     openOrGetSession()
-                    pressureMutex.withLock {
-                        if (!clientClosed.get() && activeClients.get() > 0 && ConcordCore.isReady) {
-                            runCatchingNonCancellation { ConcordCore.setPressure(0) }
-                        }
-                    }
+                    applyMemoryPressure(
+                        level = 0,
+                        release = false,
+                        guard = { !clientClosed.get() && activeClients.get() > 0 },
+                    )
                 }
                 sendEnvelope(
                     JSONObject()
@@ -967,14 +1040,7 @@ object VpnIpcServer {
                     if (!allowTrim) {
                         JSONObject().put("ok", true).put("skipped", true)
                     } else {
-                        pressureMutex.withLock {
-                            if (ConcordCore.isReady) {
-                                runCatchingNonCancellation { ConcordCore.setPressure(level) }
-                                if (release || level >= 2) {
-                                    runCatchingNonCancellation { ConcordCore.releaseMemory() }
-                                }
-                            }
-                        }
+                        applyMemoryPressure(level = level, release = release || level >= 2)
                         JSONObject().put("ok", true)
                     }
                 }
@@ -1672,12 +1738,10 @@ object VpnIpcServer {
         val shouldTrim = runCatching { app.vpnSettingsStore.getSettings().backgroundMemoryTrim }
             .getOrDefault(true)
         if (!shouldTrim) return
-        serverScope.launch {
-            pressureMutex.withLock {
-                if (activeClients.get() > 0 || !ConcordCore.isReady) return@withLock
-                runCatchingNonCancellation { ConcordCore.setPressure(1) }
-                runCatchingNonCancellation { ConcordCore.releaseMemory() }
-            }
-        }
+        submitMemoryPressureAsync(
+            level = 1,
+            release = true,
+            guard = { activeClients.get() == 0 },
+        )
     }
 }

@@ -83,6 +83,14 @@ describe('i18n 3-locale parity and Japanese localization quality', () => {
       'settings.cat.vpnShort',
       'settings.cat.coreShort',
       'settings.cat.appearanceShort',
+      // v0.5.0 Concord Lab opt-in & back-navigation keys
+      'settings.lab.title',
+      'settings.lab.desc',
+      'settings.lab.enable',
+      'settings.lab.enableDesc',
+      'settings.lab.open',
+      'settings.lab.disabledToast',
+      'network.backToSettings',
     ]
     for (const key of requiredNewKeys) {
       expect(I18N_DICTIONARIES.en[key]).toBeTruthy()

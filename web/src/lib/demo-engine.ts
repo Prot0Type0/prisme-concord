@@ -68,7 +68,7 @@ export const DEFAULT_VPN_SETTINGS: VpnSettings = {
   tailscaleEphemeral: false,
   tailscaleDialerProxy: '',
   tailscaleHasAuthKey: false,
-  aiEnabled: false,
+  aiEnabled: true,
   aiProvider: 'openai',
   aiBaseUrl: '',
   aiModel: '',

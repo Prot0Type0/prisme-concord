@@ -34,15 +34,15 @@ export function GlassPillButton({
       : tone === 'warning'
         ? 'border-amber-500/40 bg-amber-600 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_16px_-6px_rgba(217,119,6,0.5)]'
         : tone === 'accent'
-          ? 'font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.42)]'
-          : 'border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] text-[var(--prisme-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.52),0_4px_12px_-6px_rgba(0,0,0,0.16)] hover:bg-black/[0.04] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_6px_14px_-6px_rgba(0,0,0,0.45)] dark:hover:bg-white/[0.09]'
+          ? 'border-[color-mix(in_srgb,var(--prisme-accent)_50%,transparent)] bg-[var(--prisme-accent-soft)] font-semibold text-[var(--prisme-accent-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_66%,transparent),0_3px_10px_-5px_color-mix(in_srgb,var(--prisme-accent)_45%,transparent)]'
+          : 'border-[var(--prisme-border-strong)] bg-[var(--crystal-chip-rest)] text-[var(--prisme-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_68%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_48%,transparent),0_4px_12px_-6px_rgba(30,22,14,0.16)] hover:bg-[var(--prisme-bg-elevated)] dark:shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_58%,transparent),inset_0_-1px_0_var(--crystal-lo),0_6px_14px_-6px_rgba(0,0,0,0.48)] dark:hover:bg-white/[0.11]'
 
   const computedStyle =
     tone === 'accent' && accentHex
       ? {
-          borderColor: accentHex,
+          borderColor: `color-mix(in srgb, ${accentHex} 52%, transparent)`,
           backgroundColor: 'var(--prisme-accent-soft)',
-          color: accentHex,
+          color: 'var(--prisme-accent-ink)',
           ...style,
         }
       : style
@@ -50,7 +50,7 @@ export function GlassPillButton({
   return (
     <button
       type="button"
-      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full border transition-[transform,background-color,border-color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${toneClass} ${className}`}
+      className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full border transition-[transform,background-color,border-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${toneClass} ${className}`}
       style={computedStyle}
       {...rest}
     >

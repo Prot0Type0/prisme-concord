@@ -1,7 +1,8 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   AlertCircle,
   ArrowDownUp,
+  ArrowLeft,
   CheckCircle2,
   Copy,
   Cpu,
@@ -65,9 +66,14 @@ import type {
   VpnState,
 } from '@/lib/types'
 
+type LabSubTab = 'connections' | 'rules' | 'logs' | 'modules' | 'compose' | 'tailscale'
+
 interface NetworkViewProps {
   isActive?: boolean
   appHidden?: boolean
+  reducedEffects?: boolean
+  onBackToSettings?: () => void
+  initialSubTabSignal?: { subTab: LabSubTab; seq: number }
   /**
    * Optional legacy snapshot. The view subscribes to `connection.watch` itself while it is
    * visible on the Flows sub-tab, so the shell no longer needs a global 1Hz subscription.
@@ -99,7 +105,6 @@ interface NetworkViewProps {
   onOpenCertSettings: () => void
 }
 
-type LabSubTab = 'connections' | 'rules' | 'logs' | 'modules' | 'compose' | 'tailscale'
 type ConnSortMode = 'newest' | 'traffic'
 
 const LAB_SUBTAB_STORAGE_KEY = 'prisme-lab-subtab-v1'
@@ -212,9 +217,88 @@ function splitNumberedSteps(raw: string): string[] {
     .filter(Boolean)
 }
 
+function LiteLabActionButton({
+  children,
+  onAction,
+  onActionError,
+  pendingLabel,
+  successLabel,
+  resetAfter = 1600,
+  size = 'md',
+  disabled = false,
+  className = '',
+}: {
+  children: ReactNode
+  onAction: () => unknown
+  onActionError?: (err: unknown) => void
+  pendingLabel?: ReactNode
+  successLabel?: ReactNode
+  resetAfter?: number
+  size?: 'md' | 'lg'
+  disabled?: boolean
+  className?: string
+}) {
+  const [status, setStatus] = useState<'idle' | 'pending' | 'success'>('idle')
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (status !== 'success' || !resetAfter) return
+    const timer = window.setTimeout(() => {
+      if (aliveRef.current) setStatus('idle')
+    }, resetAfter)
+    return () => window.clearTimeout(timer)
+  }, [status, resetAfter])
+
+  const handleClick = async () => {
+    if (disabled || status !== 'idle') return
+    setStatus('pending')
+    try {
+      await onAction()
+      if (aliveRef.current) setStatus('success')
+    } catch (err) {
+      if (aliveRef.current) setStatus('idle')
+      onActionError?.(err)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={disabled || status === 'pending'}
+      onClick={() => void handleClick()}
+      className={`lg-press inline-flex cursor-pointer items-center justify-center gap-2 rounded-full font-semibold whitespace-nowrap shadow-sm transition-[transform,color,background-color,opacity] duration-150 select-none active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
+        size === 'lg' ? 'h-12 px-5 text-[15px]' : 'h-10 px-4 text-sm'
+      } ${className}`}
+    >
+      {status === 'pending' ? (
+        <Loader2 className="size-4 shrink-0 animate-spin" />
+      ) : status === 'success' ? (
+        <CheckCircle2 className="size-4 shrink-0" />
+      ) : null}
+      <span>
+        {status === 'pending'
+          ? (pendingLabel ?? children)
+          : status === 'success'
+            ? (successLabel ?? children)
+            : children}
+      </span>
+    </button>
+  )
+}
+
 export const NetworkView = memo(function NetworkView({
   isActive = true,
   appHidden = false,
+  reducedEffects = false,
+  onBackToSettings,
+  initialSubTabSignal,
   connections: connectionsProp,
   rules: rulesProp = EMPTY_RULES,
   rulesCount,
@@ -241,12 +325,22 @@ export const NetworkView = memo(function NetworkView({
   onOpenCertSettings,
 }: NetworkViewProps) {
   const { t } = useI18n()
-  const [subTab, setSubTab] = useState<LabSubTab>(loadInitialLabSubTab)
+  const [subTab, setSubTab] = useState<LabSubTab>(() =>
+    initialSubTabSignal && initialSubTabSignal.seq > 0
+      ? initialSubTabSignal.subTab
+      : loadInitialLabSubTab()
+  )
 
   const handleSelectSubTab = (next: LabSubTab) => {
     setSubTab(next)
     saveLabSubTab(next)
   }
+
+  useEffect(() => {
+    if (initialSubTabSignal && initialSubTabSignal.seq > 0) {
+      handleSelectSubTab(initialSubTabSignal.subTab)
+    }
+  }, [initialSubTabSignal])
 
   // Connections state
   const [liveConnections, setLiveConnections] = useState<ConnectionInfo[] | null>(null)
@@ -267,6 +361,7 @@ export const NetworkView = memo(function NetworkView({
   onRulesCountChangeRef.current = onRulesCountChange
 
   const controlsSuspended = !isActive || appHidden
+  const glassLive = !controlsSuspended && !reducedEffects
 
   useEffect(() => {
     if (vpnState !== 'CONNECTED') {
@@ -594,6 +689,19 @@ export const NetworkView = memo(function NetworkView({
   return (
     <div className="flex flex-col gap-4">
       <section className="bento-panel flex flex-col gap-3 rounded-[var(--r-panel)] p-5">
+        {onBackToSettings && (
+          <div className="flex items-center">
+            <button
+              type="button"
+              data-lab-back-settings=""
+              onClick={onBackToSettings}
+              className="crystal-capsule lg-press inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold text-[var(--prisme-ink)] active:scale-[0.97]"
+            >
+              <ArrowLeft className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
+              <span>{t('network.backToSettings')}</span>
+            </button>
+          </div>
+        )}
         <h1 className="text-lg font-semibold tracking-tight">{t('lab.title')}</h1>
 
         {/* Single-row horizontally scrollable sub-tabs (no 2-3 row wrap on 390px) */}
@@ -612,7 +720,15 @@ export const NetworkView = memo(function NetworkView({
                 data-lab-tab={item.id}
                 aria-pressed={active}
                 onClick={(e) => {
-                  e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+                  const reduced =
+                    typeof window !== 'undefined' &&
+                    typeof window.matchMedia === 'function' &&
+                    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                  e.currentTarget.scrollIntoView({
+                    behavior: reduced ? 'auto' : 'smooth',
+                    block: 'nearest',
+                    inline: 'nearest',
+                  })
                   handleSelectSubTab(item.id)
                 }}
                 className="prisme-chip !min-h-[44px] shrink-0 !px-3.5 tabular-nums"
@@ -704,18 +820,32 @@ export const NetworkView = memo(function NetworkView({
               </GlassPillButton>
             </div>
 
-            <GlassActionButton
-              size="md"
-              material="tinted"
-              resetAfter={1600}
-              disabled={connections.length === 0 || controlsSuspended}
-              pendingLabel={t('flows.closing')}
-              successLabel={t('flows.flushed')}
-              className="bg-rose-600 text-white"
-              onAction={handleCloseAllFlows}
-            >
-              {t('flows.closeAll')}
-            </GlassActionButton>
+            {glassLive ? (
+              <GlassActionButton
+                size="md"
+                material="tinted"
+                resetAfter={1600}
+                disabled={connections.length === 0 || controlsSuspended}
+                pendingLabel={t('flows.closing')}
+                successLabel={t('flows.flushed')}
+                className="bg-rose-600 text-white"
+                onAction={handleCloseAllFlows}
+              >
+                {t('flows.closeAll')}
+              </GlassActionButton>
+            ) : (
+              <LiteLabActionButton
+                size="md"
+                resetAfter={1600}
+                disabled={connections.length === 0 || controlsSuspended}
+                pendingLabel={t('flows.closing')}
+                successLabel={t('flows.flushed')}
+                className="bg-rose-600 text-white"
+                onAction={handleCloseAllFlows}
+              >
+                {t('flows.closeAll')}
+              </LiteLabActionButton>
+            )}
           </div>
 
           {filteredConnections.length === 0 ? (
@@ -1062,26 +1192,48 @@ export const NetworkView = memo(function NetworkView({
               )}
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <GlassActionButton
-                  size="md"
-                  material="tinted"
-                  resetAfter={1800}
-                  disabled={controlsSuspended}
-                  pendingLabel="…"
-                  successLabel={t('mitm.caReady')}
-                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                  onAction={async () => {
-                    const cert = await concordRpc.generateMitmCertificate()
-                    setMitmCert(cert)
-                  }}
-                  onActionError={(err) => {
-                    notifyError(t('errors.caGenerateFailed'), {
-                      description: err instanceof Error ? err.message : String(err),
-                    })
-                  }}
-                >
-                  {t('mitm.caGenerate')}
-                </GlassActionButton>
+                {glassLive ? (
+                  <GlassActionButton
+                    size="md"
+                    material="tinted"
+                    resetAfter={1800}
+                    disabled={controlsSuspended}
+                    pendingLabel="…"
+                    successLabel={t('mitm.caReady')}
+                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                    onAction={async () => {
+                      const cert = await concordRpc.generateMitmCertificate()
+                      setMitmCert(cert)
+                    }}
+                    onActionError={(err) => {
+                      notifyError(t('errors.caGenerateFailed'), {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }}
+                  >
+                    {t('mitm.caGenerate')}
+                  </GlassActionButton>
+                ) : (
+                  <LiteLabActionButton
+                    size="md"
+                    resetAfter={1800}
+                    disabled={controlsSuspended}
+                    pendingLabel="…"
+                    successLabel={t('mitm.caReady')}
+                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                    onAction={async () => {
+                      const cert = await concordRpc.generateMitmCertificate()
+                      setMitmCert(cert)
+                    }}
+                    onActionError={(err) => {
+                      notifyError(t('errors.caGenerateFailed'), {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }}
+                  >
+                    {t('mitm.caGenerate')}
+                  </LiteLabActionButton>
+                )}
 
                 {mitmCert && (
                   <GlassPillButton
@@ -1115,7 +1267,7 @@ export const NetworkView = memo(function NetworkView({
                       <span
                         aria-hidden="true"
                         className="mt-px grid size-4 shrink-0 place-items-center rounded-full text-[10px] font-semibold tabular-nums"
-                        style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                        style={{ backgroundColor: 'var(--prisme-accent-soft)', color: 'var(--prisme-accent-ink)' }}
                       >
                         {idx + 1}
                       </span>
@@ -1260,24 +1412,44 @@ export const NetworkView = memo(function NetworkView({
             </p>
 
             <div className="flex flex-wrap items-center gap-3">
-              <GlassActionButton
-                size="lg"
-                material="tinted"
-                resetAfter={1800}
-                disabled={controlsSuspended}
-                pendingLabel={t('compose.applying')}
-                successLabel={t('compose.applied')}
-                className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                onAction={() =>
-                  onApplyCompose(activeRecipeObj.id, {
-                    source: activeRecipeObj.source,
-                    'host-effects': activeRecipeObj.hostEffects,
-                    patch: customPatches,
-                  })
-                }
-              >
-                {t('compose.apply')}
-              </GlassActionButton>
+              {glassLive ? (
+                <GlassActionButton
+                  size="lg"
+                  material="tinted"
+                  resetAfter={1800}
+                  disabled={controlsSuspended}
+                  pendingLabel={t('compose.applying')}
+                  successLabel={t('compose.applied')}
+                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                  onAction={() =>
+                    onApplyCompose(activeRecipeObj.id, {
+                      source: activeRecipeObj.source,
+                      'host-effects': activeRecipeObj.hostEffects,
+                      patch: customPatches,
+                    })
+                  }
+                >
+                  {t('compose.apply')}
+                </GlassActionButton>
+              ) : (
+                <LiteLabActionButton
+                  size="lg"
+                  resetAfter={1800}
+                  disabled={controlsSuspended}
+                  pendingLabel={t('compose.applying')}
+                  successLabel={t('compose.applied')}
+                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                  onAction={() =>
+                    onApplyCompose(activeRecipeObj.id, {
+                      source: activeRecipeObj.source,
+                      'host-effects': activeRecipeObj.hostEffects,
+                      patch: customPatches,
+                    })
+                  }
+                >
+                  {t('compose.apply')}
+                </LiteLabActionButton>
+              )}
 
               <GlassPillButton
                 size="lg"
@@ -1427,21 +1599,56 @@ export const NetworkView = memo(function NetworkView({
             </div>
 
             <div className="w-fit max-w-full">
-              <GlassTabs<LogLevel>
-                aria-label={t('logs.levelLabel')}
-                size="sm"
-                highlightClassName={GLASS_TAB_HIGHLIGHT}
-                value={logLevel}
-                onValueChange={(v) => {
-                  if (v) setLogLevel(v)
-                }}
-                options={[
-                  { value: 'debug', label: 'Debug' },
-                  { value: 'info', label: 'Info' },
-                  { value: 'warning', label: 'Warn' },
-                  { value: 'error', label: 'Error' },
-                ]}
-              />
+              {glassLive ? (
+                <GlassTabs<LogLevel>
+                  aria-label={t('logs.levelLabel')}
+                  size="sm"
+                  highlightClassName={GLASS_TAB_HIGHLIGHT}
+                  value={logLevel}
+                  onValueChange={(v) => {
+                    if (v) setLogLevel(v)
+                  }}
+                  options={[
+                    { value: 'debug', label: 'Debug' },
+                    { value: 'info', label: 'Info' },
+                    { value: 'warning', label: 'Warn' },
+                    { value: 'error', label: 'Error' },
+                  ]}
+                />
+              ) : (
+                <div
+                  role="radiogroup"
+                  aria-label={t('logs.levelLabel')}
+                  className="relative isolate inline-flex items-center gap-1 rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
+                >
+                  {(
+                    [
+                      { value: 'debug' as LogLevel, label: 'Debug' },
+                      { value: 'info' as LogLevel, label: 'Info' },
+                      { value: 'warning' as LogLevel, label: 'Warn' },
+                      { value: 'error' as LogLevel, label: 'Error' },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = logLevel === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => setLogLevel(opt.value)}
+                        className={`relative inline-flex h-7 cursor-pointer items-center justify-center rounded-full px-3 text-xs font-semibold whitespace-nowrap transition-[transform,color,background-color,box-shadow] duration-200 select-none active:scale-[0.97] ${
+                          selected
+                            ? `${GLASS_TAB_HIGHLIGHT} text-neutral-900 dark:text-white`
+                            : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="bento-subpanel flex h-80 flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px]">
@@ -1508,26 +1715,48 @@ export const NetworkView = memo(function NetworkView({
                   />
                 </div>
 
-                <GlassActionButton
-                  size="lg"
-                  material="tinted"
-                  resetAfter={1400}
-                  disabled={!dnsDomain.trim() || controlsSuspended}
-                  pendingLabel="…"
-                  successLabel="OK"
-                  className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                  onAction={async () => {
-                    const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
-                    setDnsResult(res)
-                  }}
-                  onActionError={(err) => {
-                    notifyError(t('errors.dnsQueryFailed'), {
-                      description: err instanceof Error ? err.message : String(err),
-                    })
-                  }}
-                >
-                  {t('dns.resolve')}
-                </GlassActionButton>
+                {glassLive ? (
+                  <GlassActionButton
+                    size="lg"
+                    material="tinted"
+                    resetAfter={1400}
+                    disabled={!dnsDomain.trim() || controlsSuspended}
+                    pendingLabel="…"
+                    successLabel="OK"
+                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                    onAction={async () => {
+                      const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
+                      setDnsResult(res)
+                    }}
+                    onActionError={(err) => {
+                      notifyError(t('errors.dnsQueryFailed'), {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }}
+                  >
+                    {t('dns.resolve')}
+                  </GlassActionButton>
+                ) : (
+                  <LiteLabActionButton
+                    size="lg"
+                    resetAfter={1400}
+                    disabled={!dnsDomain.trim() || controlsSuspended}
+                    pendingLabel="…"
+                    successLabel="OK"
+                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                    onAction={async () => {
+                      const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
+                      setDnsResult(res)
+                    }}
+                    onActionError={(err) => {
+                      notifyError(t('errors.dnsQueryFailed'), {
+                        description: err instanceof Error ? err.message : String(err),
+                      })
+                    }}
+                  >
+                    {t('dns.resolve')}
+                  </LiteLabActionButton>
+                )}
               </div>
             </div>
 

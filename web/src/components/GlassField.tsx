@@ -38,7 +38,7 @@ export function GlassField({
   return (
     <div
       data-glass-field=""
-      className={`inline-flex items-center gap-2 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] text-[var(--prisme-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.48),0_4px_12px_-8px_rgba(0,0,0,0.14)] transition-colors focus-within:border-[var(--prisme-accent)] focus-within:ring-2 focus-within:ring-[var(--prisme-accent-soft)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_6px_14px_-8px_rgba(0,0,0,0.45)] ${heightClass} ${
+      className={`inline-flex items-center gap-2 rounded-full border border-[var(--prisme-border-strong)] bg-[color-mix(in_srgb,var(--prisme-bg-elevated)_76%,var(--crystal-chip-rest))] text-[var(--prisme-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_66%,transparent),inset_0_-1px_0_color-mix(in_srgb,var(--crystal-lo)_42%,transparent),0_4px_12px_-8px_rgba(30,22,14,0.16)] transition-[background-color,border-color,box-shadow] focus-within:border-[var(--prisme-accent)] focus-within:ring-2 focus-within:ring-[var(--prisme-accent-soft)] dark:shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_56%,transparent),inset_0_-1px_0_var(--crystal-lo),0_6px_14px_-8px_rgba(0,0,0,0.48)] ${heightClass} ${
         disabled ? 'opacity-50' : ''
       } ${className} ${containerClassName}`}
     >

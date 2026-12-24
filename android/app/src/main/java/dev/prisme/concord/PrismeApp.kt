@@ -66,15 +66,11 @@ class PrismeApp : Application() {
         super.onTrimMemory(level)
         val pressure = ConcordCore.mapTrimMemoryToPressure(level)
         if (isVpnProcess) {
-            if (!ConcordCore.isReady) return
-            appScope.launch {
-                runCatching { ConcordCore.setPressure(pressure) }
-                    .onFailure { Log.w(TAG, "core.setPressure($pressure) failed: ${it.message}") }
-                if (pressure >= 2) {
-                    runCatching { ConcordCore.releaseMemory() }
-                        .onFailure { Log.w(TAG, "core.releaseMemory() failed: ${it.message}") }
-                }
-            }
+            if (pressure < 1 || !ConcordCore.isReady) return
+            VpnIpcServer.submitMemoryPressureAsync(
+                level = pressure,
+                release = pressure >= 2,
+            )
         } else if (pressure >= 1) {
             val isRunningPressure = level == TRIM_MEMORY_RUNNING_MODERATE ||
                 level == TRIM_MEMORY_RUNNING_LOW ||
@@ -92,10 +88,10 @@ class PrismeApp : Application() {
         super.onLowMemory()
         if (isVpnProcess) {
             if (!ConcordCore.isReady) return
-            appScope.launch {
-                runCatching { ConcordCore.setPressure(3) }
-                runCatching { ConcordCore.releaseMemory() }
-            }
+            VpnIpcServer.submitMemoryPressureAsync(
+                level = 3,
+                release = true,
+            )
         } else {
             activeUiIpcClient?.sendMemoryPressureAsync(level = 2, release = true, fromUiTrim = true)
         }

@@ -24,10 +24,19 @@ export type CompanionEngineMode = 'local' | 'local-llm' | 'byok'
 
 export type LocalSettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
+export type LocalLabSubTab =
+  | 'connections'
+  | 'rules'
+  | 'logs'
+  | 'modules'
+  | 'compose'
+  | 'tailscale'
+
 export interface LocalNavChip {
   label: string
   tab: NavTab
   settingsCategory?: LocalSettingsCategory
+  labSubTab?: LocalLabSubTab
 }
 
 export type LocalStageMood = 'thinking' | 'interact' | 'happy' | 'alert' | 'calm'
@@ -222,7 +231,7 @@ function dedupeNavChips(chips: LocalNavChip[], maxCount = 3): LocalNavChip[] {
   const seen = new Set<string>()
   for (const chip of chips) {
     if (out.length >= maxCount) break
-    const key = `${chip.tab}:${chip.settingsCategory ?? ''}`
+    const key = `${chip.tab}:${chip.settingsCategory ?? ''}:${chip.labSubTab ?? ''}`
     if (seen.has(key)) continue
     seen.add(key)
     out.push(chip)
@@ -850,6 +859,7 @@ function handleDiagnoseHealth(ctx: LocalCompanionContext): LocalCompanionReply {
     navChips.push({
       label: loc(locale, { en: 'Open Tailscale', 'zh-CN': '查看 Tailscale', ja: 'Tailscale を開く' }),
       tab: 'network',
+      labSubTab: 'tailscale',
     })
   }
 
@@ -1556,6 +1566,7 @@ function handleTailscaleMesh(ctx: LocalCompanionContext, inputLower: string): Lo
       {
         label: loc(locale, { en: 'Open Concord Lab', 'zh-CN': '打开 Concord 实验室', ja: 'Concord ラボを開く' }),
         tab: 'network',
+        labSubTab: 'tailscale',
       },
     ],
     followUps: ['/memory', '/diag'],
@@ -1600,6 +1611,7 @@ function handleTrafficConnections(ctx: LocalCompanionContext): LocalCompanionRep
       {
         label: loc(locale, { en: 'Inspect Flows', 'zh-CN': '查看实时连接', ja: '接続フローを確認' }),
         tab: 'network',
+        labSubTab: 'connections',
       },
       {
         label: loc(locale, { en: 'Overview', 'zh-CN': '返回总览', ja: '概要へ' }),
@@ -1673,6 +1685,7 @@ function handleDnsGeodb(
       {
         label: loc(locale, { en: 'DNS Tools (Lab)', 'zh-CN': 'DNS 诊断工具', ja: 'DNS ツール（ラボ）' }),
         tab: 'network',
+        labSubTab: 'logs',
       },
     ],
     followUps: ['/diag', '/memory'],
@@ -2215,6 +2228,7 @@ export function runLocalCompanionTurn(
         {
           label: loc(ctx.locale, { en: 'Tailscale Mesh', 'zh-CN': 'Tailscale 组网', ja: 'Tailscale' }),
           tab: 'network',
+          labSubTab: 'tailscale',
         },
       ]),
     }

@@ -1,3 +1,4 @@
+import { resolveGlassSpringEasing } from './glass-optics'
 import type { OpticalPreferences, ThemeMode } from './types'
 
 export interface AccentPreset {
@@ -58,11 +59,12 @@ const THEME_KEY = 'prisme-theme-mode'
 export const DEFAULT_OPTICAL_PREFS: OpticalPreferences = {
   themeMode: 'light',
   accentId: 'champagne',
-  glassTint: 62,
-  glassBlur: 3,
+  glassTint: 48,
+  glassBlur: 5,
   backdropIntensity: 82,
   reducedEffects: false,
   tabTransition: 'slide',
+  labEnabled: false,
 }
 
 export function sanitizeOpticalPrefs(
@@ -95,6 +97,8 @@ export function sanitizeOpticalPrefs(
     raw?.tabTransition === 'slide' || raw?.tabTransition === 'fade'
       ? raw.tabTransition
       : base.tabTransition ?? 'slide'
+  const labEnabled =
+    typeof raw?.labEnabled === 'boolean' ? raw.labEnabled : (base.labEnabled ?? false)
   return {
     themeMode,
     accentId,
@@ -103,6 +107,7 @@ export function sanitizeOpticalPrefs(
     backdropIntensity,
     reducedEffects,
     tabTransition,
+    labEnabled,
   }
 }
 
@@ -151,27 +156,28 @@ export function applyOpticalSurfaceVars(
   if (typeof document === 'undefined' || !document.body) return
   const body = document.body
   const tintAlpha = Math.max(0.18, Math.min(0.92, prefs.glassTint / 100))
-  const elevatedAlpha = Math.min(0.95, tintAlpha + 0.14)
+  const elevatedAlpha = Math.min(0.84, Math.max(0.34, tintAlpha + 0.06))
   const subpanelAlpha = isDark
-    ? Math.max(0.04, tintAlpha * 0.22)
-    : Math.max(0.16, tintAlpha * 0.62)
+    ? Math.max(0.05, tintAlpha * 0.20)
+    : Math.max(0.20, tintAlpha * 0.56)
   const blurPx = Math.round(Math.max(0, Math.min(12, prefs.glassBlur)) * 2)
   const wallpaperOpacity = Math.max(0, Math.min(1, prefs.backdropIntensity / 100))
   const scrimTop = 0.06 + (1 - wallpaperOpacity) * 0.14
   const scrimMid = 0.10 + (1 - wallpaperOpacity) * 0.16
   const scrimBottom = 0.18 + (1 - wallpaperOpacity) * 0.22
 
+  // Align base RGB to HERO_OPTICS.tintColor (#FFF8EE / #121721) so CSS crystal and WebGL2 unify.
   body.style.setProperty(
     '--prisme-bg-panel',
     isDark
       ? `rgba(18, 23, 33, ${tintAlpha.toFixed(2)})`
-      : `rgba(255, 251, 244, ${tintAlpha.toFixed(2)})`
+      : `rgba(255, 248, 238, ${tintAlpha.toFixed(2)})`
   )
   body.style.setProperty(
     '--prisme-bg-elevated',
     isDark
-      ? `rgba(14, 18, 27, ${elevatedAlpha.toFixed(2)})`
-      : `rgba(248, 244, 236, ${elevatedAlpha.toFixed(2)})`
+      ? `rgba(18, 23, 33, ${elevatedAlpha.toFixed(2)})`
+      : `rgba(255, 248, 238, ${elevatedAlpha.toFixed(2)})`
   )
   body.style.setProperty(
     '--prisme-bg-subpanel',
@@ -184,6 +190,16 @@ export function applyOpticalSurfaceVars(
   body.style.setProperty('--prisme-scrim-mid', scrimMid.toFixed(2))
   body.style.setProperty('--prisme-scrim-bottom', scrimBottom.toFixed(2))
   body.dataset.blurZero = blurPx === 0 ? 'true' : 'false'
+  body.dataset.glassThin = tintAlpha < 0.42 ? 'true' : 'false'
+}
+
+/**
+ * Writes the resolved Liquid Glass spring curve strictly onto `document.body.style`
+ * (never `documentElement.style`, preventing `liquid-glass/engine.ts` invalidation storms).
+ */
+export function applyMotionSpringVar(): void {
+  if (typeof document === 'undefined' || !document.body) return
+  document.body.style.setProperty('--ease-glass-spring', resolveGlassSpringEasing())
 }
 
 export function applyLiteMode(reducedEffects: boolean): void {

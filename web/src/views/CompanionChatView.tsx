@@ -48,6 +48,7 @@ import {
   runLocalCompanionTurn,
   type CompanionEngineMode,
   type LocalCompanionContext,
+  type LocalLabSubTab,
   type LocalNavChip,
   type LocalSettingsCategory,
 } from '@/lib/local-companion'
@@ -115,7 +116,11 @@ interface CompanionChatViewProps {
   bottomNavVisible?: boolean
   buildSnapshot: () => AiDiagnosticSnapshot
   buildLocalContext?: () => LocalCompanionContext
-  onNavigateTab?: (tab: NavTab, settingsCategory?: LocalSettingsCategory) => void
+  onNavigateTab?: (
+    tab: NavTab,
+    settingsCategory?: LocalSettingsCategory,
+    labSubTab?: LocalLabSubTab
+  ) => void
   onComposerFocusChange?: (focused: boolean) => void
   onBack: () => void
   onOpenAiSettings: () => void
@@ -208,33 +213,35 @@ export const CompanionChatView = memo(function CompanionChatView({
   }, [canToggleEngine])
 
   useEffect(() => {
-    if (!isActive) {
+    if (!isActive || appHidden) {
       if (blurTimerRef.current !== null) {
         window.clearTimeout(blurTimerRef.current)
         blurTimerRef.current = null
       }
-      if (localMoodTimerRef.current !== null) {
-        window.clearTimeout(localMoodTimerRef.current)
-        localMoodTimerRef.current = null
-      }
       inputFocusedRef.current = false
       setComposerFocused(false)
       setPlusMenuOpen(false)
-      setConfirmClearOpen(false)
-      setLocalStageMood(null)
       onComposerFocusChangeRef.current?.(false)
+      if (!isActive) {
+        if (localMoodTimerRef.current !== null) {
+          window.clearTimeout(localMoodTimerRef.current)
+          localMoodTimerRef.current = null
+        }
+        setConfirmClearOpen(false)
+        setLocalStageMood(null)
+      }
     }
-  }, [isActive])
+  }, [isActive, appHidden])
 
   useEffect(() => {
     const syncCompactFocus = () => {
-      const next = isActive && inputFocusedRef.current && window.innerWidth < 720
+      const next = isActive && !appHidden && inputFocusedRef.current && window.innerWidth < 720
       setComposerFocused(next)
       onComposerFocusChangeRef.current?.(next)
     }
     window.addEventListener('resize', syncCompactFocus, { passive: true })
     return () => window.removeEventListener('resize', syncCompactFocus)
-  }, [isActive])
+  }, [isActive, appHidden])
 
   useEffect(() => {
     if (isActive) {
@@ -603,6 +610,7 @@ export const CompanionChatView = memo(function CompanionChatView({
   ])
 
   const canSend = !sending && input.trim().length > 0
+  const composerGlassLive = Boolean(isActive && !appHidden && !reducedEffects)
 
   const stageMood: CompanionExternalMood = sending
     ? 'thinking'
@@ -863,7 +871,9 @@ export const CompanionChatView = memo(function CompanionChatView({
                 <button
                   type="button"
                   data-chat-context-trim=""
-                  onClick={() => void onReleaseMemory()}
+                  onClick={() => {
+                    void Promise.resolve(onReleaseMemory()).catch(() => {})
+                  }}
                   className="prisme-chip !min-h-[44px]"
                 >
                   <MemoryStick className="size-3.5 shrink-0" />
@@ -1049,10 +1059,13 @@ export const CompanionChatView = memo(function CompanionChatView({
                       <div className="flex max-w-[92%] flex-wrap gap-1.5">
                         {turn.navChips.map((chip) => (
                           <button
-                            key={`${chip.tab}:${chip.settingsCategory ?? ''}:${chip.label}`}
+                            key={`${chip.tab}:${chip.settingsCategory ?? ''}:${chip.labSubTab ?? ''}:${chip.label}`}
                             type="button"
                             data-chat-nav-chip={chip.tab}
-                            onClick={() => onNavigateTab(chip.tab, chip.settingsCategory)}
+                            data-chat-nav-subtab={chip.labSubTab}
+                            onClick={() =>
+                              onNavigateTab(chip.tab, chip.settingsCategory, chip.labSubTab)
+                            }
                             className="inline-flex min-h-[38px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                           >
                             <span>{chip.label}</span>
@@ -1183,25 +1196,46 @@ export const CompanionChatView = memo(function CompanionChatView({
                 onMouseDown={(e) => e.preventDefault()}
                 onPointerDown={(e) => e.preventDefault()}
               >
-                <GlassButton
-                  size="lg"
-                  material={plusMenuOpen ? 'tinted' : 'clear'}
-                  data-chat-plus-btn=""
-                  aria-expanded={plusMenuOpen}
-                  aria-label={t('companion.chatQuickMenu')}
-                  className={`size-12 min-h-[44px] min-w-[44px] !px-0 transition-transform duration-150 active:scale-[0.97] ${
-                    plusMenuOpen
-                      ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                      : ''
-                  }`}
-                  onClick={() => setPlusMenuOpen((v) => !v)}
-                >
-                  <Plus
-                    className={`size-4.5 transition-transform duration-200 ${
-                      plusMenuOpen ? 'rotate-45' : ''
+                {composerGlassLive ? (
+                  <GlassButton
+                    size="lg"
+                    material={plusMenuOpen ? 'tinted' : 'clear'}
+                    data-chat-plus-btn=""
+                    aria-expanded={plusMenuOpen}
+                    aria-label={t('companion.chatQuickMenu')}
+                    className={`size-12 min-h-[44px] min-w-[44px] !px-0 ${
+                      plusMenuOpen
+                        ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                        : ''
                     }`}
-                  />
-                </GlassButton>
+                    onClick={() => setPlusMenuOpen((v) => !v)}
+                  >
+                    <Plus
+                      className={`size-4.5 transition-transform duration-200 ${
+                        plusMenuOpen ? 'rotate-45' : ''
+                      }`}
+                    />
+                  </GlassButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-chat-plus-btn=""
+                    aria-expanded={plusMenuOpen}
+                    aria-label={t('companion.chatQuickMenu')}
+                    onClick={() => setPlusMenuOpen((v) => !v)}
+                    className={`inline-flex size-12 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full px-0 transition-transform duration-150 active:scale-[0.97] ${
+                      plusMenuOpen
+                        ? 'border border-transparent bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                        : 'crystal-capsule text-[var(--prisme-ink)]'
+                    }`}
+                  >
+                    <Plus
+                      className={`size-4.5 transition-transform duration-200 ${
+                        plusMenuOpen ? 'rotate-45' : ''
+                      }`}
+                    />
+                  </button>
+                )}
               </div>
 
               <div
@@ -1210,22 +1244,55 @@ export const CompanionChatView = memo(function CompanionChatView({
                 onFocusCapture={handleComposerFocus}
                 onBlurCapture={handleComposerBlur}
               >
-                <GlassInput
-                  size="lg"
-                  className="w-full"
-                  placeholder={
-                    engineMode === 'local'
-                      ? t('companion.localPlaceholder')
-                      : t('companion.shortPlaceholder')
-                  }
-                  aria-label={
-                    engineMode === 'local'
-                      ? t('companion.localPlaceholder')
-                      : t('companion.aiPlaceholder')
-                  }
-                  value={input}
-                  onValueChange={setInput}
-                />
+                {composerGlassLive ? (
+                  <GlassInput
+                    size="lg"
+                    className="w-full"
+                    placeholder={
+                      engineMode === 'local'
+                        ? t('companion.localPlaceholder')
+                        : t('companion.shortPlaceholder')
+                    }
+                    aria-label={
+                      engineMode === 'local'
+                        ? t('companion.localPlaceholder')
+                        : t('companion.aiPlaceholder')
+                    }
+                    value={input}
+                    onValueChange={setInput}
+                  />
+                ) : (
+                  <div className="crystal-capsule relative inline-flex h-12 w-full shrink-0 cursor-text items-center gap-2 rounded-full px-[18px] text-[16px] text-[var(--prisme-ink)] focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--prisme-accent)]">
+                    <input
+                      type="text"
+                      className="h-full min-w-0 flex-1 bg-transparent font-medium text-[var(--prisme-ink)] outline-none placeholder:font-normal placeholder:text-[var(--prisme-ink-subtle)]"
+                      placeholder={
+                        engineMode === 'local'
+                          ? t('companion.localPlaceholder')
+                          : t('companion.shortPlaceholder')
+                      }
+                      aria-label={
+                        engineMode === 'local'
+                          ? t('companion.localPlaceholder')
+                          : t('companion.aiPlaceholder')
+                      }
+                      value={input}
+                      onChange={(e) => setInput(e.target.value)}
+                    />
+                    {input.length > 0 && (
+                      <button
+                        type="button"
+                        aria-label={t('a11y.clear')}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => setInput('')}
+                        className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--prisme-ink-muted)] transition-colors hover:bg-black/[0.06] hover:text-[var(--prisme-ink)] dark:hover:bg-white/[0.1]"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div
@@ -1234,22 +1301,40 @@ export const CompanionChatView = memo(function CompanionChatView({
                 onMouseDown={(e) => e.preventDefault()}
                 onPointerDown={(e) => e.preventDefault()}
               >
-                <GlassButton
-                  size="lg"
-                  material={canSend ? 'tinted' : 'clear'}
-                  data-chat-send-btn=""
-                  data-chat-send-ready={canSend ? 'true' : 'false'}
-                  aria-label={sending ? t('companion.aiThinking') : t('companion.aiSend')}
-                  disabled={!canSend}
-                  className={`size-12 min-h-[44px] min-w-[44px] !px-0 transition-transform duration-150 active:scale-[0.97] ${
-                    canSend
-                      ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                      : '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
-                  }`}
-                  onClick={() => void handleSend()}
-                >
-                  <Send className={`size-4 ${sending ? 'animate-pulse' : ''}`} />
-                </GlassButton>
+                {composerGlassLive ? (
+                  <GlassButton
+                    size="lg"
+                    material={canSend ? 'tinted' : 'clear'}
+                    data-chat-send-btn=""
+                    data-chat-send-ready={canSend ? 'true' : 'false'}
+                    aria-label={sending ? t('companion.aiThinking') : t('companion.aiSend')}
+                    disabled={!canSend}
+                    className={`size-12 min-h-[44px] min-w-[44px] !px-0 ${
+                      canSend
+                        ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                        : '!text-[var(--prisme-ink-subtle)] disabled:!opacity-70'
+                    }`}
+                    onClick={() => void handleSend()}
+                  >
+                    <Send className={`size-4 ${sending ? 'animate-pulse' : ''}`} />
+                  </GlassButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-chat-send-btn=""
+                    data-chat-send-ready={canSend ? 'true' : 'false'}
+                    aria-label={sending ? t('companion.aiThinking') : t('companion.aiSend')}
+                    disabled={!canSend}
+                    onClick={() => void handleSend()}
+                    className={`inline-flex size-12 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-full px-0 transition-transform duration-150 active:scale-[0.97] disabled:cursor-not-allowed ${
+                      canSend
+                        ? 'border border-transparent bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                        : 'crystal-capsule text-[var(--prisme-ink-subtle)] disabled:opacity-70'
+                    }`}
+                  >
+                    <Send className={`size-4 ${sending ? 'animate-pulse' : ''}`} />
+                  </button>
+                )}
               </div>
             </form>
           </div>

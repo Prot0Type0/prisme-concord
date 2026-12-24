@@ -14,9 +14,9 @@ export const HERO_OPTICS: GlassOptics = {
   zoom: 1,
   saturation: 1.55,
   frostEdge: 1.2,
-  tintColor: '#FFF8EE',
   dark: {
     tintColor: '#121721',
+    borderColor: '#FFF8EC',
     borderAlpha: 0.28,
     outlineAlpha: 0.2,
   },
@@ -26,6 +26,26 @@ export const MODAL_OPTICS: GlassOptics = {
   ...HERO_OPTICS,
   dispersion: 0.25,
   rimShine: 0.5,
+  dark: {
+    ...HERO_OPTICS.dark,
+  },
+}
+
+export const CRYSTAL_GLASS_OPTICS: GlassOptics = {
+  bendMode: 'bezel',
+  bendDepth: 0.2,
+  refraction: 1.55,
+  dispersion: 0.3,
+  rimShine: 0.62,
+  zoom: 1,
+  saturation: 1.6,
+  frostEdge: 1.15,
+  dark: {
+    tintColor: '#121721',
+    borderColor: '#FFF8EC',
+    borderAlpha: 0.3,
+    outlineAlpha: 0.22,
+  },
 }
 
 /** Pearl / Obsidian resting pill background for `<GlassTabs highlightClassName>`. */
@@ -50,3 +70,18 @@ export function buildSpringLinearEasing(samples = 24, durationSec = 0.42): strin
 
 export const GLASS_SPRING_SETTLE_EASING = buildSpringLinearEasing(24, 0.42)
 export const GLASS_SPRING_SETTLE_FALLBACK = 'cubic-bezier(0.34, 1.22, 0.64, 1)'
+
+/**
+ * Resolves the Liquid Glass spring easing curve when the browser supports CSS `linear()`,
+ * falling back to a smooth zero-overshoot cubic-bezier for page and indicator transitions.
+ */
+export function resolveGlassSpringEasing(): string {
+  if (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('transition-timing-function', GLASS_SPRING_SETTLE_EASING)
+  ) {
+    return GLASS_SPRING_SETTLE_EASING
+  }
+  return 'cubic-bezier(0.22, 1, 0.36, 1)'
+}

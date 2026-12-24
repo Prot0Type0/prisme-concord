@@ -47,8 +47,8 @@ data class VpnSettings(
     val tailscaleExitNodeAllowLan: Boolean = false,
     val tailscaleEphemeral: Boolean = false,
     val tailscaleDialerProxy: String = "",
-    // Optional BYOK AI Companion fields (disabled by default; API key lives strictly in 0600 file).
-    val aiEnabled: Boolean = false,
+    // Companion fields (enabled by default for offline zero-key Companion; optional BYOK API key lives strictly in 0600 file).
+    val aiEnabled: Boolean = true,
     val aiProvider: String = AiCompanionClient.PROVIDER_OPENAI, // "openai" | "gemini" | "deepseek"
     val aiBaseUrl: String = "",
     val aiModel: String = "",

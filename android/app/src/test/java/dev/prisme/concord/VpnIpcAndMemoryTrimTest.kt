@@ -4,6 +4,10 @@ import android.content.ComponentCallbacks2
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.os.Build
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -18,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -266,5 +271,346 @@ class VpnIpcAndMemoryTrimTest {
             "window.__prismeMemoryTrim && window.__prismeMemoryTrim(20);",
             MainActivity.buildMemoryTrimJs(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN),
         )
+    }
+
+    @Test
+    fun mainActivityLocalResponsesEnforceNoStoreHeadersAndSafeMimeCharset() {
+        assertEquals(200, MainActivity.LOCAL_RESPONSE_STATUS_CODE)
+        assertEquals("OK", MainActivity.LOCAL_RESPONSE_REASON_PHRASE)
+        assertEquals("no-store", MainActivity.NO_STORE_RESPONSE_HEADERS["Cache-Control"])
+
+        val defaultHeaders = MainActivity.buildNoStoreResponseHeaders()
+        assertEquals(mapOf("Cache-Control" to "no-store"), defaultHeaders)
+
+        val packHeaders = MainActivity.buildNoStoreResponseHeaders(MainActivity.PACK_RESPONSE_EXTRA_HEADERS)
+        assertEquals("no-store", packHeaders["Cache-Control"])
+        assertEquals("nosniff", packHeaders["X-Content-Type-Options"])
+        assertTrue(packHeaders["Content-Security-Policy"].orEmpty().contains("sandbox"))
+
+        // Caller-provided Cache-Control header (any casing) must never override no-store.
+        val hardened = MainActivity.buildNoStoreResponseHeaders(
+            mapOf("cache-control" to "public, max-age=3600", "X-Custom" to "ok"),
+        )
+        assertEquals("no-store", hardened["Cache-Control"])
+        assertFalse(hardened.containsKey("cache-control"))
+        assertEquals("ok", hardened["X-Custom"])
+
+        // MIME and charset normalization keeps null-safe defaults.
+        assertEquals("application/octet-stream" to null, MainActivity.normalizeWebResponseMimeAndCharset(null, ""))
+        assertEquals("application/octet-stream" to null, MainActivity.normalizeWebResponseMimeAndCharset("   ", "   "))
+        assertEquals("image/webp" to null, MainActivity.normalizeWebResponseMimeAndCharset(" image/webp ", null))
+        assertEquals("text/html" to "UTF-8", MainActivity.normalizeWebResponseMimeAndCharset("text/html", "UTF-8"))
+
+        assertEquals("text/html", MainActivity.mimeTypeFor("www/index.html"))
+        assertEquals("UTF-8", MainActivity.charsetFor("www/index.html"))
+        assertEquals("application/javascript", MainActivity.mimeTypeFor("www/assets/app.js"))
+        assertEquals("UTF-8", MainActivity.charsetFor("www/assets/app.js"))
+        assertEquals("image/webp", MainActivity.mimeTypeFor("icon.webp"))
+        assertNull(MainActivity.charsetFor("icon.webp"))
+        assertEquals("application/wasm", MainActivity.mimeTypeFor("core.wasm"))
+        assertNull(MainActivity.charsetFor("core.wasm"))
+        assertEquals("application/octet-stream", MainActivity.mimeTypeFor("blob.bin"))
+        assertNull(MainActivity.charsetFor("blob.bin"))
+    }
+
+    @Test
+    fun mainActivityPauseOnlyPausesWebViewWhileStopTrimsCaches() {
+        val events = ArrayList<String>()
+
+        MainActivity.dispatchPauseSequence(
+            canPauseWebView = true,
+            pauseWebView = { events.add("webView.onPause") },
+        )
+        assertEquals(listOf("webView.onPause"), events)
+
+        // Guarded pause skips when WebView is uninitialized or Activity is finishing/destroyed.
+        events.clear()
+        MainActivity.dispatchPauseSequence(
+            canPauseWebView = false,
+            pauseWebView = { events.add("webView.onPause") },
+        )
+        assertTrue(events.isEmpty())
+
+        // Exception inside webView.onPause() is caught cleanly so Activity pause never crashes.
+        events.clear()
+        MainActivity.dispatchPauseSequence(
+            canPauseWebView = true,
+            pauseWebView = {
+                events.add("webView.onPause-throw")
+                throw IllegalStateException("WebView already destroyed")
+            },
+        )
+        assertEquals(listOf("webView.onPause-throw"), events)
+
+        // Normal onStop evicts icon cache, clears RAM WebView cache, and pauses IPC.
+        events.clear()
+        MainActivity.dispatchStopTrim(
+            isChangingConfigurations = false,
+            evictIcons = { events.add("evictIcons") },
+            clearWebViewRamCache = { events.add("clearCache(false)") },
+            pauseIpc = { events.add("pauseIpc") },
+        )
+        assertEquals(listOf("evictIcons", "clearCache(false)", "pauseIpc"), events)
+
+        // clearCache failure must not block IPC pause.
+        events.clear()
+        MainActivity.dispatchStopTrim(
+            isChangingConfigurations = false,
+            evictIcons = { events.add("evictIcons") },
+            clearWebViewRamCache = {
+                events.add("clearCache-throw")
+                throw IllegalStateException("WebView torn down")
+            },
+            pauseIpc = { events.add("pauseIpc") },
+        )
+        assertEquals(listOf("evictIcons", "clearCache-throw", "pauseIpc"), events)
+
+        // Configuration change skips background stop trim and IPC pause.
+        events.clear()
+        MainActivity.dispatchStopTrim(
+            isChangingConfigurations = true,
+            evictIcons = { events.add("evictIcons") },
+            clearWebViewRamCache = { events.add("clearCache(false)") },
+            pauseIpc = { events.add("pauseIpc") },
+        )
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun mainActivityRenderProcessGoneDefersReloadInBackgroundAndReloadsOnStart() {
+        val events = ArrayList<String>()
+        var pendingReload = false
+
+        // 1. Background render-process exit must NOT call loadUrl; it marks pendingReload and pauses the recovered WebView.
+        MainActivity.dispatchRenderProcessGoneRecovery(
+            isForeground = false,
+            setPendingReload = { value ->
+                pendingReload = value
+                events.add("pending=$value")
+            },
+            loadUrl = { events.add("loadUrl") },
+            pauseWebView = {
+                assertTrue("pendingReload must be set before pausing recovered WebView", pendingReload)
+                events.add("recovered.onPause")
+            },
+        )
+        assertTrue(pendingReload)
+        assertEquals(listOf("pending=true", "recovered.onPause"), events)
+
+        // 2. If onStart fires while Activity is finishing/destroyed or WebView uninitialized, do not reload or clear flag.
+        events.clear()
+        assertFalse(
+            MainActivity.dispatchDeferredStartReload(
+                pendingReload = pendingReload,
+                canLoadWebView = false,
+                clearPending = {
+                    pendingReload = false
+                    events.add("clearPending")
+                },
+                loadUrl = { events.add("loadUrl") },
+            ),
+        )
+        assertTrue(pendingReload)
+        assertTrue(events.isEmpty())
+
+        // 3. Foreground onStart clears pendingReload BEFORE calling loadUrl, and subsequent onStart is a no-op.
+        assertTrue(
+            MainActivity.dispatchDeferredStartReload(
+                pendingReload = pendingReload,
+                canLoadWebView = true,
+                clearPending = {
+                    pendingReload = false
+                    events.add("clearPending")
+                },
+                loadUrl = {
+                    assertFalse("pendingReload must be cleared before loadUrl runs", pendingReload)
+                    events.add("loadUrl")
+                },
+            ),
+        )
+        assertFalse(pendingReload)
+        assertEquals(listOf("clearPending", "loadUrl"), events)
+
+        events.clear()
+        assertFalse(
+            MainActivity.dispatchDeferredStartReload(
+                pendingReload = pendingReload,
+                canLoadWebView = true,
+                clearPending = { events.add("clearPending") },
+                loadUrl = { events.add("loadUrl") },
+            ),
+        )
+        assertTrue(events.isEmpty())
+
+        // 4. Foreground render-process exit clears stale pendingReload and reloads immediately without pausing.
+        pendingReload = true
+        events.clear()
+        MainActivity.dispatchRenderProcessGoneRecovery(
+            isForeground = true,
+            setPendingReload = { value ->
+                pendingReload = value
+                events.add("pending=$value")
+            },
+            loadUrl = {
+                assertFalse("pendingReload must be false before foreground reload", pendingReload)
+                events.add("loadUrl")
+            },
+            pauseWebView = { events.add("recovered.onPause") },
+        )
+        assertFalse(pendingReload)
+        assertEquals(listOf("pending=false", "loadUrl"), events)
+
+        // 5. Exceptions in pauseWebView / loadUrl are caught cleanly without breaking pendingReload state.
+        MainActivity.dispatchRenderProcessGoneRecovery(
+            isForeground = false,
+            setPendingReload = { pendingReload = it },
+            loadUrl = {},
+            pauseWebView = { throw IllegalStateException("pause failed") },
+        )
+        assertTrue(pendingReload)
+        assertTrue(
+            MainActivity.dispatchDeferredStartReload(
+                pendingReload = pendingReload,
+                canLoadWebView = true,
+                clearPending = { pendingReload = false },
+                loadUrl = { throw IllegalStateException("loadUrl failed") },
+            ),
+        )
+        assertFalse(pendingReload)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun vpnServiceUidPackageCacheTrimThresholdsAndEviction() {
+        assertEquals(256, PrismeVpnService.UID_PACKAGE_CACHE_MAX_ENTRIES)
+        assertFalse(PrismeVpnService.shouldTrimUidPackageCache(0))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_MODERATE))
+        assertTrue(PrismeVpnService.shouldTrimUidPackageCache(ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
+
+        val cache = PrismeVpnService.createUidPackageCache()
+        assertEquals(256, cache.maxSize())
+        cache.put(10001, "com.example.alpha")
+        cache.put(10002, "com.example.beta")
+        assertEquals("com.example.alpha", cache.get(10001))
+        assertEquals(2, cache.size())
+
+        cache.evictAll()
+        assertEquals(0, cache.size())
+        assertNull(cache.get(10001))
+        assertNull(cache.get(10002))
+    }
+
+    @Test
+    fun memoryPressureControllerSerializesConcurrentCallsAndDropsStaleOutOfOrderUpdates() = runBlocking {
+        val ready = AtomicBoolean(true)
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val ops = CopyOnWriteArrayList<String>()
+        val errors = CopyOnWriteArrayList<String>()
+        val firstEntered = CompletableDeferred<Unit>()
+        val allowFirstFinish = CompletableDeferred<Unit>()
+        var blockFirst = true
+
+        val controller = VpnIpcServer.MemoryPressureController(
+            isReady = { ready.get() },
+            setPressure = { level ->
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+                try {
+                    ops.add("setPressure:$level")
+                    if (blockFirst) {
+                        blockFirst = false
+                        firstEntered.complete(Unit)
+                        allowFirstFinish.await()
+                    }
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+            releaseMemory = {
+                val cur = inFlight.incrementAndGet()
+                maxConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+                try {
+                    ops.add("releaseMemory")
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+            onError = { op, _ -> errors.add(op) },
+        )
+
+        // 0. Non-positive sequences (seq <= 0) must be rejected before any valid seq is applied.
+        assertFalse(controller.apply(level = 2, release = true, seq = 0L))
+        assertFalse(controller.apply(level = 3, release = true, seq = -5L))
+        assertTrue(ops.isEmpty())
+
+        // 1. Concurrent callers must never overlap inside setPressure / releaseMemory.
+        val job1 = launch(Dispatchers.Default) {
+            assertTrue(controller.apply(level = 1, release = false))
+        }
+        firstEntered.await()
+        val job2 = launch(Dispatchers.Default) {
+            assertTrue(controller.apply(level = 2, release = false))
+        }
+        allowFirstFinish.complete(Unit)
+        job1.join()
+        job2.join()
+
+        assertEquals("Pressure calls must be strictly serialized", 1, maxConcurrent.get())
+        assertEquals(listOf("setPressure:1", "setPressure:2", "releaseMemory"), ops)
+
+        // 2. Out-of-order stale sequence and duplicate seq == lastAppliedSeq must be dropped.
+        ops.clear()
+        val olderSeq = controller.allocateSeq()
+        val newerSeq = controller.allocateSeq()
+        assertTrue(controller.apply(level = 3, release = true, seq = newerSeq))
+        assertFalse(
+            "Duplicate seq == lastAppliedSeq must be skipped",
+            controller.apply(level = 1, release = false, seq = newerSeq),
+        )
+        assertFalse(
+            "Stale out-of-order pressure update must be skipped",
+            controller.apply(level = 1, release = false, seq = olderSeq),
+        )
+        assertEquals(listOf("setPressure:3", "releaseMemory"), ops)
+
+        // 3. Guard failure or !isReady returns false without advancing lastAppliedSeq.
+        ops.clear()
+        val eligibleSeq = controller.allocateSeq()
+        val guardedOutSeq = controller.allocateSeq()
+        assertFalse(controller.apply(level = 0, release = false, seq = guardedOutSeq, guard = { false }))
+        ready.set(false)
+        assertFalse(controller.apply(level = 0, release = false, seq = guardedOutSeq))
+        ready.set(true)
+        assertTrue(controller.apply(level = 0, release = false, seq = eligibleSeq))
+        assertFalse(
+            "Re-applying eligibleSeq after it succeeded must be rejected",
+            controller.apply(level = 2, release = true, seq = eligibleSeq),
+        )
+        assertEquals(listOf("setPressure:0"), ops)
+
+        // 4. Level clamping and error resilience: failing setPressure still executes requested releaseMemory.
+        val failingOps = ArrayList<String>()
+        val failingErrors = ArrayList<String>()
+        val failingController = VpnIpcServer.MemoryPressureController(
+            isReady = { true },
+            setPressure = { level ->
+                failingOps.add("setPressure:$level")
+                throw IllegalStateException("transient")
+            },
+            releaseMemory = { failingOps.add("releaseMemory") },
+            onError = { op, _ -> failingErrors.add(op) },
+        )
+        assertEquals(1L, failingController.allocateSeq())
+        assertFalse(failingController.apply(level = 1, release = false, seq = 0L))
+        assertTrue(failingController.apply(level = 99, release = false))
+        assertEquals(listOf("setPressure:3", "releaseMemory"), failingOps)
+        assertEquals(listOf("core.setPressure(3)"), failingErrors)
+        assertTrue(errors.isEmpty())
     }
 }

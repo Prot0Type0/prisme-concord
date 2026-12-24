@@ -5,7 +5,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -554,7 +553,7 @@ class PrismeConcordBridge(
         bridgeScope.launch {
             try {
                 val pm = app.packageManager
-                val installed = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                val installed = pm.getInstalledApplications(0)
                 val bypassedArr = ipcClient.callCtl("getBypassPackages", timeoutMs = 4_000L)
                     .optJSONArray("packages") ?: JSONArray()
                 cachedBypassPackagesJson.set(bypassedArr.toString())

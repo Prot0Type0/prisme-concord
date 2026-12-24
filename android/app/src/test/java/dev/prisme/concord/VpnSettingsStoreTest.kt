@@ -213,12 +213,29 @@ class VpnSettingsStoreTest {
         val store = VpnSettingsStore(settingsDir, secretDir)
 
         val defaults = store.getSettings()
-        assertFalse(defaults.aiEnabled)
+        assertTrue(defaults.aiEnabled)
+        assertTrue(store.getSettingsJson().getBoolean("aiEnabled"))
         assertEquals("openai", defaults.aiProvider)
         assertEquals("", defaults.aiBaseUrl)
         assertEquals("", defaults.aiModel)
         assertFalse(store.hasAiApiKey())
         assertFalse(store.getSettingsJson().getBoolean("aiHasApiKey"))
+
+        // Explicit aiEnabled=false must override default true, persist to disk, and survive unrelated patches.
+        val (_, disabled) = store.updateSettings(JSONObject().put("aiEnabled", false))
+        assertFalse(disabled.aiEnabled)
+        assertFalse(store.getSettingsJson().getBoolean("aiEnabled"))
+        assertFalse(VpnSettingsStore(settingsDir, secretDir).getSettings().aiEnabled)
+
+        val (_, afterMtuPatch) = store.updateSettings(JSONObject().put("mtu", 1480))
+        assertEquals(1480, afterMtuPatch.mtu)
+        assertFalse(afterMtuPatch.aiEnabled)
+        assertFalse(VpnSettingsStore(settingsDir, secretDir).getSettings().aiEnabled)
+
+        // Legacy persisted JSON without aiEnabled falls back to true, while explicit false stays false.
+        val legacyDir = tempFolder.newFolder("ai_legacy_default")
+        File(legacyDir, "vpn_settings.json").writeText(JSONObject().put("mtu", 1420).toString(), Charsets.UTF_8)
+        assertTrue(VpnSettingsStore(legacyDir).getSettings().aiEnabled)
 
         val (_, updated) = store.updateSettings(
             JSONObject()
@@ -229,6 +246,7 @@ class VpnSettingsStoreTest {
                 .put("aiSystemPrompt", "Concise proxy diagnostics."),
         )
         assertTrue(updated.aiEnabled)
+        assertTrue(VpnSettingsStore(settingsDir, secretDir).getSettings().aiEnabled)
         assertEquals("gemini", updated.aiProvider)
         assertEquals("https://generativelanguage.googleapis.com", updated.aiBaseUrl)
         assertEquals("gemini-2.5-flash", updated.aiModel)

@@ -44,6 +44,7 @@ import type { BypassMode, CoreWarning, InstalledAppInfo, ProfileRecord, VpnState
 interface ProfilesBypassViewProps {
   isActive?: boolean
   appHidden?: boolean
+  reducedEffects?: boolean
   profiles: ProfileRecord[]
   activeProfileId: string | null
   warnings: CoreWarning[]
@@ -135,6 +136,7 @@ function saveDismissedWarnings(map: Record<string, string>): void {
 export const ProfilesBypassView = memo(function ProfilesBypassView({
   isActive = true,
   appHidden = false,
+  reducedEffects = false,
   profiles,
   activeProfileId,
   warnings,
@@ -160,9 +162,10 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   onRestartVpn,
 }: ProfilesBypassViewProps) {
   const { t, locale } = useI18n()
+  const glassLive = isActive && !appHidden && !reducedEffects
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
-  const [, setImportingUrl] = useState(false)
+  const [importingUrl, setImportingUrl] = useState(false)
   const [confirmClearSelected, setConfirmClearSelected] = useState(false)
   const importingUrlRef = useRef(false)
   const mountedRef = useRef(true)
@@ -522,8 +525,18 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   const canImportUrl = subUrl.trim().length > 0
   const showAppsLoading = appsLoading && apps.length === 0
 
+  if (!isActive) {
+    return (
+      <div
+        data-profiles-view=""
+        className="min-h-[200px]"
+        aria-hidden="true"
+      />
+    )
+  }
+
   return (
-    <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
+    <div data-profiles-view="" className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
       {/* Left column: Profiles & Syntax Warnings */}
       <div className="flex min-w-0 flex-col gap-4">
         <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
@@ -610,24 +623,45 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <GlassActionButton
-              size="lg"
-              material={canImportUrl ? 'tinted' : 'clear'}
-              resetAfter={1800}
-              disabled={!canImportUrl || !isActive || appHidden}
-              icon={<Download className="size-4" />}
-              pendingLabel={t('profiles.fetching')}
-              successLabel={t('profiles.imported')}
-              data-profiles-import-url=""
-              className={
-                canImportUrl
-                  ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                  : '!text-[var(--prisme-ink-subtle)]'
-              }
-              onAction={handleImportUrl}
-            >
-              {t('profiles.importUrl')}
-            </GlassActionButton>
+            {glassLive ? (
+              <GlassActionButton
+                size="lg"
+                material={canImportUrl ? 'tinted' : 'clear'}
+                resetAfter={1800}
+                disabled={!canImportUrl}
+                icon={<Download className="size-4" />}
+                pendingLabel={t('profiles.fetching')}
+                successLabel={t('profiles.imported')}
+                data-profiles-import-url=""
+                className={
+                  canImportUrl
+                    ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
+                    : '!text-[var(--prisme-ink-subtle)]'
+                }
+                onAction={handleImportUrl}
+              >
+                {t('profiles.importUrl')}
+              </GlassActionButton>
+            ) : (
+              <button
+                type="button"
+                data-profiles-import-url=""
+                disabled={!canImportUrl || importingUrl || appHidden}
+                onClick={() => void handleImportUrl().catch(() => {})}
+                className={`lg-press inline-flex h-12 cursor-pointer items-center justify-center gap-2 rounded-full px-5 text-[15px] font-semibold whitespace-nowrap transition-[transform,color,background-color,border-color,opacity] duration-150 select-none active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
+                  canImportUrl
+                    ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                    : 'crystal-capsule text-[var(--prisme-ink-subtle)]'
+                }`}
+              >
+                {importingUrl ? (
+                  <Loader2 className="size-4 shrink-0 animate-spin" />
+                ) : (
+                  <Download className="size-4 shrink-0" />
+                )}
+                <span>{importingUrl ? t('profiles.fetching') : t('profiles.importUrl')}</span>
+              </button>
+            )}
 
             <GlassPillButton
               size="lg"
@@ -885,23 +919,61 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
 
           <div className="flex flex-col gap-2.5">
             <div data-bypass-mode-chips="" className="w-fit max-w-full">
-              <GlassTabs<BypassMode>
-                aria-label={t('settings.vpn.routingTitle')}
-                size="md"
-                highlightClassName={GLASS_TAB_HIGHLIGHT}
-                className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
-                value={bypassMode}
-                onValueChange={(v) => {
-                  if (v && v !== bypassMode) {
-                    resetAppListScroll()
-                    onChangeBypassMode(v)
-                  }
-                }}
-                options={[
-                  { value: 'blacklist', label: t('profiles.blacklistAction') },
-                  { value: 'whitelist', label: t('profiles.whitelistAction') },
-                ]}
-              />
+              {glassLive ? (
+                <GlassTabs<BypassMode>
+                  aria-label={t('settings.vpn.routingTitle')}
+                  size="md"
+                  highlightClassName={GLASS_TAB_HIGHLIGHT}
+                  className="max-w-full [&>button]:px-3 [&>[role='radio']]:px-3"
+                  value={bypassMode}
+                  onValueChange={(v) => {
+                    if (v && v !== bypassMode) {
+                      resetAppListScroll()
+                      onChangeBypassMode(v)
+                    }
+                  }}
+                  options={[
+                    { value: 'blacklist', label: t('profiles.blacklistAction') },
+                    { value: 'whitelist', label: t('profiles.whitelistAction') },
+                  ]}
+                />
+              ) : (
+                <div
+                  role="radiogroup"
+                  aria-label={t('settings.vpn.routingTitle')}
+                  className="relative isolate inline-flex max-w-full items-center gap-1 rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
+                >
+                  {(
+                    [
+                      { value: 'blacklist' as BypassMode, label: t('profiles.blacklistAction') },
+                      { value: 'whitelist' as BypassMode, label: t('profiles.whitelistAction') },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = bypassMode === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => {
+                          if (opt.value !== bypassMode) {
+                            resetAppListScroll()
+                            onChangeBypassMode(opt.value)
+                          }
+                        }}
+                        className={`relative inline-flex h-8 cursor-pointer items-center justify-center rounded-full px-3 text-[13px] font-semibold whitespace-nowrap transition-[transform,color,background-color,box-shadow] duration-200 select-none active:scale-[0.97] ${
+                          selected
+                            ? `${GLASS_TAB_HIGHLIGHT} text-neutral-900 dark:text-white`
+                            : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
 
             {(onSetBypassPackagesBulk || bypassPackages.length > 0) && (

@@ -48,6 +48,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
@@ -71,6 +72,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private var notificationPermissionRequested: Boolean = false
     private var autoConnectEvaluated: Boolean = false
     private var webViewPageLoaded: Boolean = false
+    private var pendingWebViewReloadOnStart: Boolean = false
     private var backEvalInFlight: Boolean = false
     private var backEvalGeneration: Long = 0L
     private var backTimeoutRunnable: Runnable? = null
@@ -381,6 +383,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             overScrollMode = WebView.OVER_SCROLL_NEVER
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        }
+
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -479,26 +485,37 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     TAG,
                     "WebView render process gone (didCrash=${detail.didCrash()}, priority=${detail.rendererPriorityAtExit()}); recovering",
                 )
+                if (!::webView.isInitialized || view !== webView) {
+                    return true
+                }
                 webViewPageLoaded = false
                 cancelPendingBackEvaluation()
-                if (view === webView) {
-                    runCatching {
-                        view.removeJavascriptInterface("PrismeConcordBridge")
-                        (view.parent as? ViewGroup)?.removeView(view)
-                        view.destroy()
-                    }
-                    if (!isFinishing && !isDestroyed) {
-                        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-                        val dark = nightMask == Configuration.UI_MODE_NIGHT_YES
-                        val bg = if (dark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
-                        val recovered = createConfiguredWebView(bg)
-                        webView = recovered
+                runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
+                pendingWebFileChooserCallback = null
+                safPickerInFlight = false
+                runCatching { view.removeJavascriptInterface("PrismeConcordBridge") }
+                runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+                runCatching { view.destroy() }
+                if (!isFinishing && !isDestroyed) {
+                    val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                    val dark = nightMask == Configuration.UI_MODE_NIGHT_YES
+                    val bg = if (dark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
+                    val recovered = createConfiguredWebView(bg)
+                    webView = recovered
+                    if (::bridge.isInitialized) {
                         bridge.attachWebView(recovered)
                         recovered.addJavascriptInterface(bridge, "PrismeConcordBridge")
-                        setContentView(recovered)
-                        setupInsetsListener()
-                        recovered.loadUrl(APP_ENTRY_URL)
                     }
+                    setContentView(recovered)
+                    setupInsetsListener()
+                    dispatchRenderProcessGoneRecovery(
+                        isForeground = isActivityForeground,
+                        setPendingReload = { pendingWebViewReloadOnStart = it },
+                        loadUrl = { recovered.loadUrl(APP_ENTRY_URL) },
+                        pauseWebView = { recovered.onPause() },
+                    )
+                } else {
+                    pendingWebViewReloadOnStart = false
                 }
                 return true
             }
@@ -553,34 +570,54 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             ipcClient.resumeFromBackground()
         }
         super.onStart()
+        dispatchDeferredStartReload(
+            pendingReload = pendingWebViewReloadOnStart,
+            canLoadWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
+            clearPending = { pendingWebViewReloadOnStart = false },
+            loadUrl = { webView.loadUrl(APP_ENTRY_URL) },
+        )
     }
 
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized) {
-            webView.onResume()
+        if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+            runCatching { webView.onResume() }
         }
     }
 
     override fun onPause() {
-        if (::webView.isInitialized) {
-            webView.onPause()
-        }
+        dispatchPauseSequence(
+            canPauseWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
+            pauseWebView = { webView.onPause() },
+        )
         super.onPause()
     }
 
     override fun onStop() {
         isActivityForeground = false
         cancelPendingBackEvaluation()
-        if (::ipcClient.isInitialized && !isChangingConfigurations) {
-            ipcClient.pauseForBackground()
-        }
+        dispatchStopTrim(
+            isChangingConfigurations = isChangingConfigurations,
+            evictIcons = { iconCache.evictAll() },
+            clearWebViewRamCache = {
+                if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+                    webView.clearCache(false)
+                }
+            },
+            pauseIpc = {
+                if (::ipcClient.isInitialized) {
+                    ipcClient.pauseForBackground()
+                }
+            },
+        )
         super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        ViewCompat.requestApplyInsets(webView)
+        if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+            ViewCompat.requestApplyInsets(webView)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -591,8 +628,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         val trimWebView = Runnable {
             if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
             runCatching { webView.clearCache(false) }
-            runCatching {
-                webView.evaluateJavascript(buildMemoryTrimJs(level), null)
+            if (!pendingWebViewReloadOnStart) {
+                runCatching {
+                    webView.evaluateJavascript(buildMemoryTrimJs(level), null)
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -603,20 +642,27 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun onDestroy() {
+        pendingWebViewReloadOnStart = false
         cancelPendingBackEvaluation()
         iconCache.evictAll()
-        pendingWebFileChooserCallback?.onReceiveValue(null)
+        runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
         pendingWebFileChooserCallback = null
         safPickerInFlight = false
         val app = applicationContext as PrismeApp
-        if (app.activeUiIpcClient === ipcClient) {
+        if (::ipcClient.isInitialized && app.activeUiIpcClient === ipcClient) {
             app.activeUiIpcClient = null
         }
-        bridge.destroy()
-        ipcClient.close()
-        webView.removeJavascriptInterface("PrismeConcordBridge")
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        webView.destroy()
+        if (::bridge.isInitialized) {
+            bridge.destroy()
+        }
+        if (::ipcClient.isInitialized) {
+            ipcClient.close()
+        }
+        if (::webView.isInitialized) {
+            runCatching { webView.removeJavascriptInterface("PrismeConcordBridge") }
+            runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+            runCatching { webView.destroy() }
+        }
         super.onDestroy()
     }
 
@@ -894,13 +940,15 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             }
             val assetPath = if (clean.isEmpty()) "www/index.html" else "www/$clean"
             return try {
+                val mimeType = mimeTypeFor(assetPath)
+                val charset = charsetFor(assetPath)
                 val stream = assets.open(assetPath)
-                WebResourceResponse(mimeTypeFor(assetPath), charsetFor(assetPath), stream)
+                buildNoStoreWebResponse(mimeType, charset, stream)
             } catch (_: Throwable) {
                 if (!clean.contains('.')) {
                     runCatching {
                         val indexStream = assets.open("www/index.html")
-                        WebResourceResponse("text/html", "UTF-8", indexStream)
+                        buildNoStoreWebResponse("text/html", "UTF-8", indexStream)
                     }.getOrNull()
                 } else {
                     null
@@ -925,17 +973,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 return null
             }
             return try {
-                WebResourceResponse(
-                    mimeTypeFor(canonical.name),
-                    charsetFor(canonical.name),
-                    200,
-                    "OK",
-                    mapOf(
-                        "Cache-Control" to "no-store",
-                        "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-                        "X-Content-Type-Options" to "nosniff",
-                    ),
-                    FileInputStream(canonical),
+                buildNoStoreWebResponse(
+                    mimeType = mimeTypeFor(canonical.name),
+                    encoding = charsetFor(canonical.name),
+                    data = FileInputStream(canonical),
+                    extraHeaders = PACK_RESPONSE_EXTRA_HEADERS,
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to serve pack file $clean: ${t.message}")
@@ -952,7 +994,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
             val webpBytes = iconCache.get(pkg) ?: renderAppIconWebp(pkg)?.also { iconCache.put(pkg, it) }
                 ?: return null
-            return WebResourceResponse(APP_ICON_MIME_TYPE, null, ByteArrayInputStream(webpBytes))
+            return buildNoStoreWebResponse(
+                mimeType = APP_ICON_MIME_TYPE,
+                encoding = null,
+                data = ByteArrayInputStream(webpBytes),
+            )
         }
 
         private fun renderAppIconWebp(pkg: String): ByteArray? {
@@ -995,6 +1041,15 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         internal const val APP_ICON_SIZE_PX = 72
         internal const val APP_ICON_WEBP_QUALITY = 80
         internal const val APP_ICON_MIME_TYPE = "image/webp"
+        internal const val LOCAL_RESPONSE_STATUS_CODE = 200
+        internal const val LOCAL_RESPONSE_REASON_PHRASE = "OK"
+        internal val NO_STORE_RESPONSE_HEADERS: Map<String, String> = mapOf(
+            "Cache-Control" to "no-store",
+        )
+        internal val PACK_RESPONSE_EXTRA_HEADERS: Map<String, String> = mapOf(
+            "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            "X-Content-Type-Options" to "nosniff",
+        )
         private const val OPAQUE_BG_LIGHT = 0xFFF4EFE6.toInt()
         private const val OPAQUE_BG_DARK = 0xFF0B0E14.toInt()
         const val EXTRA_AUTO_START_VPN = "dev.prisme.concord.extra.AUTO_START_VPN"
@@ -1009,6 +1064,94 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             "Unable to connect to :vpn IPC service",
             "IPC output stream unavailable",
         )
+
+        internal fun buildNoStoreResponseHeaders(
+            extraHeaders: Map<String, String> = emptyMap(),
+        ): Map<String, String> {
+            if (extraHeaders.isEmpty()) return NO_STORE_RESPONSE_HEADERS
+            return LinkedHashMap<String, String>(extraHeaders.size + 1).apply {
+                put("Cache-Control", "no-store")
+                for ((k, v) in extraHeaders) {
+                    if (!k.equals("Cache-Control", ignoreCase = true)) {
+                        put(k, v)
+                    }
+                }
+            }
+        }
+
+        internal fun normalizeWebResponseMimeAndCharset(
+            mimeType: String?,
+            encoding: String?,
+        ): Pair<String, String?> {
+            val safeMime = mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+            val safeEncoding = encoding?.trim()?.takeIf { it.isNotEmpty() }
+            return safeMime to safeEncoding
+        }
+
+        internal fun buildNoStoreWebResponse(
+            mimeType: String?,
+            encoding: String?,
+            data: InputStream,
+            extraHeaders: Map<String, String> = emptyMap(),
+        ): WebResourceResponse {
+            val (safeMime, safeEncoding) = normalizeWebResponseMimeAndCharset(mimeType, encoding)
+            return WebResourceResponse(
+                safeMime,
+                safeEncoding,
+                LOCAL_RESPONSE_STATUS_CODE,
+                LOCAL_RESPONSE_REASON_PHRASE,
+                buildNoStoreResponseHeaders(extraHeaders),
+                data,
+            )
+        }
+
+        internal fun dispatchPauseSequence(
+            canPauseWebView: Boolean,
+            pauseWebView: () -> Unit,
+        ) {
+            if (!canPauseWebView) return
+            runCatching { pauseWebView() }
+        }
+
+        internal fun dispatchRenderProcessGoneRecovery(
+            isForeground: Boolean,
+            setPendingReload: (Boolean) -> Unit,
+            loadUrl: () -> Unit,
+            pauseWebView: () -> Unit,
+        ) {
+            if (isForeground) {
+                setPendingReload(false)
+                runCatching { loadUrl() }
+            } else {
+                setPendingReload(true)
+                runCatching { pauseWebView() }
+            }
+        }
+
+        internal fun dispatchDeferredStartReload(
+            pendingReload: Boolean,
+            canLoadWebView: Boolean,
+            clearPending: () -> Unit,
+            loadUrl: () -> Unit,
+        ): Boolean {
+            if (!pendingReload || !canLoadWebView) return false
+            clearPending()
+            runCatching { loadUrl() }
+            return true
+        }
+
+        internal fun dispatchStopTrim(
+            isChangingConfigurations: Boolean,
+            evictIcons: () -> Unit,
+            clearWebViewRamCache: () -> Unit,
+            pauseIpc: () -> Unit,
+        ) {
+            if (!isChangingConfigurations) {
+                evictIcons()
+                runCatching { clearWebViewRamCache() }
+                pauseIpc()
+            }
+        }
 
         internal fun createIconCache(maxBytes: Int = ICON_CACHE_MAX_BYTES): LruCache<String, ByteArray> {
             return object : LruCache<String, ByteArray>(maxBytes) {
@@ -1163,7 +1306,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             return InstallConfigDeepLink(url = targetUrl, name = cleanName)
         }
 
-        private fun mimeTypeFor(path: String): String {
+        internal fun mimeTypeFor(path: String): String {
             return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {
                 "html", "htm" -> "text/html"
                 "js", "mjs" -> "application/javascript"
@@ -1182,7 +1325,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             }
         }
 
-        private fun charsetFor(path: String): String? {
+        internal fun charsetFor(path: String): String? {
             return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {
                 "html", "htm", "js", "mjs", "css", "json", "svg", "txt", "yaml", "yml" -> "UTF-8"
                 else -> null

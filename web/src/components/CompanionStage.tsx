@@ -1478,23 +1478,18 @@ function SoftMeshLive2dCanvas({
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        clearScrollTimer()
-        isScrolling = false
-        if (rafId !== 0) {
-          cancelAnimationFrame(rafId)
-          rafId = 0
+        if (!disposed && !contextLost) {
+          hibernateGpuResources()
         }
-        scheduleHibernation()
       } else {
         wakeFromHibernation()
       }
     }
 
-    const onMemoryTrim = (e: Event) => {
+    const onMemoryTrim = () => {
       if (disposed || contextLost) return
-      const level = (e as CustomEvent<{ level?: number }>).detail?.level ?? 20
-      // Never blank a visibly active foreground stage on RUNNING_LOW (10) / RUNNING_CRITICAL (15)
-      if (!document.hidden && empathyRef.current.isActive && level < 20) return
+      // Never blank a visibly active foreground stage (no upcoming visibilitychange/tab wake event)
+      if (!document.hidden && empathyRef.current.isActive) return
       hibernateGpuResources()
     }
 
@@ -1552,7 +1547,13 @@ function SoftMeshLive2dCanvas({
           cancelAnimationFrame(rafId)
           rafId = 0
         }
-        scheduleHibernation()
+        if (document.hidden) {
+          if (!disposed && !contextLost) {
+            hibernateGpuResources()
+          }
+        } else {
+          scheduleHibernation()
+        }
       } else {
         wakeFromHibernation()
       }
@@ -2632,7 +2633,9 @@ export function CompanionStage({
                       {!compact && (
                         <button
                           type="button"
-                          onClick={() => void onReleaseMemory()}
+                          onClick={() => {
+                            void Promise.resolve(onReleaseMemory()).catch(() => {})
+                          }}
                           className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] px-3 text-[11px] font-medium text-[var(--prisme-ink-muted)]"
                         >
                           <Trash2 className="size-3.5" />

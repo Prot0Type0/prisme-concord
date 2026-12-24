@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -23,7 +24,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import android.util.LruCache
+import androidx.collection.LruCache
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -104,7 +105,7 @@ class PrismeVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val speedWatchMutex = Mutex()
-    private val uidPackageCache = LruCache<Int, String>(256)
+    private val uidPackageCache = createUidPackageCache()
     private val networkLock = Any()
     private val ipcBinder = Binder()
 
@@ -412,8 +413,22 @@ class PrismeVpnService : VpnService() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (shouldTrimUidPackageCache(level)) {
+            uidPackageCache.evictAll()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        uidPackageCache.evictAll()
+    }
+
     override fun onDestroy() {
         fsm.onDestroyed()
+        uidPackageCache.evictAll()
         startJob?.cancel()
         startJob = null
         stopJob?.cancel()
@@ -623,7 +638,7 @@ class PrismeVpnService : VpnService() {
                 }
 
                 // Reset memory pressure on clean tunnel start so prior background trim never sticks.
-                runCatchingNonCancellation { ConcordCore.setPressure(0) }
+                VpnIpcServer.applyMemoryPressure(level = 0, release = false)
 
                 // Serialize the final CONNECTED state transition and promoteToForeground on Main
                 // with onStartCommand / onRevoke / onDestroy so a stopped or destroyed Service can
@@ -1542,6 +1557,16 @@ class PrismeVpnService : VpnService() {
         private const val TUN_IPV6_PREFIX = 126
         private const val SPEED_WATCH_INTERVAL_MS = 2_000
         private const val SPEED_NOTIF_THROTTLE_MS = 1_500L
+        internal const val UID_PACKAGE_CACHE_MAX_ENTRIES = 256
+
+        internal fun createUidPackageCache(
+            maxEntries: Int = UID_PACKAGE_CACHE_MAX_ENTRIES,
+        ): LruCache<Int, String> = LruCache(maxEntries)
+
+        @Suppress("DEPRECATION")
+        internal fun shouldTrimUidPackageCache(level: Int): Boolean {
+            return level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+        }
 
         @Volatile
         private var activeInstance: PrismeVpnService? = null

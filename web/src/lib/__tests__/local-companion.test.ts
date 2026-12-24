@@ -523,4 +523,43 @@ describe('local-companion 7-point diagnostics, intents, and security invariants'
     })
     expect(crossReply.actions.some((a) => a.type === 'switch_proxy')).toBe(false)
   })
+
+  it('populates exact labSubTab targets on all 5 Concord Lab navChips', () => {
+    // 1. /diag with Tailscale login alert -> labSubTab: 'tailscale'
+    const diagTsAlert = runLocalCompanionTurn(
+      '/diag',
+      makeCtx({
+        snapshot: makeSnapshot({
+          tailscale: { enabled: true, state: 'needsLogin', exitNodeActive: false },
+        }),
+      })
+    )
+    expect(diagTsAlert.navChips).toContainEqual(
+      expect.objectContaining({ tab: 'network', labSubTab: 'tailscale' })
+    )
+
+    // 2. /tailscale -> labSubTab: 'tailscale'
+    const tsReply = runLocalCompanionTurn('/tailscale', makeCtx())
+    expect(tsReply.navChips).toContainEqual(
+      expect.objectContaining({ tab: 'network', labSubTab: 'tailscale' })
+    )
+
+    // 3. Combined RAM & Tailscale prompt -> labSubTab: 'tailscale'
+    const memTsReply = runLocalCompanionTurn('Check RAM & Tailscale', makeCtx())
+    expect(memTsReply.navChips).toContainEqual(
+      expect.objectContaining({ tab: 'network', labSubTab: 'tailscale' })
+    )
+
+    // 4. /traffic -> labSubTab: 'connections'
+    const trafficReply = runLocalCompanionTurn('/traffic', makeCtx())
+    expect(trafficReply.navChips).toContainEqual(
+      expect.objectContaining({ tab: 'network', labSubTab: 'connections' })
+    )
+
+    // 5. /dns -> labSubTab: 'logs'
+    const dnsReply = runLocalCompanionTurn('/dns', makeCtx())
+    expect(dnsReply.navChips).toContainEqual(
+      expect.objectContaining({ tab: 'network', labSubTab: 'logs' })
+    )
+  })
 })

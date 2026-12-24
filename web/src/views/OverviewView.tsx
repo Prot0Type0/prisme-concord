@@ -13,6 +13,7 @@ import {
   GripHorizontal,
   HardDrive,
   Loader2,
+  MemoryStick,
   Network,
   Plus,
   Power,
@@ -21,12 +22,17 @@ import {
   Shield,
   SlidersHorizontal,
   Sparkles,
-  Trash2,
   X,
   XCircle,
   Zap,
 } from 'lucide-react'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from '@/components/liquid-glass/glass-button-group'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -117,9 +123,9 @@ interface OverviewViewProps {
   onResetHomeLayout: () => void
   onToggleVpn: () => Promise<void>
   onChangeMode: (mode: TunnelMode) => Promise<void>
-  onProbeServices: () => void
-  onProbeOutboundIp: () => void
-  onQuickProbe?: () => void
+  onProbeServices: () => Promise<void> | void
+  onProbeOutboundIp: () => Promise<void> | void
+  onQuickProbe?: () => Promise<void> | void
   onReleaseMemory: () => Promise<void>
   onOpenStudio: () => void
   onOpenProxies?: () => void
@@ -438,6 +444,7 @@ export const OverviewView = memo(function OverviewView({
 }: OverviewViewProps) {
   const { t } = useI18n()
   const liveActive = isActive && !appHidden
+  const glassLive = liveActive && !prefs.reducedEffects
   const [internalEditing, setInternalEditing] = useState(false)
   const editing = controlledEditing !== undefined ? controlledEditing : internalEditing
   const setEditing = (next: boolean) => {
@@ -445,6 +452,7 @@ export const OverviewView = memo(function OverviewView({
     onEditingChange?.(next)
   }
   const [probeDialogOpen, setProbeDialogOpen] = useState(false)
+  const dialogGlassLive = probeDialogOpen && !prefs.reducedEffects && !appHidden
   const fallbackAnchorRef = useRef<number>(Date.now())
   const lastUptimeSyncKeyRef = useRef<string>(`${vpn.state}:${vpn.uptimeSec}`)
   const currentUptimeKey = `${vpn.state}:${vpn.uptimeSec}`
@@ -459,7 +467,19 @@ export const OverviewView = memo(function OverviewView({
   // 60fps GPU magnetic FLIP drag state (0 React re-renders during pointermove, window-level listeners prevent WebView pointer-capture loss!)
   const [draggingId, setDraggingId] = useState<HomeWidgetId | null>(null)
   const [restoreCoolingDown, setRestoreCoolingDown] = useState(false)
+  const [releasingMem, setReleasingMem] = useState(false)
   const mountedRef = useRef(true)
+  const handleSafeReleaseMemory = async () => {
+    if (releasingMem) return
+    setReleasingMem(true)
+    try {
+      await onReleaseMemory()
+    } catch {
+      // Error toast is already handled by App.handleReleaseMemory.
+    } finally {
+      if (mountedRef.current) setReleasingMem(false)
+    }
+  }
   const activeDragRef = useRef<{
     id: HomeWidgetId
     pointerId: number
@@ -1684,7 +1704,7 @@ export const OverviewView = memo(function OverviewView({
             widget.id,
             `flex flex-1 flex-col justify-between ${isHalf ? 'gap-2.5' : 'gap-4'}`,
             isHalf ? (
-              <div className="flex flex-col gap-2.5">
+              <div className="flex min-w-0 flex-col gap-2.5">
                 <div className="flex items-center justify-between gap-1.5">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -1750,20 +1770,34 @@ export const OverviewView = memo(function OverviewView({
                   </button>
                 )}
 
-                <div className="pt-0.5">
+                <div className="min-w-0 pt-0.5">
                   {needsProfile ? (
-                    <GlassActionButton
-                      size="sm"
-                      material="tinted"
-                      resetAfter={900}
-                      icon={<FolderPlus className="size-3.5" />}
-                      data-overview-add-profile-cta=""
-                      className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                      onAction={() => onOpenProfiles?.()}
-                    >
-                      {t('overview.addProfileToStart')}
-                    </GlassActionButton>
-                  ) : (
+                    glassLive ? (
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
+                        icon={<FolderPlus className="size-3.5" />}
+                        iconPosition="start"
+                        data-overview-add-profile-cta=""
+                        title={t('overview.addProfileToStart')}
+                        className="max-w-full !px-3 bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] [&>[data-glass-in]]:min-w-0"
+                        onClick={() => onOpenProfiles?.()}
+                      >
+                        <span className="min-w-0 truncate">{t('overview.addProfileToStart')}</span>
+                      </GlassButton>
+                    ) : (
+                      <button
+                        type="button"
+                        data-overview-add-profile-cta=""
+                        title={t('overview.addProfileToStart')}
+                        onClick={() => onOpenProfiles?.()}
+                        className="lg-press inline-flex h-8 max-w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[var(--prisme-primary-fill)] px-3 text-[13px] font-semibold text-[var(--prisme-on-primary)] shadow-sm transition-[transform,opacity] duration-150 active:scale-[0.97]"
+                      >
+                        <FolderPlus className="size-3.5 shrink-0" />
+                        <span className="min-w-0 truncate">{t('overview.addProfileToStart')}</span>
+                      </button>
+                    )
+                  ) : glassLive ? (
                     <GlassActionButton
                       size="sm"
                       material={isBusy ? 'clear' : 'tinted'}
@@ -1784,7 +1818,7 @@ export const OverviewView = memo(function OverviewView({
                         isBusy
                           ? ''
                           : isConnected
-                            ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                            ? 'bg-emerald-700 text-white dark:bg-emerald-500 dark:text-neutral-950'
                             : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
                       }
                       onAction={onToggleVpn}
@@ -1795,6 +1829,33 @@ export const OverviewView = memo(function OverviewView({
                           ? t('vpn.stopping')
                           : compactActionLabel}
                     </GlassActionButton>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      data-overview-vpn-cta={vpn.state}
+                      onClick={() => void onToggleVpn()}
+                      className={`lg-press inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold transition-[transform,color,background-color,border-color,opacity] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${
+                        isBusy
+                          ? 'crystal-capsule'
+                          : isConnected
+                            ? 'bg-emerald-700 text-white shadow-sm dark:bg-emerald-500 dark:text-neutral-950'
+                            : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                      }`}
+                    >
+                      {isBusy ? (
+                        <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                      ) : (
+                        <Power className="size-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {vpn.state === 'STARTING'
+                          ? t('vpn.starting')
+                          : vpn.state === 'STOPPING'
+                            ? t('vpn.stopping')
+                            : compactActionLabel}
+                      </span>
+                    </button>
                   )}
                 </div>
 
@@ -1807,13 +1868,13 @@ export const OverviewView = memo(function OverviewView({
                         type="button"
                         aria-pressed={active}
                         onClick={() => void onChangeMode(mode)}
-                        className="lg-press min-h-[36px] cursor-pointer truncate rounded-[var(--r-inset)] border px-1 text-[11px] font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                        className="lg-press min-h-[36px] cursor-pointer truncate rounded-[var(--r-inset)] border px-1 text-[11px] font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
                         style={
                           active
                             ? {
                                 borderColor: accentHex,
                                 backgroundColor: 'var(--prisme-accent-soft)',
-                                color: accentHex,
+                                color: 'var(--prisme-accent-ink)',
                               }
                             : {
                                 borderColor: 'var(--prisme-border)',
@@ -1915,18 +1976,30 @@ export const OverviewView = memo(function OverviewView({
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
                     {needsProfile ? (
-                      <GlassActionButton
-                        size="lg"
-                        material="tinted"
-                        resetAfter={900}
-                        icon={<FolderPlus className="size-4" />}
-                        data-overview-add-profile-cta=""
-                        className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                        onAction={() => onOpenProfiles?.()}
-                      >
-                        {t('overview.addProfileToStart')}
-                      </GlassActionButton>
-                    ) : (
+                      glassLive ? (
+                        <GlassActionButton
+                          size="lg"
+                          material="tinted"
+                          resetAfter={900}
+                          icon={<FolderPlus className="size-4" />}
+                          data-overview-add-profile-cta=""
+                          className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                          onAction={() => onOpenProfiles?.()}
+                        >
+                          {t('overview.addProfileToStart')}
+                        </GlassActionButton>
+                      ) : (
+                        <button
+                          type="button"
+                          data-overview-add-profile-cta=""
+                          onClick={() => onOpenProfiles?.()}
+                          className="lg-press inline-flex h-12 cursor-pointer items-center justify-center gap-2 rounded-full bg-[var(--prisme-primary-fill)] px-5 text-[15px] font-semibold text-[var(--prisme-on-primary)] shadow-sm transition-[transform,opacity] duration-150 active:scale-[0.97]"
+                        >
+                          <FolderPlus className="size-4 shrink-0" />
+                          <span>{t('overview.addProfileToStart')}</span>
+                        </button>
+                      )
+                    ) : glassLive ? (
                       <GlassActionButton
                         size="lg"
                         material={isBusy ? 'clear' : 'tinted'}
@@ -1947,7 +2020,7 @@ export const OverviewView = memo(function OverviewView({
                           isBusy
                             ? ''
                             : isConnected
-                              ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-neutral-950'
+                              ? 'bg-emerald-700 text-white dark:bg-emerald-500 dark:text-neutral-950'
                               : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
                         }
                         onAction={onToggleVpn}
@@ -1960,6 +2033,35 @@ export const OverviewView = memo(function OverviewView({
                               ? t('vpn.disconnect')
                               : t('vpn.connect')}
                       </GlassActionButton>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        data-overview-vpn-cta={vpn.state}
+                        onClick={() => void onToggleVpn()}
+                        className={`lg-press inline-flex h-12 cursor-pointer items-center justify-center gap-2 rounded-full px-5 text-[15px] font-semibold transition-[transform,color,background-color,border-color,opacity] duration-150 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${
+                          isBusy
+                            ? 'crystal-capsule'
+                            : isConnected
+                              ? 'bg-emerald-700 text-white shadow-sm dark:bg-emerald-500 dark:text-neutral-950'
+                              : 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                        }`}
+                      >
+                        {isBusy ? (
+                          <Loader2 className="size-4 shrink-0 animate-spin" />
+                        ) : (
+                          <Power className="size-4 shrink-0" />
+                        )}
+                        <span>
+                          {vpn.state === 'STARTING'
+                            ? t('vpn.starting')
+                            : vpn.state === 'STOPPING'
+                              ? t('vpn.stopping')
+                              : isConnected
+                                ? t('vpn.disconnect')
+                                : t('vpn.connect')}
+                        </span>
+                      </button>
                     )}
 
                     <div className="flex items-center gap-1.5 text-xs text-[var(--prisme-ink-subtle)]">
@@ -1982,21 +2084,49 @@ export const OverviewView = memo(function OverviewView({
                       {t('vpn.routingMode')}
                     </span>
                     <div className="w-full">
-                      <GlassTabs<TunnelMode>
-                        aria-label={t('vpn.routingMode')}
-                        size="lg"
-                        highlightClassName={GLASS_TAB_HIGHLIGHT}
-                        className="flex w-full [&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-2.5 sm:[&>button]:px-4 [&>[role='radio']]:min-w-0 [&>[role='radio']]:flex-1"
-                        value={general.mode}
-                        onValueChange={(next) => {
-                          if (next) void onChangeMode(next)
-                        }}
-                        options={[
-                          { value: 'rule', label: t('vpn.mode.rule') },
-                          { value: 'global', label: t('vpn.mode.global') },
-                          { value: 'direct', label: t('vpn.mode.direct') },
-                        ]}
-                      />
+                      {glassLive ? (
+                        <GlassTabs<TunnelMode>
+                          aria-label={t('vpn.routingMode')}
+                          size="lg"
+                          highlightClassName={GLASS_TAB_HIGHLIGHT}
+                          className="flex w-full [&>button]:min-w-0 [&>button]:flex-1 [&>button]:px-2.5 sm:[&>button]:px-4 [&>[role='radio']]:min-w-0 [&>[role='radio']]:flex-1"
+                          value={general.mode}
+                          onValueChange={(next) => {
+                            if (next) void onChangeMode(next)
+                          }}
+                          options={[
+                            { value: 'rule', label: t('vpn.mode.rule') },
+                            { value: 'global', label: t('vpn.mode.global') },
+                            { value: 'direct', label: t('vpn.mode.direct') },
+                          ]}
+                        />
+                      ) : (
+                        <div
+                          role="radiogroup"
+                          aria-label={t('vpn.routingMode')}
+                          className="relative isolate flex w-full items-center gap-1 rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
+                        >
+                          {(['rule', 'global', 'direct'] as TunnelMode[]).map((mode) => {
+                            const selected = general.mode === mode
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                onClick={() => void onChangeMode(mode)}
+                                className={`relative inline-flex h-10 min-w-0 flex-1 cursor-pointer items-center justify-center rounded-full px-2.5 text-sm font-semibold whitespace-nowrap transition-[transform,color,background-color,box-shadow] duration-200 select-none active:scale-[0.97] sm:px-4 ${
+                                  selected
+                                    ? `${GLASS_TAB_HIGHLIGHT} text-neutral-900 dark:text-white`
+                                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
+                                }`}
+                              >
+                                {t(`vpn.mode.${mode}` as MessageKey)}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -2085,12 +2215,16 @@ export const OverviewView = memo(function OverviewView({
                     }`}
                   >
                     <h2 className="truncate text-xs font-semibold tracking-tight">
-                      {t('overview.widget.probe')}
+                      {promotedAtWide ? (
+                        <>
+                          <span className="min-[720px]:hidden">{t('overview.widget.probeShort')}</span>
+                          <span className="hidden min-[720px]:inline">{t('overview.widget.probe')}</span>
+                        </>
+                      ) : (
+                        t('overview.widget.probeShort')
+                      )}
                     </h2>
-                    <span
-                      className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium transition-transform group-hover:translate-x-0.5"
-                      style={{ color: accentHex }}
-                    >
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--prisme-accent-ink)] transition-transform group-hover:translate-x-0.5">
                       <span>{t('overview.detailsHint')}</span>
                       <ChevronRight className="size-3.5 shrink-0" />
                     </span>
@@ -2136,29 +2270,55 @@ export const OverviewView = memo(function OverviewView({
                   </div>
                 </button>
 
-                <button
-                  type="button"
-                  data-probe-run-btn=""
-                  disabled={busyProbe}
-                  onClick={() => {
-                    if (onQuickProbe) {
-                      onQuickProbe()
-                    } else {
-                      onProbeOutboundIp()
-                      onProbeServices()
-                    }
-                  }}
-                  className={`inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-2.5 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] disabled:opacity-60 dark:hover:bg-white/[0.08] ${
-                    promotedAtWide
-                      ? 'min-[720px]:w-auto min-[720px]:min-w-[140px] min-[720px]:shrink-0 min-[720px]:px-5'
-                      : ''
-                  }`}
-                >
-                  <RefreshCw className={`size-3.5 shrink-0 ${busyProbe ? 'animate-spin' : ''}`} />
-                  <span className="truncate">
+                {glassLive ? (
+                  <GlassButton
+                    size="sm"
+                    material="clear"
+                    data-probe-run-btn=""
+                    disabled={busyProbe}
+                    icon={<RefreshCw className={`size-3.5 shrink-0 ${busyProbe ? 'animate-spin' : ''}`} />}
+                    iconPosition="start"
+                    onClick={() => {
+                      if (onQuickProbe) {
+                        void onQuickProbe()
+                      } else {
+                        void onProbeOutboundIp()
+                        void onProbeServices()
+                      }
+                    }}
+                    className={`!h-11 !px-2.5 text-xs font-medium ${
+                      promotedAtWide
+                        ? 'w-full min-[720px]:w-auto min-[720px]:min-w-[140px] min-[720px]:shrink-0 min-[720px]:!px-5'
+                        : 'w-full'
+                    }`}
+                  >
                     {busyProbe ? t('overview.checking') : t('stage.probe')}
-                  </span>
-                </button>
+                  </GlassButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-probe-run-btn=""
+                    disabled={busyProbe}
+                    onClick={() => {
+                      if (onQuickProbe) {
+                        void onQuickProbe()
+                      } else {
+                        void onProbeOutboundIp()
+                        void onProbeServices()
+                      }
+                    }}
+                    className={`crystal-capsule lg-press inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-full px-2.5 text-xs font-medium active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${
+                      promotedAtWide
+                        ? 'min-[720px]:w-auto min-[720px]:min-w-[140px] min-[720px]:shrink-0 min-[720px]:px-5'
+                        : ''
+                    }`}
+                  >
+                    <RefreshCw className={`size-3.5 shrink-0 ${busyProbe ? 'animate-spin' : ''}`} />
+                    <span className="truncate">
+                      {busyProbe ? t('overview.checking') : t('stage.probe')}
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -2175,8 +2335,7 @@ export const OverviewView = memo(function OverviewView({
                         onClick={() => {
                           if (!editing) setProbeDialogOpen(true)
                         }}
-                        className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-[var(--prisme-border)] px-2 py-0.5 text-[11px] font-medium transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-                        style={{ color: accentHex }}
+                        className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border border-[var(--prisme-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--prisme-accent-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
                       >
                         <span>{t('overview.detailsHint')}</span>
                         <ChevronRight className="size-3 shrink-0" />
@@ -2188,17 +2347,53 @@ export const OverviewView = memo(function OverviewView({
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <GlassPillButton size="md" disabled={probingIp} onClick={onProbeOutboundIp}>
-                      {probingIp ? t('overview.checking') : t('overview.checkIp')}
-                    </GlassPillButton>
-                    <GlassPillButton
-                      size="md"
-                      icon={<RefreshCw className={probingServices ? 'size-4 animate-spin' : 'size-4'} />}
-                      disabled={probingServices}
-                      onClick={onProbeServices}
-                    >
-                      {t('stage.probeAll')}
-                    </GlassPillButton>
+                    {glassLive ? (
+                      <GlassButtonGroup
+                        material="clear"
+                        size="md"
+                        aria-label={t('overview.probeCardTitle')}
+                        className="!p-0.5 max-w-full"
+                      >
+                        <GlassButtonGroupItem
+                          data-probe-check-ip=""
+                          disabled={probingIp}
+                          className="!h-10 !px-3 text-xs font-medium"
+                          onClick={() => void onProbeOutboundIp()}
+                        >
+                          {probingIp ? t('overview.checking') : t('overview.checkIp')}
+                        </GlassButtonGroupItem>
+                        <GlassButtonGroupSeparator />
+                        <GlassButtonGroupItem
+                          data-probe-all-services=""
+                          disabled={probingServices}
+                          className="!h-10 !gap-1.5 !px-3 text-xs font-medium"
+                          onClick={() => void onProbeServices()}
+                        >
+                          <RefreshCw className={probingServices ? 'size-3.5 animate-spin' : 'size-3.5'} />
+                          {probingServices ? t('overview.checking') : t('stage.probeAll')}
+                        </GlassButtonGroupItem>
+                      </GlassButtonGroup>
+                    ) : (
+                      <>
+                        <GlassPillButton
+                          size="md"
+                          data-probe-check-ip=""
+                          disabled={probingIp}
+                          onClick={() => void onProbeOutboundIp()}
+                        >
+                          {probingIp ? t('overview.checking') : t('overview.checkIp')}
+                        </GlassPillButton>
+                        <GlassPillButton
+                          size="md"
+                          data-probe-all-services=""
+                          icon={<RefreshCw className={probingServices ? 'size-4 animate-spin' : 'size-4'} />}
+                          disabled={probingServices}
+                          onClick={() => void onProbeServices()}
+                        >
+                          {probingServices ? t('overview.checking') : t('stage.probeAll')}
+                        </GlassPillButton>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -2369,11 +2564,11 @@ export const OverviewView = memo(function OverviewView({
                       data-companion-ai-btn=""
                       aria-label={t('companion.aiOpen')}
                       onClick={onOpenAiChat}
-                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
                       style={{
                         borderColor: accentHex,
                         backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
+                        color: 'var(--prisme-accent-ink)',
                       }}
                     >
                       <Sparkles className="size-3.5 shrink-0" />
@@ -2384,11 +2579,11 @@ export const OverviewView = memo(function OverviewView({
                       type="button"
                       data-companion-enable-local-btn=""
                       onClick={onEnableLocalCompanion}
-                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,colors] duration-150 active:scale-[0.97]"
+                      className="lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
                       style={{
                         borderColor: accentHex,
                         backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
+                        color: 'var(--prisme-accent-ink)',
                       }}
                     >
                       <Sparkles className="size-3.5 shrink-0" />
@@ -2399,7 +2594,7 @@ export const OverviewView = memo(function OverviewView({
                   <button
                     type="button"
                     onClick={onOpenStudio}
-                    className={`lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
+                    className={`lg-press inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08] ${
                       isHalf ? 'flex-1' : ''
                     }`}
                   >
@@ -2431,14 +2626,38 @@ export const OverviewView = memo(function OverviewView({
                 <h2 className="truncate text-xs font-semibold tracking-tight">
                   {t('overview.widget.telemetry')}
                 </h2>
-                <button
-                  type="button"
-                  aria-label={t('overview.trimPool')}
-                  onClick={() => void onReleaseMemory()}
-                  className="inline-flex min-h-[36px] min-w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--prisme-border)] text-[var(--prisme-ink-muted)] transition-transform duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-                >
-                  <Trash2 className="size-3.5" />
-                </button>
+                {glassLive ? (
+                  <GlassButton
+                    size="sm"
+                    material="clear"
+                    data-overview-trim-mem-half=""
+                    aria-label={t('overview.trimPool')}
+                    disabled={releasingMem}
+                    onClick={() => void handleSafeReleaseMemory()}
+                    className="!size-10 !p-0 [&_svg]:!size-4 relative before:absolute before:-inset-0.5 before:content-['']"
+                  >
+                    {releasingMem ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <MemoryStick className="size-4" />
+                    )}
+                  </GlassButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-overview-trim-mem-half=""
+                    aria-label={t('overview.trimPool')}
+                    disabled={releasingMem}
+                    onClick={() => void handleSafeReleaseMemory()}
+                    className="crystal-capsule lg-press relative inline-flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 before:absolute before:-inset-0.5 before:content-['']"
+                  >
+                    {releasingMem ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <MemoryStick className="size-4" />
+                    )}
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-1.5">
@@ -2483,13 +2702,36 @@ export const OverviewView = memo(function OverviewView({
                     {t('overview.telemetrySub')}
                   </p>
                 </div>
-                <GlassPillButton
-                  size="md"
-                  icon={<Trash2 className="size-4" />}
-                  onClick={() => void onReleaseMemory()}
-                >
-                  {t('overview.trimPool')}
-                </GlassPillButton>
+                {glassLive ? (
+                  <GlassActionButton
+                    size="md"
+                    material="clear"
+                    resetAfter={1600}
+                    icon={<MemoryStick className="size-4" />}
+                    pendingLabel={t('settings.core.releasing')}
+                    successLabel={t('settings.core.released')}
+                    data-overview-trim-mem=""
+                    onAction={onReleaseMemory}
+                  >
+                    {t('overview.trimPool')}
+                  </GlassActionButton>
+                ) : (
+                  <GlassPillButton
+                    size="md"
+                    data-overview-trim-mem=""
+                    disabled={releasingMem}
+                    icon={
+                      releasingMem ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <MemoryStick className="size-4" />
+                      )
+                    }
+                    onClick={() => void handleSafeReleaseMemory()}
+                  >
+                    {releasingMem ? t('settings.core.releasing') : t('overview.trimPool')}
+                  </GlassPillButton>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -2588,7 +2830,7 @@ export const OverviewView = memo(function OverviewView({
                 type="button"
                 data-overview-reset-layout=""
                 onClick={handleResetLayout}
-                className="lg-press inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                className="lg-press inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,color,background-color,border-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
               >
                 <RotateCcw className="size-3.5 shrink-0" />
                 <span>{t('overview.resetLayout')}</span>
@@ -2599,11 +2841,11 @@ export const OverviewView = memo(function OverviewView({
                 data-overview-edit-done=""
                 data-edit-layout-toggle="on"
                 onClick={() => toggleEditMode(false)}
-                className="lg-press inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,colors] duration-150 active:scale-[0.97]"
+                className="lg-press inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold whitespace-nowrap transition-[transform,color,background-color,border-color] duration-150 active:scale-[0.97]"
                 style={{
                   borderColor: accentHex,
                   backgroundColor: 'var(--prisme-accent-soft)',
-                  color: accentHex,
+                  color: 'var(--prisme-accent-ink)',
                 }}
               >
                 <Check className="size-3.5 shrink-0" />
@@ -2683,7 +2925,7 @@ export const OverviewView = memo(function OverviewView({
             </h2>
             <span
               className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums"
-              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: 'var(--prisme-accent-ink)' }}
             >
               {hiddenWidgets.length}
             </span>
@@ -2732,7 +2974,7 @@ export const OverviewView = memo(function OverviewView({
                       style={{
                         borderColor: accentHex,
                         backgroundColor: 'var(--prisme-accent-soft)',
-                        color: accentHex,
+                        color: 'var(--prisme-accent-ink)',
                       }}
                     >
                       <Plus className="size-4" />
@@ -2761,7 +3003,7 @@ export const OverviewView = memo(function OverviewView({
             </div>
             <span
               className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2.5 py-0.5 text-[11px] font-semibold tabular-nums"
-              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: 'var(--prisme-accent-ink)' }}
             >
               {probedCount > 0 ? `${unlockedCount}/${displayServices.length}` : `0/${displayServices.length}`}
             </span>
@@ -2786,15 +3028,31 @@ export const OverviewView = memo(function OverviewView({
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                disabled={probingIp}
-                onClick={onProbeOutboundIp}
-                className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:opacity-55 dark:hover:bg-white/[0.1]"
-              >
-                <RefreshCw className={probingIp ? 'size-3.5 animate-spin' : 'size-3.5'} />
-                <span>{probingIp ? t('overview.checking') : t('overview.checkIp')}</span>
-              </button>
+              {dialogGlassLive ? (
+                <GlassButton
+                  size="sm"
+                  material="clear"
+                  data-probe-dialog-refresh-ip=""
+                  disabled={probingIp}
+                  icon={<RefreshCw className={probingIp ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                  iconPosition="start"
+                  className="!h-11 shrink-0 !px-3 text-xs font-medium"
+                  onClick={() => void onProbeOutboundIp()}
+                >
+                  {probingIp ? t('overview.checking') : t('overview.checkIp')}
+                </GlassButton>
+              ) : (
+                <button
+                  type="button"
+                  data-probe-dialog-refresh-ip=""
+                  disabled={probingIp}
+                  onClick={() => void onProbeOutboundIp()}
+                  className="crystal-capsule lg-press inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium whitespace-nowrap active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  <RefreshCw className={probingIp ? 'size-3.5 animate-spin' : 'size-3.5'} />
+                  <span>{probingIp ? t('overview.checking') : t('overview.checkIp')}</span>
+                </button>
+              )}
             </div>
 
             {ipSummary && (ipSummary.cc || ipSummary.org || ipSummary.delayMs) && (
@@ -2802,7 +3060,7 @@ export const OverviewView = memo(function OverviewView({
                 {ipSummary.cc && (
                   <span
                     className="rounded-full px-2 py-0.5 font-mono font-semibold"
-                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: 'var(--prisme-accent-ink)' }}
                   >
                     {ipSummary.cc}
                   </span>
@@ -2829,15 +3087,31 @@ export const OverviewView = memo(function OverviewView({
             <p className="text-xs font-semibold text-[var(--prisme-ink-muted)]">
               {t('overview.probeServicesHeader')}
             </p>
-            <button
-              type="button"
-              disabled={probingServices}
-              onClick={onProbeServices}
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 text-xs font-medium whitespace-nowrap text-[var(--prisme-ink)] transition-[transform,colors] duration-150 hover:bg-black/[0.05] active:scale-[0.97] disabled:opacity-55 dark:hover:bg-white/[0.1]"
-            >
-              <RefreshCw className={probingServices ? 'size-3.5 animate-spin' : 'size-3.5'} />
-              <span>{probingServices ? t('overview.checking') : t('stage.probeAll')}</span>
-            </button>
+            {dialogGlassLive ? (
+              <GlassButton
+                size="sm"
+                material="clear"
+                data-probe-dialog-refresh-services=""
+                disabled={probingServices}
+                icon={<RefreshCw className={probingServices ? 'size-3.5 animate-spin' : 'size-3.5'} />}
+                iconPosition="start"
+                className="!h-11 shrink-0 !px-3 text-xs font-medium"
+                onClick={() => void onProbeServices()}
+              >
+                {probingServices ? t('overview.checking') : t('stage.probeAll')}
+              </GlassButton>
+            ) : (
+              <button
+                type="button"
+                data-probe-dialog-refresh-services=""
+                disabled={probingServices}
+                onClick={() => void onProbeServices()}
+                className="crystal-capsule lg-press inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium whitespace-nowrap active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                <RefreshCw className={probingServices ? 'size-3.5 animate-spin' : 'size-3.5'} />
+                <span>{probingServices ? t('overview.checking') : t('stage.probeAll')}</span>
+              </button>
+            )}
           </div>
 
           <div
