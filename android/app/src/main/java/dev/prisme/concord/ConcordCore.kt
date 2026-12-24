@@ -333,6 +333,7 @@ object ConcordCore {
             )
             isReady = true
             lastInitError = null
+            (appContext as? PrismeApp)?.let { VpnIpcServer.ensureIdleProfileSyncedAfterBootstrap(it) }
             Result.success(Unit)
         } catch (t: Throwable) {
             Log.e(TAG, "Concord core bootstrap failed", t)

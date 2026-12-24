@@ -166,8 +166,22 @@ function subscribeTrafficFeed(listener: () => void): () => void {
   }
 }
 
-function getTrafficFeedSnapshot(): TrafficFeedState {
+export function getLiveTrafficFeedSnapshot(): TrafficFeedState {
   return trafficFeedSnapshot
+}
+
+export function resetLiveTrafficFeed(): void {
+  if (
+    trafficFeedSnapshot.history.length === 0 &&
+    trafficFeedSnapshot.current.up === 0 &&
+    trafficFeedSnapshot.current.down === 0 &&
+    trafficFeedSnapshot.current.totalUp === 0 &&
+    trafficFeedSnapshot.current.totalDown === 0
+  ) {
+    return
+  }
+  trafficFeedSnapshot = { current: ZERO_TRAFFIC, history: [] }
+  for (const fn of trafficListeners) fn()
 }
 
 function noopSubscribe(): () => void {
@@ -177,8 +191,8 @@ function noopSubscribe(): () => void {
 export function useLiveTrafficFeed(enabled: boolean): TrafficFeedState {
   return useSyncExternalStore(
     enabled ? subscribeTrafficFeed : noopSubscribe,
-    getTrafficFeedSnapshot,
-    getTrafficFeedSnapshot
+    getLiveTrafficFeedSnapshot,
+    getLiveTrafficFeedSnapshot
   )
 }
 
@@ -651,11 +665,23 @@ export const OverviewView = memo(function OverviewView({
     return rects
   }
 
+  const cancelAnimationSafe = (anim: Animation | null | undefined) => {
+    if (!anim) return
+    anim.onfinish = null
+    anim.oncancel = null
+    anim.cancel()
+  }
+
+  const cancelElementAnimations = (el: Element | null | undefined) => {
+    if (!el || typeof el.getAnimations !== 'function') return
+    for (const anim of el.getAnimations()) {
+      cancelAnimationSafe(anim)
+    }
+  }
+
   const animateCardDropSettle = (el: HTMLDivElement, fromDx: number, fromDy: number) => {
     const reduced = isReducedMotion()
-    if (typeof el.getAnimations === 'function') {
-      for (const anim of el.getAnimations()) anim.cancel()
-    }
+    cancelElementAnimations(el)
     if (reduced || typeof el.animate !== 'function') {
       el.style.transform = ''
       el.style.zIndex = ''
@@ -677,6 +703,8 @@ export const OverviewView = memo(function OverviewView({
       }
     )
     const cleanup = () => {
+      anim.onfinish = null
+      anim.oncancel = null
       el.style.transform = ''
       el.style.zIndex = ''
       el.style.willChange = ''
@@ -696,9 +724,9 @@ export const OverviewView = memo(function OverviewView({
       const before = flip.before.get(wid)
 
       const drag = activeDragRef.current
-      if (wid === flip.draggedId && drag && drag.id === wid && before) {
+      if (drag && drag.id === wid && before) {
         // Rebase dragged card's pointer origin accurately using unscaled slot rect
-        drag.liftAnim?.cancel()
+        cancelAnimationSafe(drag.liftAnim)
         drag.liftAnim = null
         el.style.transform = ''
         const afterSlot = el.getBoundingClientRect()
@@ -711,9 +739,7 @@ export const OverviewView = memo(function OverviewView({
       }
 
       if (flip.settleDrop && wid === flip.settleDrop.id) {
-        if (typeof el.getAnimations === 'function') {
-          for (const anim of el.getAnimations()) anim.cancel()
-        }
+        cancelElementAnimations(el)
         el.style.transform = ''
         const after = el.getBoundingClientRect()
         const fromDx = flip.settleDrop.visualLeft - after.left
@@ -742,9 +768,7 @@ export const OverviewView = memo(function OverviewView({
       }
 
       // Interruptible WAAPI retargeting: cancel active animations BEFORE reading final slot rect
-      if (typeof el.getAnimations === 'function') {
-        for (const anim of el.getAnimations()) anim.cancel()
-      }
+      cancelElementAnimations(el)
       const after = el.getBoundingClientRect()
       if (after.width <= 0 || after.height <= 0) continue
       const invX = before.left - after.left
@@ -794,11 +818,27 @@ export const OverviewView = memo(function OverviewView({
     }
     hideTimersRef.current.clear()
     for (const anim of hideAnimsRef.current.values()) {
-      anim.onfinish = null
-      anim.cancel()
+      cancelAnimationSafe(anim)
     }
     hideAnimsRef.current.clear()
     hidingWidgetsRef.current.clear()
+  }
+
+  const flushPendingHides = () => {
+    if (hidingWidgetsRef.current.size === 0) return
+    const toHide = Array.from(hidingWidgetsRef.current)
+    clearHideTimers()
+    const drag = activeDragRef.current
+    pendingFlipRef.current = drag
+      ? { before: captureAllCardRects(drag.id, drag.dx, drag.dy), draggedId: drag.id }
+      : { before: captureAllCardRects() }
+    onChangeHomeLayout((prev) => {
+      let next = prev
+      for (const hid of toHide) {
+        next = setWidgetVisible(next, hid, false)
+      }
+      return next
+    })
   }
 
   const cancelPendingHold = () => {
@@ -820,8 +860,8 @@ export const OverviewView = memo(function OverviewView({
       dragRafRef.current = null
     }
     for (const el of cardRefs.current.values()) {
-      if (!preserveAnimations && typeof el.getAnimations === 'function') {
-        for (const anim of el.getAnimations()) anim.cancel()
+      if (!preserveAnimations) {
+        cancelElementAnimations(el)
       }
       el.style.transform = ''
       el.style.zIndex = ''
@@ -840,11 +880,11 @@ export const OverviewView = memo(function OverviewView({
     const hadActiveDrag = activeDragRef.current !== null
     const didReorder = activeDragRef.current?.didReorder ?? false
     clearMakeWayTimer()
-    clearHideTimers()
+    flushPendingHides()
     cancelPendingHold()
     detachDragListeners()
     if (activeDragRef.current) {
-      activeDragRef.current.liftAnim?.cancel()
+      cancelAnimationSafe(activeDragRef.current.liftAnim)
       activeDragRef.current = null
     }
     resizeRef.current = null
@@ -868,7 +908,7 @@ export const OverviewView = memo(function OverviewView({
         window.clearTimeout(restoreCooldownTimerRef.current)
         restoreCooldownTimerRef.current = null
       }
-      activeDragRef.current?.liftAnim?.cancel()
+      cancelAnimationSafe(activeDragRef.current?.liftAnim)
       activeDragRef.current = null
       pendingFlipRef.current = null
       resetAllCardDragStyles(false)
@@ -1007,7 +1047,7 @@ export const OverviewView = memo(function OverviewView({
       const el = cardRefs.current.get(drag.id)
       if (el) {
         if (drag.liftAnim) {
-          drag.liftAnim.cancel()
+          cancelAnimationSafe(drag.liftAnim)
           drag.liftAnim = null
         }
         el.style.transform = `translate3d(${drag.dx}px, ${drag.dy}px, 0) scale(1.03)`
@@ -1048,7 +1088,7 @@ export const OverviewView = memo(function OverviewView({
       setDraggingId(null)
       return
     }
-    drag.liftAnim?.cancel()
+    cancelAnimationSafe(drag.liftAnim)
     drag.liftAnim = null
 
     const finalId = drag.id
@@ -1116,6 +1156,7 @@ export const OverviewView = memo(function OverviewView({
   ) => {
     cancelPendingHold()
     clearMakeWayTimer()
+    flushPendingHides()
     detachDragListeners()
     resetAllCardDragStyles(false)
 
@@ -1419,7 +1460,11 @@ export const OverviewView = memo(function OverviewView({
 
   const toggleEditMode = (nextEditing: boolean) => {
     finishCardDrag(false)
-    clearHideTimers()
+    if (!nextEditing) {
+      flushPendingHides()
+    } else {
+      clearHideTimers()
+    }
     resizeRef.current = null
     setResizeState(null)
     // Capture FLIP BEFORE toggling editing so wide-viewport embedThroughputInHero glides smoothly
@@ -1463,13 +1508,15 @@ export const OverviewView = memo(function OverviewView({
       }
       const pendingAnim = hideAnimsRef.current.get(id)
       if (pendingAnim) {
-        pendingAnim.onfinish = null
-        pendingAnim.cancel()
+        cancelAnimationSafe(pendingAnim)
         hideAnimsRef.current.delete(id)
       }
       hidingWidgetsRef.current.delete(id)
       if (!mountedRef.current || !editingRef.current || gen !== editSessionGenRef.current) return
-      pendingFlipRef.current = { before: captureAllCardRects() }
+      const drag = activeDragRef.current
+      pendingFlipRef.current = drag
+        ? { before: captureAllCardRects(drag.id, drag.dx, drag.dy), draggedId: drag.id }
+        : { before: captureAllCardRects() }
       onChangeHomeLayout((prev) => setWidgetVisible(prev, id, false))
     }
     const anim = el.animate(
@@ -1502,7 +1549,10 @@ export const OverviewView = memo(function OverviewView({
       setRestoreCoolingDown(false)
     }, RESTORE_COOLDOWN_MS)
 
-    pendingFlipRef.current = { before: captureAllCardRects() }
+    const drag = activeDragRef.current
+    pendingFlipRef.current = drag
+      ? { before: captureAllCardRects(drag.id, drag.dx, drag.dy), draggedId: drag.id }
+      : { before: captureAllCardRects() }
     pendingScrollWidgetRef.current = id
     onChangeHomeLayout((prev) => setWidgetVisible(prev, id, true))
   }

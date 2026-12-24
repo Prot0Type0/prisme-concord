@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.ConnectException
@@ -65,6 +66,7 @@ class ProfileStore internal constructor(
     private val rootDir: File,
     private val selfPackageName: String = "dev.prisme.concord",
     private val openContentInput: ((Uri) -> InputStream?)? = null,
+    private val indexWriteInterceptor: (() -> Unit)? = null,
 ) {
     constructor(context: Context) : this(
         rootDir = File(context.applicationContext.filesDir, "profiles"),
@@ -72,13 +74,23 @@ class ProfileStore internal constructor(
         openContentInput = { uri -> context.applicationContext.contentResolver.openInputStream(uri) },
     )
 
-    init {
-        rootDir.mkdirs()
+    private class RefCountedLock {
+        val monitor = Any()
+        var refs: Int = 0
     }
 
     private val indexFile = File(rootDir, "index.json")
     private val bypassFile = File(rootDir, "bypass.json")
     private val lock = Any()
+    private val refreshLocksGuard = Any()
+    private val refreshLocks = HashMap<String, RefCountedLock>()
+
+    init {
+        rootDir.mkdirs()
+        synchronized(lock) {
+            cleanupOrphanTmpFilesLocked()
+        }
+    }
 
     internal data class SubscriptionUserinfo(
         val upload: Long? = null,
@@ -110,6 +122,7 @@ class ProfileStore internal constructor(
         internal const val MIN_UPDATE_INTERVAL_HOURS = 1
         internal const val MAX_UPDATE_INTERVAL_HOURS = 8760
         private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private val BACKUP_YAML_TMP_REGEX = Regex("^\\.([a-zA-Z0-9_-]{1,64})\\.yaml\\.[a-zA-Z0-9-]+\\.bak\\.tmp$")
 
         internal fun parseSubscriptionUserinfo(header: String?): SubscriptionUserinfo {
             val raw = header?.trim().orEmpty()
@@ -378,13 +391,97 @@ class ProfileStore internal constructor(
         }
     }
 
+    private inline fun <T> withProfileRefreshLock(id: String, block: () -> T): T {
+        val entry = synchronized(refreshLocksGuard) {
+            val existing = refreshLocks[id] ?: RefCountedLock().also { refreshLocks[id] = it }
+            existing.refs++
+            existing
+        }
+        return try {
+            synchronized(entry.monitor) {
+                block()
+            }
+        } finally {
+            synchronized(refreshLocksGuard) {
+                entry.refs--
+                if (entry.refs <= 0 && refreshLocks[id] === entry) {
+                    refreshLocks.remove(id)
+                }
+            }
+        }
+    }
+
+    private fun cleanupOrphanTmpFilesLocked() {
+        val tmpFiles = rootDir.listFiles { f ->
+            f.isFile && f.name.startsWith(".") && f.name.endsWith(".tmp")
+        } ?: return
+        if (tmpFiles.isEmpty()) return
+
+        val indexedIds = HashSet<String>()
+        val arr = readIndexLocked().optJSONArray("profiles")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optNullableString("id")
+                if (id != null && SAFE_ID_REGEX.matches(id)) {
+                    indexedIds.add(id)
+                }
+            }
+        }
+
+        // Recover any backup YAML left behind if the process died mid-saveProfile before rollback.
+        val backupsById = HashMap<String, MutableList<File>>()
+        for (file in tmpFiles) {
+            val match = BACKUP_YAML_TMP_REGEX.matchEntire(file.name) ?: continue
+            val id = match.groupValues[1]
+            if (id in indexedIds) {
+                backupsById.getOrPut(id) { ArrayList() }.add(file)
+            }
+        }
+        for ((id, backups) in backupsById) {
+            val target = profileFileFor(id)
+            if (!target.isFile) {
+                val newest = backups.maxByOrNull { it.lastModified() }
+                if (newest != null) {
+                    restoreBackupFileLocked(newest, target)
+                }
+            }
+        }
+
+        for (file in tmpFiles) {
+            if (file.exists()) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun writeFileSyncedLocked(file: File, bytes: ByteArray) {
+        FileOutputStream(file).use { out ->
+            out.write(bytes)
+            out.flush()
+            out.fd.sync()
+        }
+    }
+
+    private fun restoreBackupFileLocked(backupFile: File, targetFile: File) {
+        if (!backupFile.isFile) return
+        if (targetFile.exists()) {
+            runCatching { targetFile.delete() }
+        }
+        if (!backupFile.renameTo(targetFile)) {
+            runCatching {
+                writeFileSyncedLocked(targetFile, backupFile.readBytes())
+                backupFile.delete()
+            }
+        }
+    }
+
     private fun writeBytesAtomicLocked(targetFile: File, labelPrefix: String, bytes: ByteArray) {
         rootDir.mkdirs()
         val tmp = File(rootDir, ".$labelPrefix.${UUID.randomUUID()}.tmp")
         try {
-            tmp.writeBytes(bytes)
+            writeFileSyncedLocked(tmp, bytes)
             if (!tmp.renameTo(targetFile)) {
-                tmp.copyTo(targetFile, overwrite = true)
+                writeFileSyncedLocked(targetFile, bytes)
                 tmp.delete()
             }
         } catch (t: Throwable) {
@@ -394,6 +491,7 @@ class ProfileStore internal constructor(
     }
 
     private fun writeIndexLocked(index: JSONObject) {
+        indexWriteInterceptor?.invoke()
         writeBytesAtomicLocked(
             targetFile = indexFile,
             labelPrefix = "index.json",
@@ -514,59 +612,83 @@ class ProfileStore internal constructor(
                 }
             }
             val file = profileFileFor(id)
-            writeBytesAtomicLocked(
-                targetFile = file,
-                labelPrefix = "$id.yaml",
-                bytes = yamlContent,
-            )
-
-            val now = System.currentTimeMillis()
-            var replaced = false
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (obj.optNullableString("id") == id) {
-                    obj.put("name", cleanName)
-                    obj.put("sourceType", sourceType)
-                    obj.put("sourceUrl", sourceUrl ?: JSONObject.NULL)
-                    obj.put("updatedAt", now)
-                    applySubscriptionMetadata(obj)
-                    replaced = true
-                    break
+            rootDir.mkdirs()
+            val stagedYaml = File(rootDir, ".$id.yaml.${UUID.randomUUID()}.tmp")
+            var backupFile: File? = null
+            var targetCommitted = false
+            try {
+                writeFileSyncedLocked(stagedYaml, yamlContent)
+                if (file.isFile) {
+                    val bak = File(rootDir, ".$id.yaml.${UUID.randomUUID()}.bak.tmp")
+                    if (!file.renameTo(bak)) {
+                        writeFileSyncedLocked(bak, file.readBytes())
+                    }
+                    backupFile = bak
                 }
-            }
-            if (!replaced) {
-                val entry = JSONObject()
-                    .put("id", id)
-                    .put("name", cleanName)
-                    .put("sourceType", sourceType)
-                    .put("sourceUrl", sourceUrl ?: JSONObject.NULL)
-                    .put("updatedAt", now)
-                applySubscriptionMetadata(entry)
-                arr.put(entry)
-            }
-            index.put("profiles", arr)
+                if (!stagedYaml.renameTo(file)) {
+                    writeFileSyncedLocked(file, yamlContent)
+                    stagedYaml.delete()
+                }
+                targetCommitted = true
 
-            val currentActive = index.optNullableString("activeId")?.takeIf {
-                SAFE_ID_REGEX.matches(it) && profileFileFor(it).isFile
-            }
-            val activeId = currentActive ?: id
-            index.put("activeId", activeId)
-            writeIndexLocked(index)
+                val now = System.currentTimeMillis()
+                var replaced = false
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optNullableString("id") == id) {
+                        obj.put("name", cleanName)
+                        obj.put("sourceType", sourceType)
+                        obj.put("sourceUrl", sourceUrl ?: JSONObject.NULL)
+                        obj.put("updatedAt", now)
+                        applySubscriptionMetadata(obj)
+                        replaced = true
+                        break
+                    }
+                }
+                if (!replaced) {
+                    val entry = JSONObject()
+                        .put("id", id)
+                        .put("name", cleanName)
+                        .put("sourceType", sourceType)
+                        .put("sourceUrl", sourceUrl ?: JSONObject.NULL)
+                        .put("updatedAt", now)
+                    applySubscriptionMetadata(entry)
+                    arr.put(entry)
+                }
+                index.put("profiles", arr)
 
-            ProfileMeta(
-                id = id,
-                name = cleanName,
-                sourceType = sourceType,
-                sourceUrl = sourceUrl,
-                updatedAt = now,
-                sizeBytes = file.length(),
-                active = id == activeId,
-                subscriptionUpload = cleanUpload,
-                subscriptionDownload = cleanDownload,
-                subscriptionTotal = cleanTotal,
-                subscriptionExpire = cleanExpire,
-                updateIntervalHours = cleanUpdateInterval,
-            )
+                val currentActive = index.optNullableString("activeId")?.takeIf {
+                    SAFE_ID_REGEX.matches(it) && profileFileFor(it).isFile
+                }
+                val activeId = currentActive ?: id
+                index.put("activeId", activeId)
+                writeIndexLocked(index)
+
+                backupFile?.let { runCatching { it.delete() } }
+
+                ProfileMeta(
+                    id = id,
+                    name = cleanName,
+                    sourceType = sourceType,
+                    sourceUrl = sourceUrl,
+                    updatedAt = now,
+                    sizeBytes = file.length(),
+                    active = id == activeId,
+                    subscriptionUpload = cleanUpload,
+                    subscriptionDownload = cleanDownload,
+                    subscriptionTotal = cleanTotal,
+                    subscriptionExpire = cleanExpire,
+                    updateIntervalHours = cleanUpdateInterval,
+                )
+            } catch (t: Throwable) {
+                runCatching { stagedYaml.delete() }
+                if (backupFile != null) {
+                    restoreBackupFileLocked(backupFile, file)
+                } else if (targetCommitted) {
+                    runCatching { file.delete() }
+                }
+                throw t
+            }
         }
     }
 
@@ -676,19 +798,24 @@ class ProfileStore internal constructor(
         failClosedWhenProxyUnavailable: Boolean = false,
         localProxyBasicAuth: String? = null,
     ): ProfileMeta {
-        val existing = listProfiles().firstOrNull { it.id == id }
-            ?: throw IllegalArgumentException("Profile not found")
-        val url = existing.sourceUrl
-            ?: throw IllegalArgumentException("Profile has no remote source URL")
-        return importFromUrl(
-            name = existing.name,
-            rawUrl = url,
-            existingId = existing.id,
-            requireExisting = true,
-            localHttpProxyPort = localHttpProxyPort,
-            failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
-            localProxyBasicAuth = localProxyBasicAuth,
-        )
+        if (!SAFE_ID_REGEX.matches(id)) {
+            throw IllegalArgumentException("Profile not found")
+        }
+        return withProfileRefreshLock(id) {
+            val existing = listProfiles().firstOrNull { it.id == id }
+                ?: throw IllegalArgumentException("Profile not found")
+            val url = existing.sourceUrl
+                ?: throw IllegalArgumentException("Profile has no remote source URL")
+            importFromUrl(
+                name = existing.name,
+                rawUrl = url,
+                existingId = existing.id,
+                requireExisting = true,
+                localHttpProxyPort = localHttpProxyPort,
+                failClosedWhenProxyUnavailable = failClosedWhenProxyUnavailable,
+                localProxyBasicAuth = localProxyBasicAuth,
+            )
+        }
     }
 
     fun importFromStagedFile(

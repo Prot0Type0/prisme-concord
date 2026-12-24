@@ -192,8 +192,8 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
   it('enforces strict GitHub HTTPS whitelist in openExternalUrl and exposes getAppMeta defaults', () => {
     const client = new ConcordRpcClient()
     const meta = client.getAppMeta()
-    expect(meta.versionName).toBe('0.6.0')
-    expect(meta.versionCode).toBe(18)
+    expect(meta.versionName).toBe('0.6.1')
+    expect(meta.versionCode).toBe(19)
     expect(meta.githubRepo).toBe('Prot0Type0/prisme-concord')
     expect(DEFAULT_VPN_SETTINGS.aiEnabled).toBe(true)
 
@@ -1064,5 +1064,89 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
     expect(cachedSettings.tailscaleHasAuthKey).toBe(true)
     expect(client.getBypassPackages()).toEqual([])
     expect(client.listProfiles().profiles).toEqual([])
+  })
+
+  it('re-sends $/cancel when a stream open acknowledgement arrives after unsubscribe (including hello_required retry), and clears cancelled IDs on IPC reconnect', async () => {
+    const client = new ConcordRpcClient()
+    const w = (globalThis as unknown as { window: Window }).window
+    const samples: Array<{ up: number; down: number }> = []
+
+    // Case 1: Unsubscribe while traffic.watch open is still in flight, then late { sub } arrives
+    const unsubTraffic = client.subscribeTraffic((sample) => {
+      samples.push({ up: sample.up, down: sample.down })
+    })
+    const openFrame = sentFrames.at(-1)!
+    expect(openFrame.method).toBe('traffic.watch')
+    const openReqId = openFrame.id!
+
+    unsubTraffic()
+    expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: openReqId } })
+
+    const countBeforeLateAck = sentFrames.length
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: openReqId,
+        result: { sub: 77, snapshot: { up: 99, down: 88, totalUp: 99, totalDown: 88 } },
+      })
+    )
+    expect(samples).toHaveLength(0)
+    expect(sentFrames.length).toBe(countBeforeLateAck + 1)
+    expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: openReqId } })
+
+    // Duplicate late message after consumption should be ignored
+    const countAfterCancel = sentFrames.length
+    w.__prismeRpcMessage?.(
+      JSON.stringify({ jsonrpc: '2.0', id: openReqId, result: { sub: 77 } })
+    )
+    expect(sentFrames.length).toBe(countAfterCancel)
+
+    // Case 2: hello_required -> ensureHello -> retryReqId -> unsubscribe -> late { sub } arrives
+    const receivedLogs: unknown[] = []
+    const unsubLogs = client.subscribeLogs('info', (batch) => receivedLogs.push(...batch))
+    const firstLogFrame = sentFrames.at(-1)!
+    expect(firstLogFrame.method).toBe('log.watch')
+
+    w.__prismeRpcMessage?.(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: firstLogFrame.id,
+        error: { code: -32000, message: 'hello required', data: { state: 'hello_required' } },
+      })
+    )
+    const helloFrame = sentFrames.at(-1)!
+    expect(helloFrame.method).toBe('core.hello')
+    w.__prismeRpcMessage?.(JSON.stringify({ jsonrpc: '2.0', id: helloFrame.id, result: { ok: true } }))
+
+    // Flush the ensureHello().then(() => rpcRaw(...)) promise chain
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const retriedLogFrame = sentFrames.at(-1)!
+    expect(retriedLogFrame.method).toBe('log.watch')
+    expect(retriedLogFrame.id).not.toBe(firstLogFrame.id)
+
+    unsubLogs()
+    expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: retriedLogFrame.id } })
+
+    const countBeforeLateRetryAck = sentFrames.length
+    w.__prismeRpcMessage?.(
+      JSON.stringify({ jsonrpc: '2.0', id: retriedLogFrame.id, result: { sub: 88 } })
+    )
+    expect(receivedLogs).toHaveLength(0)
+    expect(sentFrames.length).toBe(countBeforeLateRetryAck + 1)
+    expect(sentFrames.at(-1)).toMatchObject({ method: '$/cancel', params: { id: retriedLogFrame.id } })
+
+    // Case 3: IPC reconnect clears pending cancelled open IDs from the previous session
+    const unsubProxies = client.subscribeProxyGroups(() => {})
+    const staleOpenId = sentFrames.at(-1)!.id!
+    unsubProxies()
+    w.__prismeIpcReconnected?.(
+      JSON.stringify({ ready: true, reconnected: true, generation: 9, reason: 'ipc_reconnected' })
+    )
+    const countAfterReconnect = sentFrames.length
+    w.__prismeRpcMessage?.(
+      JSON.stringify({ jsonrpc: '2.0', id: staleOpenId, result: { sub: 99 } })
+    )
+    expect(sentFrames.length).toBe(countAfterReconnect)
   })
 })

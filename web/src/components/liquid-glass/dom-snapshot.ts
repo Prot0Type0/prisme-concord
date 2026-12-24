@@ -762,6 +762,53 @@ const past = (p: Point, q: Point): Point => [2 * p[0] - q[0], 2 * p[1] - q[1]]
 /** Screen-reader-only text (a 1 px square) and empty boxes: never painted. */
 const isEmpty = (rect: DOMRect) => rect.width <= 0 || rect.height <= 0 || (rect.width <= 1 && rect.height <= 1)
 
+/**
+ * Transient view-entry and label-swap animations that finish on their own within a fraction
+ * of a second and must never permanently mark a rigid document snapshot as `loose`.
+ */
+const TRANSIENT_ANIMATION_RE =
+  /\b(?:prisme-(?:tab-shift|tab-in|tab-fade-in|hl-in|edit-badge-in|popover-enter|popover-glass-fade)|glass-(?:in|letter|char|char-fade|fade))\b/
+
+/**
+ * Returns true only when `element` has an actively running continuous/long CSS animation that
+ * can move pixels independently of document scroll. Short transient page/label transitions or
+ * already-finished `fill-mode: both` animations return false so `page.rigid` stays intact.
+ */
+export function hasLooseAnimation(element: Element, style: CSSStyleDeclaration): boolean {
+  const name = style.animationName
+  if (!name || name === 'none') return false
+  const names = name
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  if (names.length === 0 || names.every((n) => n === 'none' || TRANSIENT_ANIMATION_RE.test(n))) {
+    return false
+  }
+  if (typeof element.getAnimations === 'function') {
+    const anims = element.getAnimations()
+    if (anims.length === 0) return false
+    return anims.some((anim) => {
+      if (anim.playState !== 'running') return false
+      const timing = anim.effect?.getComputedTiming?.()
+      if (!timing) return true
+      if (timing.iterations === Infinity) return true
+      const activeDuration =
+        typeof timing.activeDuration === 'number'
+          ? timing.activeDuration
+          : Number(timing.activeDuration) || 0
+      return activeDuration > 1000
+    })
+  }
+  const counts = (style.animationIterationCount || '').split(',').map((part) => part.trim())
+  if (counts.some((c) => c === 'infinite')) return true
+  const durations = (style.animationDuration || '').split(',').map((part) => part.trim())
+  return durations.some((d) => {
+    const value = parseFloat(d) || 0
+    const seconds = d.endsWith('ms') ? value / 1000 : value
+    return seconds > 1
+  })
+}
+
 let locale: { of: string; is: string | undefined } | undefined
 /** The page's language as a locale, worked out once for each value of `lang`. */
 function localeOf(lang: string) {
@@ -852,7 +899,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         // A transform from a stylesheet stays put (a centred box); one written inline is a script's, and may follow the scroll.
         const inline = (element as HTMLElement).style as CSSStyleDeclaration | undefined
         found.loose =
-          style.animationName !== 'none' ||
+          hasLooseAnimation(element, style) ||
           (style.backgroundImage !== 'none' && style.backgroundAttachment.includes('fixed')) ||
           (!!inline && !!(inline.transform || inline.translate || inline.rotate || inline.scale))
       }

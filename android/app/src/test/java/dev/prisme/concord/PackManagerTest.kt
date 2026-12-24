@@ -589,4 +589,26 @@ class PackManagerTest {
         assertEquals("Newest .bak_* must win on multi-backup collision", "Newer Backup", restoredName)
         assertTrue(packsDir.listFiles { f -> f.name.startsWith(".bak_") }.isNullOrEmpty())
     }
+
+    @Test
+    fun cleansOrphanPacksStateTmpFilesOnStartup() {
+        val root = tempFolder.newFolder("pack_state_tmp_cleanup")
+        val packsDir = root.resolve("packs").apply { mkdirs() }
+        val stateFile = root.resolve("packs_state.json").apply {
+            writeText("""{"activePackId":null}""", Charsets.UTF_8)
+        }
+        val cacheDir = root.resolve("cache").apply { mkdirs() }
+        val staleStateTmp = root.resolve(".packs_state.json.deadbeef.tmp").apply {
+            writeText("partial", Charsets.UTF_8)
+        }
+        val unrelatedTmp = root.resolve(".other_file.tmp").apply {
+            writeText("keep", Charsets.UTF_8)
+        }
+
+        val pm = PackManager(packsDir, stateFile, cacheDir)
+        assertTrue(pm.listPacksJson().isNull("activePackId"))
+        assertFalse("Orphan .packs_state.json.*.tmp must be cleaned", staleStateTmp.exists())
+        assertTrue("Active packs_state.json must be preserved", stateFile.isFile)
+        assertTrue("Unrelated tmp file must be preserved", unrelatedTmp.exists())
+    }
 }

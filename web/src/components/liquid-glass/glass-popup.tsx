@@ -1,8 +1,8 @@
 import { Children, createContext, useEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
 import { drawDom } from './dom-snapshot'
-import { GLOW, GLOW_SMALL, GOOEY, HANDED_ON, MENU, MORPH, MORPH_GLOW, MORPH_GLOW_SMALL, QUICK, SPRINGS, TEMPO_CSS, clamp, getGlassEngine, isLiteMode, lerp, mixRgb, rgbCss, smooth, stepSpring, subscribeLiteMode, surfaceColorOf, tempoOf, type GlassEngine, type GlassTempo, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
-import { GlassStyles, whenSettled, type GlassOptics } from './glass-layer'
+import { GLOW, GLOW_SMALL, GOOEY, HANDED_ON, MENU, MORPH, MORPH_GLOW, MORPH_GLOW_SMALL, QUICK, SPRINGS, TEMPO_CSS, clamp, getGlassEngine, isLiteMode, lerp, mixRgb, rgbCss, smooth, stepSpring, subscribeLiteMode, surfaceColorOf, tabTransitionRemainingMs, tempoOf, type GlassEngine, type GlassTempo, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
+import { GlassStyles, IO_ROOT_MARGIN, OFFSCREEN_RELEASE_MS, SCROLL_IDLE_MS, isGlassScrollingNow, isHostInPinnedAncestor, noteGlassScroll, whenSettled, type GlassOptics } from './glass-layer'
 
 const DESIGN_HEIGHT = 120
 /** The control is GlassButton's glass: its tint, no frost, its light and shadow. */
@@ -147,6 +147,7 @@ ${[...RIDE, '--glass-list-lit'].map((name) => `@property ${name}{syntax:'*';inhe
 `
 
 type Box = { L: number; T: number; W: number; H: number }
+type SnapBox = Box & { rawL: number; rawT: number }
 type Page = {
   canvas: HTMLCanvasElement | null
   ctx: CanvasRenderingContext2D | null
@@ -157,8 +158,12 @@ type Page = {
   // Where the glass and the page were when the picture was taken, and what the walk found:
   // elements pinned to the viewport, and whether everything else scrolls as one piece.
   size: string
+  /** Unrounded viewport coordinates at snapshot time for accurate document-space ride checks. */
   left: number
   top: number
+  /** Integer canvas origin at snapshot time for sub-pixel-accurate blit alignment. */
+  snapL: number
+  snapT: number
   sx: number
   sy: number
   pinned: Element[]
@@ -166,9 +171,50 @@ type Page = {
   /** A scroll of the page asked for the frame being drawn, and the timer of the picture taken once it has ended. */
   scrolled: boolean
   timer: number
+  transitionTimer: number
 }
 
-const newPage = (): Page => ({ canvas: null, ctx: null, key: '', at: 0, stale: true, fill: '', size: '', left: 0, top: 0, sx: 0, sy: 0, pinned: [], rigid: false, scrolled: false, timer: 0 })
+/**
+ * Checks whether a popup canvas box stayed locked to document coordinates across window scroll
+ * using unrounded viewport positions so high-DPR fractional `scrollY` never defeats `carried` mode.
+ */
+export function doesPopupBoxRide(
+  rawL: number,
+  rawT: number,
+  pageLeft: number,
+  pageTop: number,
+  scrollX: number,
+  scrollY: number,
+  pageSx: number,
+  pageSy: number,
+  tolerance = 0.5,
+): boolean {
+  return (
+    Math.abs(rawL - pageLeft + scrollX - pageSx) < tolerance &&
+    Math.abs(rawT - pageTop + scrollY - pageSy) < tolerance
+  )
+}
+
+const newPage = (): Page => ({
+  canvas: null,
+  ctx: null,
+  key: '',
+  at: 0,
+  stale: true,
+  fill: '',
+  size: '',
+  left: 0,
+  top: 0,
+  snapL: 0,
+  snapT: 0,
+  sx: 0,
+  sy: 0,
+  pinned: [],
+  rigid: false,
+  scrolled: false,
+  timer: 0,
+  transitionTimer: 0,
+})
 
 const ensurePage = (page: Page): CanvasRenderingContext2D | null => {
   if (!page.canvas) {
@@ -183,6 +229,8 @@ const ensurePage = (page: Page): CanvasRenderingContext2D | null => {
 const releasePage = (page: Page) => {
   clearTimeout(page.timer)
   page.timer = 0
+  clearTimeout(page.transitionTimer)
+  page.transitionTimer = 0
   if (page.canvas) {
     page.canvas.width = 0
     page.canvas.height = 0
@@ -202,6 +250,8 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
   /** Which way a morphing surface comes into place: 1 from above (the control is thrown down), -1 from below. */
   const way = from === 'bottom' ? -1 : 1
   let engine: GlassEngine | null = null
+  let triggerEngine: GlassEngine | null = null
+  let triggerLost = false
   let host: HTMLElement | null = null
   let content: HTMLElement | null = null
   let holdEl: HTMLElement | null = null
@@ -309,6 +359,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
   /** The glass reads as light (dark text on it, a black hairline) or dark. */
   let lightTone = true
   let panelRadius = 24
+  let triggerPinned = false
 
   const isOpen = () => !!content && content.hasAttribute('data-open') && !content.hasAttribute('data-ending-style')
   // The closing popup leaves the moment the glass is back inside the trigger.
@@ -824,7 +875,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
   }
 
   /** `card`: 0 draws the control's glass (the surface melted into it wears its own), 1 the surface alone. */
-  const lensFor = (box: Box, s: NonNullable<ReturnType<typeof shape>>, page: Page, repaint: () => void, card = 0): Omit<GlassLens, 'left' | 'top'> => {
+  const lensFor = (box: SnapBox, s: NonNullable<ReturnType<typeof shape>>, page: Page, repaint: () => void, card = 0): Omit<GlassLens, 'left' | 'top'> => {
     // A swollen control's bevel and shadow swell with it, on both canvases alike.
     const unit = (s.a.height * s.sc) / DESIGN_HEIGHT
     return {
@@ -868,13 +919,12 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
           const pageCtx = ensurePage(page)
           const region = { left: box.L, top: box.T, right: box.L + box.W, bottom: box.T + box.H }
           // Scrolling with the page, the glass keeps the same page behind it (as in GlassLayer): the
-          // picture it has is still right. Not when something in it moves by itself, or is pinned to
-          // the viewport (a sticky header) and touches the glass, now or when it was painted.
+          // picture it has is still right. Compare unrounded document coordinates so fractional
+          // high-DPR scrollY never breaks carried scroll.
           const rides =
             page.rigid &&
             page.size === `${target.width}:${target.height}` &&
-            Math.abs(box.L - page.left + scrollX - page.sx) < 0.05 &&
-            Math.abs(box.T - page.top + scrollY - page.sy) < 0.05 &&
+            doesPopupBoxRide(box.rawL, box.rawT, page.left, page.top, scrollX, scrollY, page.sx, page.sy) &&
             !page.pinned.some((el) => {
               const b = el.getBoundingClientRect()
               return b.width > 0 && b.height > 0 && b.right > region.left && b.left < region.right && b.bottom > region.top && b.top < region.bottom
@@ -895,8 +945,8 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
                 // (The page behind is looked at again, not the glass: no size or colour is re-read,
                 // and no new picture of the surroundings is taken for the mirror.)
                 page.stale = true
-                if (triggerView) triggerView.repaint = true
-                if (panelView) panelView.repaint = true
+                if (triggerView?.visible) triggerView.repaint = true
+                if (panelView?.visible) panelView.repaint = true
                 engine?.wake()
               },
             )
@@ -906,8 +956,10 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
             page.key = key
             page.at = now
             page.size = `${target.width}:${target.height}`
-            page.left = box.L
-            page.top = box.T
+            page.left = box.rawL
+            page.top = box.rawT
+            page.snapL = box.L
+            page.snapT = box.T
             page.sx = scrollX
             page.sy = scrollY
             if (page.canvas.width !== target.width || page.canvas.height !== target.height) {
@@ -930,10 +982,30 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
             })
             page.pinned = found.pinned
             page.rigid = !found.loose && !found.touched
+            const transitionLeft = tabTransitionRemainingMs()
+            if (transitionLeft > 0) {
+              clearTimeout(page.transitionTimer)
+              page.transitionTimer = window.setTimeout(() => {
+                page.transitionTimer = 0
+                if (!triggerView?.visible && !panelView?.visible) return
+                whenSettled(
+                  (timer) => (page.timer = timer),
+                  () => {
+                    page.stale = true
+                    if (triggerView?.visible) triggerView.repaint = true
+                    if (panelView?.visible) panelView.repaint = true
+                    engine?.wake()
+                  },
+                )
+              }, Math.max(24, Math.ceil(transitionLeft) + 24))
+            }
           }
+          const at = back.getTransform()
+          const ox = !again && rides ? Math.round((page.snapL - box.L + page.sx - scrollX) * at.a) : 0
+          const oy = !again && rides ? Math.round((page.snapT - box.T + page.sy - scrollY) * at.d) : 0
           back.save()
           back.setTransform(1, 0, 0, 1, 0, 0)
-          if (page.canvas && page.canvas.width > 0 && page.canvas.height > 0) back.drawImage(page.canvas, 0, 0)
+          if (page.canvas && page.canvas.width > 0 && page.canvas.height > 0) back.drawImage(page.canvas, ox, oy)
           back.restore()
           // The same picture of the page as last time: the engine keeps its texture, so an
           // opening uploads the page once and not on every frame.
@@ -973,6 +1045,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
 
   const readColours = () => {
     if (!host || !engine) return
+    triggerPinned = isHostInPinnedAncestor(host)
     const s = engine.resolveColor(surfaceColorOf(host.parentElement))
     surface = [s[0], s[1], s[2]]
     const darkRoot = document.documentElement.classList.contains('dark') || document.documentElement.dataset.theme === 'dark'
@@ -1034,12 +1107,39 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     }
     engine = getGlassEngine()
     if (!canvas || !el || !ctx || !engine) return () => {}
-    const e = engine
+    triggerEngine = engine
+    triggerLost = false
     host = el
     el.dataset.glassAnchor = ''
     if (tempo) el.dataset.glassTempo = tempo
     const page = newPage()
     const pages = [page]
+    const resetMorphState = () => {
+      open.x = open.v = 0
+      cross.x = cross.v = 0
+      calm.x = calm.v = 0
+      drop.x = drop.v = 0
+      bridge.x = bridge.v = 0
+      recoil.x = recoil.v = 0
+      for (const sp of shapeSprings) {
+        sp.x = 0
+        sp.v = 0
+      }
+      swPress.x = swPress.v = swX.x = swX.v = swY.x = swY.v = swScale.v = 0
+      swScale.x = 1
+      glow.x = glow.v = glowSpread.x = glowSpread.v = glowHold = glowLevel = 0
+      waited = lingered = settle = reveal = out = 0
+      lastPlace = placed = -1
+      rec = []
+      recT = 0
+      rewind = null
+      moving = joined = wasJoined = pushed = snapped = rebounding = landed = false
+      wasOpen = false
+      wasShut = true
+      ready = false
+      panelDrawn = false
+      release()
+    }
     const advance = (dt: number, still: boolean): boolean => {
       const goal = isOpen() ? 1 : 0
       const live = !!panelRect()
@@ -1283,11 +1383,15 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         // (And for a pull, which makes the control longer one way.)
         const longX = Math.ceil(Math.max(0, s.stretch.x - 1) * a.width * 0.5)
         const longY = Math.ceil(Math.max(0, s.stretch.y - 1) * a.height * 0.5)
-        const box = {
-          L: Math.floor(a.left - TRIGGER_PAD - longX),
-          T: Math.floor(a.top - TRIGGER_PAD - thrownUp - longY),
+        const rawL = a.left - TRIGGER_PAD - longX
+        const rawT = a.top - TRIGGER_PAD - thrownUp - longY
+        const box: SnapBox = {
+          L: Math.floor(rawL),
+          T: Math.floor(rawT),
           W: Math.ceil(a.width + 2 * (TRIGGER_PAD + longX)) + 1,
           H: Math.ceil(a.height * 1.8 + 2 * (TRIGGER_PAD + longY) + thrownUp) + 1,
+          rawL,
+          rawT,
         }
         // The control scales under a hover and a press, and stretches under a pull, and this canvas
         // with it: undo that here, around the control's centre, so it lies on the page exactly as
@@ -1322,6 +1426,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         el.dataset.glassReady = ''
       },
       lost: () => {
+        triggerLost = true
         ready = false
         delete el.dataset.glassReady
         view.grow = 1
@@ -1421,35 +1526,183 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     el.addEventListener('pointercancel', onUp)
     el.addEventListener('pointerenter', onEnter)
     el.addEventListener('pointerleave', onLeave)
-    const io = new IntersectionObserver(([entry]) => {
-      view.visible = entry.isIntersecting
-      if (!view.visible) {
-        releasePage(page)
-        e.release?.(view)
-        view.dirty = true
-      } else {
-        dirty()
+    let leaveTimer = 0
+    let scrollIdleTimer = 0
+    let scrollBurstBoxes: WeakMap<Element, boolean> | null = null
+    let lastInnerScrollAt = -Infinity
+    let pendingScrollStale = false
+    let pendingScrollDirty = false
+
+    const cancelLeaveRelease = () => {
+      if (leaveTimer) {
+        clearTimeout(leaveTimer)
+        leaveTimer = 0
       }
-    })
+    }
+    const cancelScrollIdle = () => {
+      if (scrollIdleTimer) {
+        clearTimeout(scrollIdleTimer)
+        scrollIdleTimer = 0
+      }
+      scrollBurstBoxes = null
+      pendingScrollStale = false
+      pendingScrollDirty = false
+    }
+    const scheduleScrollSettle = (markStale: boolean, markDirty = false) => {
+      if (markStale) pendingScrollStale = true
+      if (markDirty) pendingScrollDirty = true
+      clearTimeout(scrollIdleTimer)
+      scrollIdleTimer = window.setTimeout(() => {
+        scrollIdleTimer = 0
+        scrollBurstBoxes = null
+        const needStale = pendingScrollStale
+        const needDirty = pendingScrollDirty
+        pendingScrollStale = false
+        pendingScrollDirty = false
+        if (!triggerView?.visible && !panelView?.visible) return
+        const transitionLeft = tabTransitionRemainingMs()
+        if (transitionLeft > 0) {
+          scheduleScrollSettle(needStale, needDirty)
+          return
+        }
+        whenSettled(
+          (timer) => (page.timer = timer),
+          () => {
+            if (!triggerView?.visible && !panelView?.visible) return
+            if (needStale) {
+              for (const p of [...pages, panelPage]) if (p) p.stale = true
+            }
+            if (triggerView?.visible) {
+              if (needDirty || !ready) triggerView.dirty = true
+              else triggerView.repaint = true
+            }
+            if (panelView?.visible) {
+              if (needDirty) panelView.dirty = true
+              else panelView.repaint = true
+            }
+            triggerEngine?.wake()
+          },
+        )
+      }, SCROLL_IDLE_MS)
+    }
+
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        view.visible = entry.isIntersecting
+        if (!view.visible) {
+          cancelScrollIdle()
+          if (!leaveTimer) {
+            leaveTimer = window.setTimeout(() => {
+              leaveTimer = 0
+              if (!view.visible) {
+                releasePage(page)
+                triggerEngine?.release?.(view)
+                view.dirty = true
+              }
+            }, OFFSCREEN_RELEASE_MS)
+          }
+        } else {
+          const hadGrace = leaveTimer !== 0
+          cancelLeaveRelease()
+          const intact = ready && !!page.canvas && page.canvas.width > 0 && !page.stale
+          if (hadGrace && intact && !view.dirty) {
+            if (isGlassScrollingNow() && (triggerPinned || !page.rigid || page.pinned.length > 0)) {
+              scheduleScrollSettle(true)
+            }
+          } else if (isGlassScrollingNow() && !isOpen()) {
+            scheduleScrollSettle(true, !ready || view.dirty)
+          } else {
+            dirty()
+          }
+        }
+      },
+      { rootMargin: IO_ROOT_MARGIN },
+    )
     io.observe(el)
     const ro = new ResizeObserver(dirty)
     ro.observe(el)
-    // A scroll changes what lies behind, never the glass: colours and sizes are not read again.
-    // (When it is the page that scrolls, the glass and what is behind it go by together.)
+    const onMeasure = () => {
+      for (const p of [...pages, panelPage]) if (p) p.stale = true
+      dirty()
+    }
+    el.addEventListener('glass-measure', onMeasure)
+    // Window scroll carries rigid flowing triggers with 0 per-frame repaint/drawDom work.
+    // Sticky/fixed triggers and overlapping inner scroll containers defer recapture until scroll rests.
     const onScroll = (ev: Event) => {
+      noteGlassScroll()
       if (!triggerView?.visible && !panelView?.visible) return
-      if (!(ev.target instanceof Element)) for (const p of [...pages, panelPage]) if (p) p.scrolled = true
-      if (triggerView) triggerView.repaint = true
-      if (panelView) panelView.repaint = true
-      e.wake()
+      const box = ev.target instanceof Element ? ev.target : null
+      if (box) {
+        // Scrolling inside the popup's own list changes nothing behind the glass.
+        if (content && content.contains(box)) return
+        const now = performance.now()
+        if (now - lastInnerScrollAt > SCROLL_IDLE_MS) scrollBurstBoxes = null
+        lastInnerScrollAt = now
+        scrollBurstBoxes ??= new WeakMap()
+        let relevant = scrollBurstBoxes.get(box)
+        if (relevant === undefined) {
+          if (box.contains(el) || (content && box.contains(content))) {
+            relevant = true
+          } else {
+            const a = box.getBoundingClientRect()
+            const hits = (targetCanvas: HTMLCanvasElement | undefined) => {
+              if (!targetCanvas || !targetCanvas.width) return false
+              const b = targetCanvas.getBoundingClientRect()
+              return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
+            }
+            relevant = (!!triggerView?.visible && hits(triggerView.canvas)) || (!!panelView?.visible && isOpen() && hits(panelView.canvas))
+          }
+          scrollBurstBoxes.set(box, relevant)
+        }
+        if (!relevant) return
+        scheduleScrollSettle(true)
+        return
+      }
+      // Window / document scroll:
+      if (isOpen() && panelView?.visible) {
+        for (const p of [...pages, panelPage]) if (p) p.scrolled = true
+        scheduleScrollSettle(true)
+        return
+      }
+      const hasSnapshot = !!page.canvas && page.canvas.width > 0 && !page.stale
+      if (!triggerPinned && page.rigid && hasSnapshot && page.pinned.length === 0) {
+        // Rigidly carried with the document and no non-skipped pinned elements: backdrop moves
+        // identically with the trigger, so zero repaint/drawDom work is needed.
+        return
+      }
+      scheduleScrollSettle(true)
+    }
+    const onWindowBlur = () => {
+      waiting = null
+      if (!pressed && !hovered) return
+      pressed = hovered = false
+      dirty()
     }
     const onMemoryTrim = () => {
+      cancelLeaveRelease()
+      cancelScrollIdle()
       releasePage(page)
+      if (!view.visible) triggerEngine?.release?.(view)
       view.dirty = true
     }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        waiting = null
+        pressed = hovered = false
+        cancelLeaveRelease()
+        cancelScrollIdle()
+        releasePage(page)
+        triggerEngine?.release?.(view)
+        view.dirty = true
+      } else if (view.visible) {
+        dirty()
+      }
+    }
     addEventListener('scroll', onScroll, { passive: true, capture: true })
+    window.addEventListener('blur', onWindowBlur)
     window.addEventListener('prisme-memory-trim', onMemoryTrim)
-    e.add(view)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    triggerEngine.add(view)
     return () => {
       removeEventListener('keydown', onKey, { capture: true })
       removeEventListener('pointerdown', onPointer, { capture: true })
@@ -1461,19 +1714,27 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
       el.removeEventListener('pointercancel', onUp)
       el.removeEventListener('pointerenter', onEnter)
       el.removeEventListener('pointerleave', onLeave)
+      el.removeEventListener('glass-measure', onMeasure)
       for (const name of ['--glass-sway-y', '--glass-sway-sx', '--glass-sway-sy', '--glass-label', '--glass-label-blur', '--glass-lit']) el.style.removeProperty(name)
       delete el.dataset.glassAnchor
       delete el.dataset.glassMorphing
       setLabel('')
+      waiting = null
       pressed = hovered = false
-      e.remove(view)
+      cancelLeaveRelease()
+      cancelScrollIdle()
+      triggerEngine?.remove(view)
+      triggerEngine = null
+      triggerLost = false
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       canvas.width = 0
       canvas.height = 0
       io.disconnect()
       ro.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
+      window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       for (const p of pages) {
         releasePage(p)
         p.canvas = null
@@ -1481,6 +1742,8 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
       }
       delete el.dataset.glassReady
       delete el.dataset.glassTone
+      if (content) content.dataset.glassOff = ''
+      resetMorphState()
       triggerView = null
       host = null
     }
@@ -1500,12 +1763,22 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
         delete el.dataset.glassOff
       }
     }
-    delete el.dataset.glassOff
     const e = getGlassEngine()
-    if (!e) {
+    if (!e || !triggerView) {
       el.dataset.glassOff = ''
-      return () => {}
+      return () => {
+        delete el.dataset.glassOff
+      }
     }
+    // If the trigger's WebGL context was lost while closed, re-bind `triggerView` onto the newly
+    // created live engine so `triggerView.step` drives `advance()` and `release()` without split-brain.
+    if (triggerLost || triggerEngine !== e) {
+      triggerLost = false
+      triggerEngine = e
+      triggerView.dirty = true
+      e.add(triggerView)
+    }
+    delete el.dataset.glassOff
     engine = e
     content = el
     holdEl = hold
@@ -1529,11 +1802,20 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
           return null
         }
         const { a, c } = s
-        const L = Math.floor(Math.min(a.left, c.left) - PAD)
+        const rawL = Math.min(a.left, c.left) - PAD
         // A morphing surface is carried MORPH.drop px off its place on the way out: its canvas leaves room for that.
         const carried = morphs ? way * MORPH.drop : 0
-        const T = Math.floor(Math.min(a.top, c.top) - PAD - Math.max(carried, 0))
-        const box = { L, T, W: Math.ceil(Math.max(a.right, c.right) + PAD - L), H: Math.ceil(Math.max(a.bottom, c.bottom) + PAD_BOTTOM + Math.max(-carried, 0) - T) }
+        const rawT = Math.min(a.top, c.top) - PAD - Math.max(carried, 0)
+        const L = Math.floor(rawL)
+        const T = Math.floor(rawT)
+        const box: SnapBox = {
+          L,
+          T,
+          W: Math.ceil(Math.max(a.right, c.right) + PAD - L),
+          H: Math.ceil(Math.max(a.bottom, c.bottom) + PAD_BOTTOM + Math.max(-carried, 0) - T),
+          rawL,
+          rawT,
+        }
         // Everything but the trigger's box, which its own canvas draws beneath the label.
         const x0 = s.seam.left - L
         const y0 = s.seam.top - T
@@ -1629,27 +1911,60 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     mo.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ['data-open', 'data-closed', 'data-ending-style', 'data-side', 'style'] })
     const ro = new ResizeObserver(dirty)
     ro.observe(el)
-    const io = new IntersectionObserver(([entry]) => {
-      view.visible = entry.isIntersecting
-      if (!view.visible) {
+    let panelLeaveTimer = 0
+    const cancelPanelLeave = () => {
+      if (panelLeaveTimer) {
+        clearTimeout(panelLeaveTimer)
+        panelLeaveTimer = 0
+      }
+    }
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        view.visible = entry.isIntersecting
+        if (!view.visible) {
+          if (!panelLeaveTimer) {
+            panelLeaveTimer = window.setTimeout(() => {
+              panelLeaveTimer = 0
+              if (!view.visible) {
+                releasePage(page)
+                e.release?.(view)
+                view.dirty = true
+              }
+            }, OFFSCREEN_RELEASE_MS)
+          }
+        } else {
+          cancelPanelLeave()
+          dirty()
+        }
+      },
+      { rootMargin: IO_ROOT_MARGIN },
+    )
+    io.observe(el)
+    const onMemoryTrim = () => {
+      cancelPanelLeave()
+      releasePage(page)
+      if (!view.visible) e.release?.(view)
+      view.dirty = true
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        cancelPanelLeave()
         releasePage(page)
         e.release?.(view)
         view.dirty = true
-      } else {
+      } else if (view.visible) {
         dirty()
       }
-    })
-    io.observe(el)
-    const onMemoryTrim = () => {
-      releasePage(page)
-      view.dirty = true
     }
     window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     e.add(view)
     dirty()
     return () => {
+      cancelPanelLeave()
       e.remove(view)
       window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       el.removeEventListener('pointerdown', onPick)
       el.removeEventListener('keydown', onKey)
       ctx.clearRect(0, 0, canvas.width, canvas.height)

@@ -29,6 +29,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -62,15 +63,10 @@ class PrismeConcordBridge(
     private val webViewRef = AtomicReference(initialWebView)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lastDeliveredIpcGeneration = AtomicInteger(0)
+    private val delivery = WebPageDeliveryCoordinator()
     private val cachedVpnSettingsJson = AtomicReference<String?>(null)
     private val cachedProfilesJson = AtomicReference<String?>(null)
     private val cachedBypassPackagesJson = AtomicReference<String?>(null)
-    private val pendingDeepLinkJson = AtomicReference<String?>(null)
-    private val pendingOpenTab = AtomicReference<String?>(null)
-
-    @Volatile
-    private var inFlightIpcGeneration: Int = 0
 
     @Volatile
     private var destroyed = false
@@ -81,13 +77,181 @@ class PrismeConcordBridge(
     @Volatile
     var safeBottomDp: Int = 0
 
-    fun attachWebView(newWebView: WebView) {
-        webViewRef.set(newWebView)
-        lastDeliveredIpcGeneration.set(0)
-        mainHandler.post { inFlightIpcGeneration = 0 }
+    /**
+     * Epoch-guarded coordinator for page-reload safe IPC reconnect notifications and pending
+     * UI intents (Deep Links / QS Open Tab). Ensures pre-load queues are never consumed before
+     * JS acknowledgement, and callbacks from an older page epoch never corrupt a newly loaded page.
+     */
+    internal class WebPageDeliveryCoordinator {
+        private val webPageEpoch = AtomicLong(0L)
+        private val lastDeliveredIpcGeneration = AtomicInteger(0)
+        private val pendingDeepLinkJson = AtomicReference<String?>(null)
+        private val pendingOpenTab = AtomicReference<String?>(null)
+
+        @Volatile
+        private var webPageLoaded: Boolean = false
+
+        @Volatile
+        private var inFlightIpcEpoch: Long = 0L
+
+        @Volatile
+        private var inFlightIpcGeneration: Int = 0
+
+        @Volatile
+        private var inFlightDeepLinkEpoch: Long = 0L
+
+        @Volatile
+        private var inFlightDeepLinkPayload: String? = null
+
+        @Volatile
+        private var inFlightOpenTabEpoch: Long = 0L
+
+        @Volatile
+        private var inFlightOpenTabPayload: String? = null
+
+        fun currentEpoch(): Long = webPageEpoch.get()
+
+        fun isPageLoaded(): Boolean = webPageLoaded
+
+        fun lastDeliveredGeneration(): Int = lastDeliveredIpcGeneration.get()
+
+        fun wasInitialReadyObserved(): Boolean = lastDeliveredIpcGeneration.get() > 0
+
+        fun onPageStartedOrWebViewAttached(): Long {
+            webPageLoaded = false
+            val newEpoch = webPageEpoch.incrementAndGet()
+            lastDeliveredIpcGeneration.set(0)
+            return newEpoch
+        }
+
+        fun resetMainThreadInFlight(expectedEpoch: Long = webPageEpoch.get()) {
+            if (inFlightIpcEpoch != expectedEpoch) {
+                inFlightIpcEpoch = 0L
+                inFlightIpcGeneration = 0
+            }
+            if (inFlightDeepLinkEpoch != expectedEpoch) {
+                inFlightDeepLinkEpoch = 0L
+                inFlightDeepLinkPayload = null
+            }
+            if (inFlightOpenTabEpoch != expectedEpoch) {
+                inFlightOpenTabEpoch = 0L
+                inFlightOpenTabPayload = null
+            }
+        }
+
+        fun onPageFinished() {
+            webPageLoaded = true
+        }
+
+        fun recordObservedReadyGeneration(epoch: Long, generation: Int) {
+            if (generation > 0 && webPageEpoch.get() == epoch) {
+                lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, generation) }
+            }
+        }
+
+        fun shouldScheduleIpcReconnect(generation: Int): Boolean {
+            return generation <= 0 || generation > lastDeliveredIpcGeneration.get()
+        }
+
+        fun beginIpcReconnectOnMain(epoch: Long, generation: Int): Boolean {
+            if (webPageEpoch.get() != epoch) return false
+            if (generation > 0) {
+                if (generation <= lastDeliveredIpcGeneration.get()) return false
+                if (inFlightIpcEpoch == epoch && generation <= inFlightIpcGeneration) return false
+                inFlightIpcEpoch = epoch
+                inFlightIpcGeneration = generation
+            }
+            return true
+        }
+
+        fun completeIpcReconnectOnMain(epoch: Long, generation: Int, delivered: Boolean) {
+            if (inFlightIpcEpoch == epoch && inFlightIpcGeneration == generation) {
+                inFlightIpcEpoch = 0L
+                inFlightIpcGeneration = 0
+            }
+            if (delivered && generation > 0 && webPageEpoch.get() == epoch) {
+                lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, generation) }
+            }
+        }
+
+        fun queueDeepLink(payloadJson: String) {
+            pendingDeepLinkJson.set(payloadJson)
+        }
+
+        fun consumeDeepLink(): String? = pendingDeepLinkJson.getAndSet(null)
+
+        fun peekDeepLink(): String? = pendingDeepLinkJson.get()
+
+        fun beginDeepLinkPushOnMain(epoch: Long): String? {
+            if (!webPageLoaded || webPageEpoch.get() != epoch) return null
+            val payload = pendingDeepLinkJson.get() ?: return null
+            if (inFlightDeepLinkEpoch == epoch && inFlightDeepLinkPayload == payload) return null
+            inFlightDeepLinkEpoch = epoch
+            inFlightDeepLinkPayload = payload
+            return payload
+        }
+
+        fun completeDeepLinkPushOnMain(epoch: Long, payload: String, delivered: Boolean): Boolean {
+            if (inFlightDeepLinkEpoch == epoch && inFlightDeepLinkPayload == payload) {
+                inFlightDeepLinkEpoch = 0L
+                inFlightDeepLinkPayload = null
+            }
+            if (delivered && webPageEpoch.get() == epoch) {
+                pendingDeepLinkJson.compareAndSet(payload, null)
+            }
+            val remaining = pendingDeepLinkJson.get()
+            return webPageLoaded && webPageEpoch.get() == epoch && remaining != null && remaining != payload
+        }
+
+        fun queueOpenTab(tab: String) {
+            pendingOpenTab.set(tab)
+        }
+
+        fun consumeOpenTab(): String? = pendingOpenTab.getAndSet(null)
+
+        fun peekOpenTab(): String? = pendingOpenTab.get()
+
+        fun beginOpenTabPushOnMain(epoch: Long): String? {
+            if (!webPageLoaded || webPageEpoch.get() != epoch) return null
+            val tab = pendingOpenTab.get() ?: return null
+            if (inFlightOpenTabEpoch == epoch && inFlightOpenTabPayload == tab) return null
+            inFlightOpenTabEpoch = epoch
+            inFlightOpenTabPayload = tab
+            return tab
+        }
+
+        fun completeOpenTabPushOnMain(epoch: Long, tab: String, delivered: Boolean): Boolean {
+            if (inFlightOpenTabEpoch == epoch && inFlightOpenTabPayload == tab) {
+                inFlightOpenTabEpoch = 0L
+                inFlightOpenTabPayload = null
+            }
+            if (delivered && webPageEpoch.get() == epoch) {
+                pendingOpenTab.compareAndSet(tab, null)
+            }
+            val remaining = pendingOpenTab.get()
+            return webPageLoaded && webPageEpoch.get() == epoch && remaining != null && remaining != tab
+        }
     }
 
-    fun wasInitialReadyObserved(): Boolean = lastDeliveredIpcGeneration.get() > 0
+    private fun advanceWebPageEpochAndResetInFlight() {
+        val epoch = delivery.onPageStartedOrWebViewAttached()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            delivery.resetMainThreadInFlight(epoch)
+        } else {
+            mainHandler.post { delivery.resetMainThreadInFlight(epoch) }
+        }
+    }
+
+    fun attachWebView(newWebView: WebView) {
+        webViewRef.set(newWebView)
+        advanceWebPageEpochAndResetInFlight()
+    }
+
+    fun onWebPageFinished() {
+        delivery.onPageFinished()
+    }
+
+    fun wasInitialReadyObserved(): Boolean = delivery.wasInitialReadyObserved()
 
     fun onRpcMessageFromVpn(rawJson: String) {
         val quoted = quoteJsString(rawJson)
@@ -103,7 +267,8 @@ class PrismeConcordBridge(
 
     fun onIpcReconnected(generation: Int) {
         if (destroyed) return
-        if (generation > 0 && generation <= lastDeliveredIpcGeneration.get()) {
+        val epoch = delivery.currentEpoch()
+        if (!delivery.shouldScheduleIpcReconnect(generation)) {
             return
         }
         val payload = JSONObject()
@@ -116,25 +281,23 @@ class PrismeConcordBridge(
         val js = "(function(){if(typeof window.__prismeIpcReconnected==='function'){window.__prismeIpcReconnected($quoted);return true;}return false;})();"
         mainHandler.post {
             if (destroyed) return@post
-            if (generation > 0 && (generation <= lastDeliveredIpcGeneration.get() || generation <= inFlightIpcGeneration)) {
+            if (!delivery.beginIpcReconnectOnMain(epoch, generation)) {
                 return@post
-            }
-            if (generation > 0) {
-                inFlightIpcGeneration = generation
             }
             runCatching {
                 webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
-                    if (generation > 0 && inFlightIpcGeneration == generation) {
-                        inFlightIpcGeneration = 0
-                    }
-                    if (!destroyed && rawResult?.trim() == "true" && generation > 0) {
-                        lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, generation) }
-                    }
+                    delivery.completeIpcReconnectOnMain(
+                        epoch = epoch,
+                        generation = generation,
+                        delivered = !destroyed && rawResult?.trim() == "true",
+                    )
                 }
             }.onFailure {
-                if (generation > 0 && inFlightIpcGeneration == generation) {
-                    inFlightIpcGeneration = 0
-                }
+                delivery.completeIpcReconnectOnMain(
+                    epoch = epoch,
+                    generation = generation,
+                    delivered = false,
+                )
             }
         }
     }
@@ -144,12 +307,12 @@ class PrismeConcordBridge(
             .put("url", url)
             .put("name", name)
             .toString()
-        pendingDeepLinkJson.set(payload)
+        delivery.queueDeepLink(payload)
         tryPushPendingDeepLink()
     }
 
     fun deliverOrQueueOpenTab(tab: String) {
-        pendingOpenTab.set(tab)
+        delivery.queueOpenTab(tab)
         tryPushPendingOpenTab()
     }
 
@@ -163,48 +326,59 @@ class PrismeConcordBridge(
     }
 
     private fun tryPushPendingDeepLink() {
-        if (destroyed) return
+        if (destroyed || !delivery.isPageLoaded()) return
+        val epoch = delivery.currentEpoch()
         mainHandler.post {
             if (destroyed) return@post
-            val json = pendingDeepLinkJson.getAndSet(null) ?: return@post
+            val json = delivery.beginDeepLinkPushOnMain(epoch) ?: return@post
             val quoted = quoteJsString(json)
             val js = "(function(){if(typeof window.__prismeDeepLink==='function'){window.__prismeDeepLink($quoted);return true;}return false;})();"
             val dispatched = runCatching {
                 webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
-                    if (!destroyed && rawResult?.trim() != "true") {
-                        pendingDeepLinkJson.compareAndSet(null, json)
+                    val shouldRetry = delivery.completeDeepLinkPushOnMain(
+                        epoch = epoch,
+                        payload = json,
+                        delivered = !destroyed && rawResult?.trim() == "true",
+                    )
+                    if (!destroyed && shouldRetry) {
+                        tryPushPendingDeepLink()
                     }
                 }
             }.isSuccess
             if (!dispatched) {
-                pendingDeepLinkJson.compareAndSet(null, json)
+                delivery.completeDeepLinkPushOnMain(epoch = epoch, payload = json, delivered = false)
             }
         }
     }
 
     private fun tryPushPendingOpenTab() {
-        if (destroyed) return
+        if (destroyed || !delivery.isPageLoaded()) return
+        val epoch = delivery.currentEpoch()
         mainHandler.post {
             if (destroyed) return@post
-            val tab = pendingOpenTab.getAndSet(null) ?: return@post
+            val tab = delivery.beginOpenTabPushOnMain(epoch) ?: return@post
             val quoted = quoteJsString(tab)
             val js = "(function(){if(typeof window.__prismeOpenTab==='function'){window.__prismeOpenTab($quoted);return true;}return false;})();"
             val dispatched = runCatching {
                 webViewRef.get().evaluateJavascript(js) { rawResult: String? ->
-                    if (!destroyed && rawResult?.trim() != "true") {
-                        pendingOpenTab.compareAndSet(null, tab)
+                    val shouldRetry = delivery.completeOpenTabPushOnMain(
+                        epoch = epoch,
+                        tab = tab,
+                        delivered = !destroyed && rawResult?.trim() == "true",
+                    )
+                    if (!destroyed && shouldRetry) {
+                        tryPushPendingOpenTab()
                     }
                 }
             }.isSuccess
             if (!dispatched) {
-                pendingOpenTab.compareAndSet(null, tab)
+                delivery.completeOpenTabPushOnMain(epoch = epoch, tab = tab, delivered = false)
             }
         }
     }
 
     fun resetWebRpcSession() {
-        lastDeliveredIpcGeneration.set(0)
-        mainHandler.post { inFlightIpcGeneration = 0 }
+        advanceWebPageEpochAndResetInFlight()
         ipcClient.sendRpcReset()
     }
 
@@ -266,6 +440,7 @@ class PrismeConcordBridge(
 
     @JavascriptInterface
     fun getBridgeInfo(): String {
+        val epoch = delivery.currentEpoch()
         val status = runCatching {
             ipcClient.callCtlSync("getStatus", timeoutMs = 4_000L, connectTimeoutMs = 1_500L)
         }.getOrNull()
@@ -279,7 +454,7 @@ class PrismeConcordBridge(
             ?: vpn.optNullableString("activeProfileId")
         val gen = if (rpcReady) ipcClient.lastReadyGeneration else 0
         if (rpcReady && gen > 0) {
-            lastDeliveredIpcGeneration.updateAndGet { cur -> maxOf(cur, gen) }
+            delivery.recordObservedReadyGeneration(epoch, gen)
         }
 
         return JSONObject()
@@ -299,12 +474,12 @@ class PrismeConcordBridge(
 
     @JavascriptInterface
     fun consumePendingDeepLink(): String {
-        return pendingDeepLinkJson.getAndSet(null) ?: ""
+        return delivery.consumeDeepLink() ?: ""
     }
 
     @JavascriptInterface
     fun consumePendingOpenTab(): String {
-        return pendingOpenTab.getAndSet(null) ?: ""
+        return delivery.consumeOpenTab() ?: ""
     }
 
     /**
@@ -458,6 +633,7 @@ class PrismeConcordBridge(
                 cachedProfilesJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                cachedProfilesJson.set(null)
                 completeAsyncCallback(
                     reqId,
                     false,
@@ -481,6 +657,7 @@ class PrismeConcordBridge(
                 .put("profile", res.optJSONObject("profile"))
                 .toString()
         } catch (t: Throwable) {
+            cachedProfilesJson.set(null)
             JSONObject()
                 .put("ok", false)
                 .put("error", t.message ?: "Failed to save YAML profile")
@@ -507,6 +684,7 @@ class PrismeConcordBridge(
                 .put("profile", res.optJSONObject("profile"))
                 .toString()
         } catch (t: Throwable) {
+            cachedProfilesJson.set(null)
             JSONObject()
                 .put("ok", false)
                 .put("error", t.message ?: "Failed to select profile")
@@ -522,6 +700,7 @@ class PrismeConcordBridge(
                 cachedProfilesJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                cachedProfilesJson.set(null)
                 completeAsyncCallback(
                     reqId,
                     false,
@@ -541,6 +720,7 @@ class PrismeConcordBridge(
             }
             JSONObject().put("ok", removed).toString()
         } catch (t: Throwable) {
+            cachedProfilesJson.set(null)
             JSONObject()
                 .put("ok", false)
                 .put("error", t.message ?: "Failed to delete profile")
@@ -622,16 +802,21 @@ class PrismeConcordBridge(
         }
     }
 
+    private fun parseBypassPackagesJson(json: String): JSONArray {
+        val arr = JSONArray(json)
+        val cleaned = JSONArray()
+        for (i in 0 until arr.length()) {
+            if (arr.isNull(i)) continue
+            val pkg = arr.optString(i).trim()
+            if (pkg.isNotEmpty()) cleaned.put(pkg)
+        }
+        return cleaned
+    }
+
     @JavascriptInterface
     fun setBypassPackages(json: String): String {
         return try {
-            val arr = JSONArray(json)
-            val cleaned = JSONArray()
-            for (i in 0 until arr.length()) {
-                if (arr.isNull(i)) continue
-                val pkg = arr.optString(i).trim()
-                if (pkg.isNotEmpty()) cleaned.put(pkg)
-            }
+            val cleaned = parseBypassPackagesJson(json)
             val res = ipcClient.callCtlSync(
                 "setBypassPackages",
                 JSONObject().put("packages", cleaned),
@@ -639,13 +824,43 @@ class PrismeConcordBridge(
             )
             if (res.optBoolean("ok", false)) {
                 cachedBypassPackagesJson.set(cleaned.toString())
+            } else {
+                cachedBypassPackagesJson.set(null)
             }
             res.toString()
         } catch (t: Throwable) {
+            cachedBypassPackagesJson.set(null)
             JSONObject()
                 .put("ok", false)
                 .put("error", t.message ?: "Invalid bypass package list")
                 .toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun setBypassPackagesAsync(reqId: String, packagesJson: String) {
+        bridgeScope.launch {
+            try {
+                val cleaned = parseBypassPackagesJson(packagesJson)
+                val res = ipcClient.callCtl(
+                    "setBypassPackages",
+                    JSONObject().put("packages", cleaned),
+                    timeoutMs = 6_000L,
+                )
+                if (res.optBoolean("ok", false)) {
+                    cachedBypassPackagesJson.set(cleaned.toString())
+                } else {
+                    cachedBypassPackagesJson.set(null)
+                }
+                completeAsyncCallback(reqId, true, res)
+            } catch (t: Throwable) {
+                cachedBypassPackagesJson.set(null)
+                completeAsyncCallback(
+                    reqId,
+                    false,
+                    JSONObject().put("error", t.message ?: "Invalid bypass package list"),
+                )
+            }
         }
     }
 
@@ -681,6 +896,7 @@ class PrismeConcordBridge(
             cachedVpnSettingsJson.set(updated?.toString())
             res.toString()
         } catch (t: Throwable) {
+            cachedVpnSettingsJson.set(null)
             JSONObject()
                 .put("ok", false)
                 .put("error", t.message ?: "Failed to update VPN settings")
@@ -702,6 +918,7 @@ class PrismeConcordBridge(
                 cachedVpnSettingsJson.set(updated?.toString())
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(
                     reqId,
                     false,
@@ -1046,6 +1263,7 @@ class PrismeConcordBridge(
                 cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(
                     reqId,
                     false,
@@ -1067,6 +1285,7 @@ class PrismeConcordBridge(
                 cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(reqId, true, res)
             } catch (t: Throwable) {
+                cachedVpnSettingsJson.set(null)
                 completeAsyncCallback(
                     reqId,
                     false,

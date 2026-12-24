@@ -613,6 +613,23 @@ export class ConcordRpcClient {
   private pendingReconnectBeforeListener = false
   private helloPromise: Promise<void> | null = null
   private initializedWindowHooks = false
+  private cancelledOpenReqIds = new Map<string, number>()
+
+  private markCancelledOpenReq(idKey: string) {
+    const existing = this.cancelledOpenReqIds.get(idKey)
+    if (existing !== undefined) window.clearTimeout(existing)
+    const ttlTimer = window.setTimeout(() => {
+      this.cancelledOpenReqIds.delete(idKey)
+    }, 30_000)
+    this.cancelledOpenReqIds.set(idKey, ttlTimer)
+  }
+
+  private clearCancelledOpenReqIds() {
+    for (const timer of this.cancelledOpenReqIds.values()) {
+      window.clearTimeout(timer)
+    }
+    this.cancelledOpenReqIds.clear()
+  }
 
   constructor() {
     this.installWindowHooks()
@@ -643,7 +660,22 @@ export class ConcordRpcClient {
         if (msg.id !== undefined && msg.id !== null) {
           const idKey = String(msg.id)
           const pending = this.pendingRpc.get(idKey)
-          if (!pending) return
+          if (!pending) {
+            const cancelledTimer = this.cancelledOpenReqIds.get(idKey)
+            if (cancelledTimer !== undefined) {
+              window.clearTimeout(cancelledTimer)
+              this.cancelledOpenReqIds.delete(idKey)
+              const resObj = msg.result as { sub?: unknown } | undefined
+              if (resObj && typeof resObj.sub === 'number') {
+                this.sendRawFrame({
+                  jsonrpc: '2.0',
+                  method: '$/cancel',
+                  params: { id: msg.id },
+                })
+              }
+            }
+            return
+          }
           this.pendingRpc.delete(idKey)
           window.clearTimeout(pending.timer)
           if (msg.error && typeof msg.error === 'object') {
@@ -803,6 +835,7 @@ export class ConcordRpcClient {
   private handleIpcReconnect(): void {
     this.helloPromise = null
     this.streamsBySub.clear()
+    this.clearCancelledOpenReqIds()
 
     // Drain all in-flight RPCs tied to the previous WebRpcSession so callers never hang 20s-120s.
     const stalePending = Array.from(this.pendingRpc.values())
@@ -1135,21 +1168,25 @@ export class ConcordRpcClient {
       }, delayMs)
     }
 
-    const clearPendingOpen = () => {
+    const clearPendingOpen = (trackCancel = true) => {
       if (!currentPendingKey) return
-      const pending = this.pendingRpc.get(currentPendingKey)
+      const key = currentPendingKey
+      currentPendingKey = null
+      const pending = this.pendingRpc.get(key)
       if (pending) {
-        this.pendingRpc.delete(currentPendingKey)
+        this.pendingRpc.delete(key)
         window.clearTimeout(pending.timer)
       }
-      currentPendingKey = null
+      if (trackCancel) {
+        this.markCancelledOpenReq(key)
+      }
     }
 
     const failNonRestarting = (err: Error, sendCancel = true) => {
       if (closed) return
       closed = true
       clearRetryTimer()
-      clearPendingOpen()
+      clearPendingOpen(sendCancel)
       this.activeStreamRestarters.delete(restart)
       if (currentSub) {
         const prev = currentSub
@@ -1167,7 +1204,7 @@ export class ConcordRpcClient {
     const start = () => {
       if (closed) return
       clearRetryTimer()
-      clearPendingOpen()
+      clearPendingOpen(true)
       const reqId = this.nextRpcId++
       const idKey = String(reqId)
       const stream: StreamSub = {
@@ -1194,6 +1231,7 @@ export class ConcordRpcClient {
           if (currentPendingKey === idKey) currentPendingKey = null
           if (!closed && stream.active && currentSub === stream) {
             stream.active = false
+            this.markCancelledOpenReq(idKey)
             this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: stream.reqId } })
             const err = new Error(`Stream open timeout: ${method}`)
             if (!autoRestart) {
@@ -1259,6 +1297,9 @@ export class ConcordRpcClient {
           stream.reqId = newId
           if (!closed && stream.active && currentSub === stream) {
             currentPendingKey = String(newId)
+          } else {
+            this.markCancelledOpenReq(String(newId))
+            this.sendRawFrame({ jsonrpc: '2.0', method: '$/cancel', params: { id: newId } })
           }
         },
       })
@@ -1290,7 +1331,7 @@ export class ConcordRpcClient {
     const restart = (sendCancel = false) => {
       if (closed) return
       clearRetryTimer()
-      clearPendingOpen()
+      clearPendingOpen(sendCancel)
       if (currentSub) {
         const prev = currentSub
         prev.active = false
@@ -1319,7 +1360,7 @@ export class ConcordRpcClient {
     return () => {
       closed = true
       clearRetryTimer()
-      clearPendingOpen()
+      clearPendingOpen(true)
       this.activeStreamRestarters.delete(restart)
       if (currentSub) {
         const prev = currentSub
@@ -1821,8 +1862,8 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.6.0',
-          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 18,
+          versionName: parsed.versionName || '0.6.1',
+          versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 19,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
           releasesUrl: parsed.releasesUrl || '',
@@ -1833,8 +1874,8 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.6.0',
-      versionCode: 18,
+      versionName: '0.6.1',
+      versionCode: 19,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
       releasesUrl: 'https://github.com/Prot0Type0/prisme-concord/releases',

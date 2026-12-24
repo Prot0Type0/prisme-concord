@@ -377,10 +377,15 @@ class PrismeVpnService : VpnService() {
                 stopJob?.cancel()
                 stopJob = null
                 startJob?.cancel()
+                val interruptedLiveApply = applyProfileJob?.isActive == true
                 applyProfileJob?.cancel()
                 applyProfileJob = null
                 startJob = serviceScope.launch {
-                    startTunnelInternal(forceRestart = false, tokens = tokens)
+                    startTunnelInternal(
+                        forceRestart = false,
+                        tokens = tokens,
+                        interruptedLiveApply = interruptedLiveApply,
+                    )
                 }
             }
         }
@@ -481,13 +486,27 @@ class PrismeVpnService : VpnService() {
         }
     }
 
-    private suspend fun startTunnelInternal(forceRestart: Boolean, tokens: StartTokens) {
+    private suspend fun startTunnelInternal(
+        forceRestart: Boolean,
+        tokens: StartTokens,
+        interruptedLiveApply: Boolean = false,
+    ) {
         lifecycleMutex.withLock {
             if (!fsm.canProceedWithStart(tokens)) {
                 return
             }
+            val app = applicationContext as PrismeApp
+            val profileStore = app.profileStore
+            val activePair = profileStore.getActiveProfile()
             val current = _stateFlow.value
-            if (current.state == VpnState.CONNECTED && !forceRestart) {
+            if (shouldReuseConnectedTunnel(
+                    currentState = current.state,
+                    forceRestart = forceRestart,
+                    runningProfileId = current.activeProfileId,
+                    desiredProfileId = activePair?.first?.id,
+                    interruptedLiveApply = interruptedLiveApply,
+                )
+            ) {
                 val label = staticConnectedText(current.activeProfileName)
                 promoteToForeground(label)
                 return
@@ -504,9 +523,6 @@ class PrismeVpnService : VpnService() {
                 }
             }
 
-            val app = applicationContext as PrismeApp
-            val profileStore = app.profileStore
-            val activePair = profileStore.getActiveProfile()
             updateState { cur ->
                 cur.copy(
                     state = VpnState.STARTING,
@@ -529,6 +545,10 @@ class PrismeVpnService : VpnService() {
                     throw initResult.exceptionOrNull()
                         ?: IllegalStateException("Concord core failed to initialize")
                 }
+
+                // Sync activeTunDnsIp before seeding DNS / registering NetworkCallback so custom
+                // tunDns values are excluded from initial system DNS updates immediately.
+                activeTunDnsIp = app.vpnSettingsStore.getSettings().tunDns
 
                 // Register underlying non-VPN NetworkCallback and seed system DNS BEFORE
                 // config.apply so any rule-provider or fallback downloads can resolve hostnames.
@@ -636,9 +656,6 @@ class PrismeVpnService : VpnService() {
                 if (!fsm.canProceedWithStart(tokens)) {
                     throw CancellationException("VPN start superseded right after tun.start")
                 }
-
-                // Reset memory pressure on clean tunnel start so prior background trim never sticks.
-                VpnIpcServer.applyMemoryPressure(level = 0, release = false)
 
                 // Serialize the final CONNECTED state transition and promoteToForeground on Main
                 // with onStartCommand / onRevoke / onDestroy so a stopped or destroyed Service can
@@ -919,6 +936,12 @@ class PrismeVpnService : VpnService() {
                 )
             }
             PrismeTileService.requestSync(applicationContext)
+            VpnIpcServer.onVpnStopped(
+                app = app,
+                prevState = prev.state,
+                prevActiveProfileId = prev.activeProfileId,
+                currentActiveProfileId = activeAfterStop?.id,
+            )
             stopServiceIfIdle(expectedStartId = tokens.startId, expectedOpSeq = tokens.opSeq)
         }
     }
@@ -1281,20 +1304,7 @@ class PrismeVpnService : VpnService() {
      * link-local/loopback/unspecified addresses.
      */
     private fun formatSystemDnsSocketAddresses(linkProperties: LinkProperties?): List<String>? {
-        val servers = linkProperties?.dnsServers ?: return null
-        val out = ArrayList<String>(servers.size)
-        val selfDns = activeTunDnsIp
-        for (addr in servers) {
-            if (addr.isLinkLocalAddress || addr.isLoopbackAddress || addr.isAnyLocalAddress) continue
-            val raw = addr.hostAddress ?: continue
-            val clean = raw.substringBefore('%')
-            if (clean.isEmpty() || clean == selfDns || clean == DEFAULT_TUN_DNS_IP) continue
-            when (addr) {
-                is Inet4Address -> out.add("$clean:53")
-                is Inet6Address -> out.add("[$clean]:53")
-            }
-        }
-        return out.ifEmpty { null }
+        return formatSystemDnsSocketAddresses(linkProperties?.dnsServers, activeTunDnsIp)
     }
 
     internal fun onSpeedSettingChanged(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
@@ -1788,6 +1798,39 @@ class PrismeVpnService : VpnService() {
             "192.192.0.0" to 10, "193.0.0.0" to 8, "194.0.0.0" to 7, "196.0.0.0" to 6,
             "200.0.0.0" to 5, "208.0.0.0" to 4,
         )
+
+        internal fun shouldReuseConnectedTunnel(
+            currentState: VpnState,
+            forceRestart: Boolean,
+            runningProfileId: String?,
+            desiredProfileId: String?,
+            interruptedLiveApply: Boolean = false,
+        ): Boolean {
+            return currentState == VpnState.CONNECTED &&
+                !forceRestart &&
+                !interruptedLiveApply &&
+                desiredProfileId != null &&
+                runningProfileId == desiredProfileId
+        }
+
+        internal fun formatSystemDnsSocketAddresses(
+            servers: List<InetAddress>?,
+            selfTunDnsIp: String,
+        ): List<String>? {
+            if (servers == null) return null
+            val out = ArrayList<String>(servers.size)
+            for (addr in servers) {
+                if (addr.isLinkLocalAddress || addr.isLoopbackAddress || addr.isAnyLocalAddress) continue
+                val raw = addr.hostAddress ?: continue
+                val clean = raw.substringBefore('%')
+                if (clean.isEmpty() || clean == selfTunDnsIp || clean == DEFAULT_TUN_DNS_IP) continue
+                when (addr) {
+                    is Inet4Address -> out.add("$clean:53")
+                    is Inet6Address -> out.add("[$clean]:53")
+                }
+            }
+            return out.ifEmpty { null }
+        }
 
         private val _stateFlow = MutableStateFlow(VpnSnapshot())
         val stateFlow: StateFlow<VpnSnapshot> = _stateFlow.asStateFlow()

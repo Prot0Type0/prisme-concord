@@ -62,6 +62,7 @@ import {
   stepSpring,
   subscribeLiteMode,
   surfaceColorOf,
+  tabTransitionRemainingMs,
   onGlassTempo,
   tempoOf,
   type GlassTempo,
@@ -258,9 +259,30 @@ let movedAt = 0
  * is given the timer each time one is set, and 0 once `take` has run: clear it to call the
  * picture off. (GlassPopup's surfaces ask through it too: one queue for the page.)
  */
+export const IO_ROOT_MARGIN = '240px 0px'
+export const OFFSCREEN_RELEASE_MS = 2500
+export const SCROLL_IDLE_MS = 140
+
+let lastScrollEventAt = -Infinity
+export function noteGlassScroll() {
+  lastScrollEventAt = performance.now()
+}
+export function isGlassScrollingNow(windowMs = SCROLL_IDLE_MS): boolean {
+  return performance.now() - lastScrollEventAt < windowMs
+}
+export function isHostInPinnedAncestor(el: Element | null): boolean {
+  let cur: Element | null = el
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const pos = getComputedStyle(cur).position
+    if (pos === 'fixed' || pos === 'sticky') return true
+    cur = cur.parentElement
+  }
+  return false
+}
+
 export function whenSettled(hold: (timer: number) => void, take: () => void) {
   const settle = () => {
-    const wait = Math.max(settleFrom, movedAt + SETTLE.after) - performance.now()
+    const wait = Math.max(settleFrom, movedAt + SETTLE.after, lastScrollEventAt + SCROLL_IDLE_MS) - performance.now()
     if (wait > 0) return hold(window.setTimeout(settle, wait))
     settleFrom = performance.now() + SETTLE.apart
     hold(0)
@@ -605,6 +627,7 @@ export function GlassLayer({
     let pressed = false
     let hovered = false
     let ready = false
+    let hostPinned = false
     const page = {
       canvas: null as HTMLCanvasElement | null,
       ctx: null as CanvasRenderingContext2D | null,
@@ -639,6 +662,7 @@ export function GlassLayer({
       /** A scroll asked for the frame being drawn: the page went by as one piece, nothing behind the glass changed. */
       scrolled: false,
       timer: 0,
+      transitionTimer: 0,
       /** The glass this one melted into when the picture was taken (COHESION): left out of it. */
       near: undefined as Element[] | undefined,
     }
@@ -655,6 +679,8 @@ export function GlassLayer({
     const releasePage = () => {
       clearTimeout(page.timer)
       page.timer = 0
+      clearTimeout(page.transitionTimer)
+      page.transitionTimer = 0
       if (page.canvas) {
         page.canvas.width = 0
         page.canvas.height = 0
@@ -662,6 +688,28 @@ export function GlassLayer({
       page.stale = true
       page.size = ''
       page.read = ''
+    }
+    const schedulePostTransitionRecapture = (delayMs: number) => {
+      clearTimeout(page.transitionTimer)
+      page.transitionTimer = window.setTimeout(() => {
+        page.transitionTimer = 0
+        if (!view.visible) return
+        const remain = tabTransitionRemainingMs()
+        if (remain > 1) {
+          schedulePostTransitionRecapture(remain)
+          return
+        }
+        whenSettled(
+          (timer) => (page.timer = timer),
+          () => {
+            if (!view.visible) return
+            page.stale = true
+            if (!ready) view.dirty = true
+            else view.repaint = true
+            engine.wake()
+          },
+        )
+      }, Math.max(24, Math.ceil(delayMs) + 24))
     }
     const press: Spring = { x: 0, v: 0 }
     const growX: Spring = { x: 0, v: 0 }
@@ -825,6 +873,7 @@ export function GlassLayer({
           const s = engine.resolveColor(surfaceColorOf(host.parentElement))
           surface = [s[0], s[1], s[2]]
           if (clear) {
+            hostPinned = isHostInPinnedAncestor(host)
             const o = tuneRef.current.optics
             const luminance = 0.2126 * surface[0] + 0.7152 * surface[1] + 0.0722 * surface[2]
             // Yours first; on a dark page, the dark glass's own colour before plain black.
@@ -1086,7 +1135,7 @@ export function GlassLayer({
                     scrollX === page.sx && scrollY === page.sy
                       ? touching.every((el) => page.painted.includes(el))
                       : page.rigid && !touching.length && !page.pins.some((b) => b.right > dx - padX && b.left < dx + w + padX && b.bottom > dy - padTop && b.top < dy + h + padBottom)
-                  const rides = !live && still && page.size === `${target.width}:${target.height}` && Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05
+                  const rides = !live && still && page.size === `${target.width}:${target.height}` && Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5
                   // A picture taken with room to spare (`slack`) still holds the page behind glass that
                   // has moved or grown since, as long as all the glass reads lies inside it: the same
                   // picture is read from where the glass now is. Under the same terms as a scroll.
@@ -1176,6 +1225,8 @@ export function GlassLayer({
                       page.painted.push(el)
                       page.pins.push({ left: b.left - lx, top: b.top - ly, right: b.right - lx, bottom: b.bottom - ly })
                     }
+                    const transitionLeft = tabTransitionRemainingMs()
+                    if (transitionLeft > 0) schedulePostTransitionRecapture(transitionLeft)
                   }
                   back.save()
                   back.setTransform(1, 0, 0, 1, 0, 0)
@@ -1295,86 +1346,203 @@ export function GlassLayer({
     target.addEventListener('pointercancel', onUp)
     target.addEventListener('pointerenter', onEnter)
     target.addEventListener('pointerleave', onLeave)
-    const io = new IntersectionObserver(([entry]) => {
-      const nextVisible = entry.isIntersecting
-      view.visible = nextVisible
-      if (!nextVisible) {
-        releasePage()
-        engine.release?.(view)
-        view.dirty = true
-        if (view.button) engine.wake()
-      } else {
-        dirty()
+    let leaveTimer = 0
+    let scrollIdleTimer = 0
+    let scrollBurstBoxes: WeakMap<Element, boolean> | null = null
+    let lastInnerScrollAt = -Infinity
+    let pendingScrollStale = false
+    let pendingScrollDirty = false
+
+    const cancelLeaveRelease = () => {
+      if (leaveTimer) {
+        clearTimeout(leaveTimer)
+        leaveTimer = 0
       }
-    })
+    }
+    const cancelScrollIdle = () => {
+      if (scrollIdleTimer) {
+        clearTimeout(scrollIdleTimer)
+        scrollIdleTimer = 0
+      }
+      scrollBurstBoxes = null
+      pendingScrollStale = false
+      pendingScrollDirty = false
+    }
+    const scheduleScrollSettle = (markStale: boolean, markDirty = false) => {
+      if (markStale) pendingScrollStale = true
+      if (markDirty) pendingScrollDirty = true
+      clearTimeout(scrollIdleTimer)
+      scrollIdleTimer = window.setTimeout(() => {
+        scrollIdleTimer = 0
+        scrollBurstBoxes = null
+        const needStale = pendingScrollStale
+        const needDirty = pendingScrollDirty
+        pendingScrollStale = false
+        pendingScrollDirty = false
+        if (!view.visible) return
+        const transitionLeft = tabTransitionRemainingMs()
+        if (transitionLeft > 0) {
+          schedulePostTransitionRecapture(transitionLeft)
+          return
+        }
+        whenSettled(
+          (timer) => (page.timer = timer),
+          () => {
+            if (!view.visible) return
+            if (needStale) page.stale = true
+            if (needDirty || !ready) view.dirty = true
+            else view.repaint = true
+            engine.wake()
+          },
+        )
+      }, SCROLL_IDLE_MS)
+    }
+
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        const nextVisible = entry.isIntersecting
+        view.visible = nextVisible
+        if (!nextVisible) {
+          cancelScrollIdle()
+          if (!leaveTimer) {
+            leaveTimer = window.setTimeout(() => {
+              leaveTimer = 0
+              if (!view.visible) {
+                releasePage()
+                engine.release?.(view)
+                view.dirty = true
+                if (view.button) engine.wake()
+              }
+            }, OFFSCREEN_RELEASE_MS)
+          }
+        } else {
+          const hadGrace = leaveTimer !== 0
+          cancelLeaveRelease()
+          const intact = ready && (!clear || (!!page.canvas && page.canvas.width > 0 && !page.stale))
+          if (hadGrace && intact && !view.dirty) {
+            // Re-entered within the grace window with textures still intact: zero mid-scroll rebuild.
+            if (clear && !live && isGlassScrollingNow() && (hostPinned || !page.rigid || page.pinned.length > 0)) {
+              scheduleScrollSettle(true)
+            }
+          } else if (clear && !live && isGlassScrollingNow()) {
+            // Newly entering clear glass during an active fast scroll: defer drawDom + texStorage2D
+            // until scroll rests while the host keeps its seamless CSS glass fallback.
+            scheduleScrollSettle(true, !ready || view.dirty)
+          } else {
+            dirty()
+          }
+        }
+      },
+      { rootMargin: IO_ROOT_MARGIN },
+    )
     io.observe(host)
     const ro = new ResizeObserver(dirty)
     ro.observe(host)
-    // The host's owner resized it by hand and says so (see the top of this file).
-    host.addEventListener('glass-measure', dirty)
+    const onMeasure = () => {
+      page.stale = true
+      dirty()
+    }
+    // The host's owner resized it by hand or changed backdrop wallpaper (e.g. OpticalBackdrop).
+    host.addEventListener('glass-measure', onMeasure)
     // Content changes (label, selected state) re-check the droplet and colours.
-    const mo = new MutationObserver(dirty)
+    const mo = new MutationObserver(() => {
+      if (isDisabled() && (pressed || hovered)) {
+        pressed = false
+        hovered = false
+      }
+      dirty()
+    })
     mo.observe(host, {
       childList: true,
       attributes: true,
       attributeFilter: ['class', 'disabled', 'aria-pressed', 'aria-checked', 'aria-selected', 'aria-expanded', 'data-state'],
     })
-    // A scroll never changes the glass: sizes and colours are not read again. When it is the page
-    // that scrolls, the glass and what lies behind it go by together (`scrolled`). A box that
-    // scrolls with the glass inside it is another matter: the glass has moved in the window and
-    // the page around that box has not, so the picture is taken again (one with room to spare,
-    // read from where the glass now is, would show the page sliding the wrong way). A box that
-    // scrolls under the glass is read as the page behind still glass is, and one that scrolls
-    // elsewhere on the page is nothing to the glass: it draws nothing. (What the rim mirrors of a
-    // box that scrolls beside it is the engine's to take again: see `around` on GlassView.)
-    let scrollDeferTimer = 0
+    // Window scroll carries rigid flowing clear glass with 0 per-frame repaint/cohere/drawDom work.
+    // Sticky/fixed clear glass and inner-scroll overlapping glass also defer expensive drawDom +
+    // blurBackdrop recaptures until scrolling rests, preventing 120Hz main-thread stalls.
     const onScroll = (e: Event) => {
+      noteGlassScroll()
       if (!view.visible) return
       const box = e.target instanceof Element ? e.target : null
-      if (!box) page.scrolled = true
-      else if (box.contains(host)) page.stale = true
-      else {
-        const a = box.getBoundingClientRect()
-        const b = canvas.getBoundingClientRect()
-        if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return
-      }
-      const transitionUntil = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil ?? 0
-      const nowMs = transitionUntil > 1e11 ? Date.now() : performance.now()
-      if (nowMs < transitionUntil) {
-        if (!scrollDeferTimer) {
-          const runDeferredScroll = () => {
-            scrollDeferTimer = 0
-            if (!view.visible) return
-            const until = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil ?? 0
-            const cur = until > 1e11 ? Date.now() : performance.now()
-            if (cur < until) {
-              scrollDeferTimer = window.setTimeout(runDeferredScroll, Math.max(16, Math.ceil(until - cur) + 16))
-              return
-            }
-            page.stale = true
-            view.repaint = true
-            engine.wake()
-          }
-          scrollDeferTimer = window.setTimeout(runDeferredScroll, Math.max(16, Math.ceil(transitionUntil - nowMs) + 16))
+      if (live) {
+        if (!box) page.scrolled = true
+        else if (box.contains(host)) page.stale = true
+        else {
+          const a = box.getBoundingClientRect()
+          const b = canvas.getBoundingClientRect()
+          if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return
         }
+        view.repaint = true
+        engine.wake()
         return
       }
-      view.repaint = true
-      engine.wake()
+      if (!box) {
+        const hasSnapshot = !!page.canvas && page.canvas.width > 0 && !page.stale
+        if (!hostPinned && page.rigid && hasSnapshot && page.pinned.length === 0) {
+          // Rigidly carried with the document and no non-skipped pinned elements: backdrop moves
+          // identically with the host, so zero repaint/cohere/drawDom work is needed.
+          return
+        }
+        // Sticky/fixed or touching pinned elements: avoid 120Hz drawDom + blurBackdrop; refresh once idle.
+        scheduleScrollSettle(true)
+        return
+      }
+      const now = performance.now()
+      if (now - lastInnerScrollAt > SCROLL_IDLE_MS) scrollBurstBoxes = null
+      lastInnerScrollAt = now
+      scrollBurstBoxes ??= new WeakMap()
+      let relevant = scrollBurstBoxes.get(box)
+      if (relevant === undefined) {
+        if (box.contains(host)) {
+          relevant = true
+        } else {
+          const a = box.getBoundingClientRect()
+          const b = canvas.getBoundingClientRect()
+          relevant = a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
+        }
+        scrollBurstBoxes.set(box, relevant)
+      }
+      if (!relevant) return
+      scheduleScrollSettle(true)
     }
     const onMemoryTrim = () => {
+      cancelLeaveRelease()
+      cancelScrollIdle()
       releasePage()
+      if (!view.visible) engine.release?.(view)
       view.dirty = true
     }
+    const onWindowBlur = () => {
+      if (!pressed && !hovered) return
+      pressed = false
+      hovered = false
+      engine.wake()
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        pressed = false
+        hovered = false
+        cancelLeaveRelease()
+        cancelScrollIdle()
+        releasePage()
+        engine.release?.(view)
+        view.dirty = true
+      } else if (view.visible) {
+        dirty()
+      }
+    }
+    window.addEventListener('blur', onWindowBlur)
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     if (clear) {
       addEventListener('scroll', onScroll, { passive: true, capture: true })
-      window.addEventListener('prisme-memory-trim', onMemoryTrim)
     }
     engine.add(view)
 
     return () => {
       engine.remove(view)
-      clearTimeout(scrollDeferTimer)
+      cancelLeaveRelease()
+      cancelScrollIdle()
       releasePage()
       page.canvas = null
       page.ctx = null
@@ -1383,10 +1551,12 @@ export function GlassLayer({
       canvas.height = 0
       io.disconnect()
       ro.disconnect()
-      host.removeEventListener('glass-measure', dirty)
+      host.removeEventListener('glass-measure', onMeasure)
       mo.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
+      window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       target.removeEventListener('pointerdown', onDown)
       target.removeEventListener('pointerup', onUp)
       target.removeEventListener('pointercancel', onUp)

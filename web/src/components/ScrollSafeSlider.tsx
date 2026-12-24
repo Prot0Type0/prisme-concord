@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Minus, Plus } from 'lucide-react'
 import { useOptionalI18n } from '@/lib/i18n'
 
@@ -77,12 +77,43 @@ export function ScrollSafeSlider({
   } | null>(null)
   const [dragging, setDragging] = useState(false)
 
+  const globalEndRef = useRef<((e: PointerEvent) => void) | null>(null)
+
+  const clearDrag = useCallback(() => {
+    const onGlobalEnd = globalEndRef.current
+    if (onGlobalEnd && typeof window !== 'undefined') {
+      window.removeEventListener('pointerup', onGlobalEnd, true)
+      window.removeEventListener('pointercancel', onGlobalEnd, true)
+      globalEndRef.current = null
+    }
+    if (dragRef.current !== null) {
+      dragRef.current = null
+    }
+    setDragging(false)
+  }, [])
+
   useEffect(() => {
     if (disabled && dragRef.current) {
-      dragRef.current = null
-      setDragging(false)
+      clearDrag()
     }
-  }, [disabled])
+  }, [disabled, clearDrag])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const onBlur = () => {
+      if (dragRef.current !== null) clearDrag()
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden && dragRef.current !== null) clearDrag()
+    }
+    window.addEventListener('blur', onBlur)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      clearDrag()
+    }
+  }, [clearDrag])
 
   const span = Math.max(1e-6, max - min)
   const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100))
@@ -109,6 +140,16 @@ export function ScrollSafeSlider({
       startedOnThumb,
       lock: startedOnThumb ? 'horizontal' : 'pending',
     }
+    if (typeof window !== 'undefined') {
+      const pointerId = e.pointerId
+      const onGlobalEnd = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return
+        clearDrag()
+      }
+      globalEndRef.current = onGlobalEnd
+      window.addEventListener('pointerup', onGlobalEnd, { capture: true, passive: true })
+      window.addEventListener('pointercancel', onGlobalEnd, { capture: true, passive: true })
+    }
     if (startedOnThumb) {
       setDragging(true)
       try {
@@ -130,7 +171,10 @@ export function ScrollSafeSlider({
       endDrag(e)
       return
     }
-    if (st.lock === 'vertical') return
+    if (st.lock === 'vertical') {
+      clearDrag()
+      return
+    }
 
     const dx = e.clientX - st.startX
     const dy = e.clientY - st.startY
@@ -139,7 +183,7 @@ export function ScrollSafeSlider({
       const nextLock = evaluateScrollSafeGesture(dx, dy, false)
       st.lock = nextLock
       if (nextLock === 'vertical') {
-        setDragging(false)
+        clearDrag()
         return
       }
       if (nextLock === 'pending') return
@@ -169,8 +213,7 @@ export function ScrollSafeSlider({
   const endDrag = (e: React.PointerEvent<HTMLElement>) => {
     const st = dragRef.current
     if (!st || st.pointerId !== e.pointerId) return
-    dragRef.current = null
-    setDragging(false)
+    clearDrag()
     try {
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId)

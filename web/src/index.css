@@ -198,37 +198,22 @@ body {
 
 /* 3-Level Crystal & Liquid Glass Surfaces (placed in @layer prisme above Preflight @layer base and below @layer utilities) */
 @layer prisme {
-  /* L1: Translucent crystal editorial panels synced live to user opacity & blur sliders */
+  /* L1: Translucent crystal editorial panels synced live to user opacity & blur sliders.
+     Directional border + inset specular highlights render in a single Skia pass (0 mask-composite surface). */
   .bento-panel {
     position: relative;
     background: var(--crystal-body), var(--prisme-bg-panel);
     border: 1px solid var(--prisme-border);
+    border-top-color: color-mix(in srgb, var(--lg-rim-hi) 62%, var(--prisme-border));
+    border-left-color: color-mix(in srgb, var(--lg-rim-hi) 34%, var(--prisme-border));
     box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 62%, transparent),
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 76%, transparent),
+      inset 1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 38%, transparent),
       inset 0 -1px 0 var(--lg-rim-lo),
+      inset -1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 24%, transparent),
       var(--lg-e1);
     backdrop-filter: blur(var(--prisme-panel-blur, 10px)) var(--lg-vibrancy);
     contain: layout style;
-  }
-
-  .bento-panel::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    padding: 1px;
-    border-radius: inherit;
-    background: linear-gradient(
-      150deg,
-      var(--lg-rim-hi),
-      transparent 38%,
-      transparent 62%,
-      var(--lg-rim-hi) 100%
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
   }
 
   /* L2: Inset zero-blur tiles & subpanels with crisp top-edge crystal specular */
@@ -254,6 +239,7 @@ body {
     box-shadow:
       inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 58%, transparent),
       inset 0 -1px 0 color-mix(in srgb, var(--crystal-lo) 45%, transparent);
+    contain: layout style;
   }
 
   /* L3: Floating elevated crystal chrome (Sticky Header, Floating Capsule Dock, Side Rail, Sticky Control Bar) */
@@ -268,33 +254,22 @@ body {
     backdrop-filter: blur(20px) var(--lg-vibrancy);
   }
 
+  /* Combined specular + prism rim in one pseudo-element (halves offscreen mask passes on sticky/fixed chrome) */
   .prisme-chrome::before {
     content: '';
     position: absolute;
     inset: 0;
     padding: 1px;
     border-radius: inherit;
-    background: linear-gradient(
-      150deg,
-      var(--lg-rim-hi),
-      transparent 38%,
-      transparent 62%,
-      var(--lg-rim-hi) 100%
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
-  }
-
-  .prisme-chrome::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    padding: 1px;
-    border-radius: inherit;
-    background: var(--lg-prism-ring);
+    background:
+      linear-gradient(
+        150deg,
+        var(--lg-rim-hi),
+        transparent 38%,
+        transparent 62%,
+        var(--lg-rim-hi) 100%
+      ),
+      var(--lg-prism-ring);
     mask:
       linear-gradient(#000 0 0) content-box,
       linear-gradient(#000 0 0);
@@ -446,10 +421,12 @@ body {
     color: var(--prisme-accent-ink);
   }
 
-  /* 6-Layer Liquid Crystal Pill Button (0-WebGL, 0-blur, 0 VRAM) */
+  /* 6-Layer Liquid Crystal Pill Button (0-WebGL, 0-blur, 0-mask, 0 VRAM) */
   .crystal-glass-btn {
     position: relative;
     border: 1px solid var(--prisme-border-strong);
+    border-top-color: color-mix(in srgb, var(--lg-rim-hi) 72%, var(--prisme-border-strong));
+    border-left-color: color-mix(in srgb, var(--lg-rim-hi) 42%, var(--prisme-border-strong));
     background-color: var(--crystal-chip-rest);
     background-image:
       linear-gradient(
@@ -466,8 +443,10 @@ body {
         rgba(166, 124, 70, 0.05) 100%
       );
     box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 84%, transparent),
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 88%, transparent),
+      inset 1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 46%, transparent),
       inset 0 -1px 0 color-mix(in srgb, var(--crystal-lo) 52%, transparent),
+      inset -1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 28%, transparent),
       0 4px 14px -6px rgba(30, 22, 14, 0.18),
       0 1px 2px rgba(30, 22, 14, 0.06);
     color: var(--prisme-ink);
@@ -496,30 +475,12 @@ body {
         rgba(0, 0, 0, 0.18) 100%
       );
     box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 68%, transparent),
+      inset 0 1px 0 color-mix(in srgb, var(--crystal-hi) 76%, transparent),
+      inset 1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 40%, transparent),
       inset 0 -1px 0 var(--crystal-lo),
+      inset -1px 0 0 color-mix(in srgb, var(--lg-rim-hi) 24%, transparent),
       0 6px 16px -6px rgba(0, 0, 0, 0.56),
       0 1px 3px rgba(0, 0, 0, 0.34);
-  }
-
-  .crystal-glass-btn::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    padding: 1px;
-    border-radius: inherit;
-    background: linear-gradient(
-      135deg,
-      var(--lg-rim-hi) 0%,
-      transparent 38%,
-      transparent 62%,
-      color-mix(in srgb, var(--lg-rim-hi) 76%, transparent) 100%
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
   }
 
   .crystal-glass-btn:hover:not(:disabled) {
@@ -691,7 +652,7 @@ body {
     display: none;
   }
 
-  /* Luminous Liquid-Crystal Active Pill Highlight for Floating Dock & Side Rail */
+  /* Luminous Liquid-Crystal Active Pill Highlight for Floating Dock & Side Rail (0-mask single pass) */
   .crystal-nav-highlight {
     background-color: rgba(255, 251, 244, 0.94);
     background-image:
@@ -703,9 +664,12 @@ body {
       ),
       linear-gradient(180deg, rgba(255, 255, 255, 0.52) 0%, transparent 62%);
     border: 1px solid color-mix(in srgb, var(--prisme-accent) 30%, rgba(255, 255, 255, 0.72));
+    border-top-color: rgba(255, 255, 255, 0.88);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.94),
+      inset 0 1px 0 rgba(255, 255, 255, 0.96),
+      inset 1px 0 0 rgba(255, 255, 255, 0.48),
       inset 0 -1px 0 rgba(45, 36, 26, 0.08),
+      inset -1px 0 0 color-mix(in srgb, var(--prisme-accent) 18%, rgba(255, 255, 255, 0.3)),
       0 4px 12px -4px rgba(30, 22, 14, 0.14),
       0 1px 2px rgba(30, 22, 14, 0.06);
   }
@@ -721,30 +685,13 @@ body {
       ),
       linear-gradient(180deg, rgba(255, 248, 236, 0.1) 0%, transparent 60%);
     border: 1px solid color-mix(in srgb, var(--prisme-accent) 30%, rgba(255, 248, 236, 0.2));
+    border-top-color: rgba(255, 248, 236, 0.34);
     box-shadow:
-      inset 0 1px 0 rgba(255, 248, 236, 0.24),
+      inset 0 1px 0 rgba(255, 248, 236, 0.3),
+      inset 1px 0 0 rgba(255, 248, 236, 0.14),
       inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+      inset -1px 0 0 color-mix(in srgb, var(--prisme-accent) 22%, transparent),
       0 4px 14px -4px rgba(0, 0, 0, 0.46);
-  }
-
-  .crystal-nav-highlight::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    padding: 1px;
-    border-radius: inherit;
-    background: linear-gradient(
-      135deg,
-      var(--lg-rim-hi) 0%,
-      transparent 40%,
-      transparent 64%,
-      color-mix(in srgb, var(--prisme-accent) 32%, var(--lg-rim-hi)) 100%
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
   }
 
   /* iOS 26 Liquid Glass Tactile Switch (0 WebGL, 0 idle GPU cost) */
@@ -863,25 +810,6 @@ body {
     backdrop-filter: blur(2px) saturate(160%);
     will-change: transform;
   }
-
-  .liquid-switch-thumb[data-pressing='true']::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    padding: 1px;
-    border-radius: inherit;
-    background: linear-gradient(
-      135deg,
-      rgba(255, 255, 255, 0.96) 0%,
-      rgba(255, 255, 255, 0.24) 44%,
-      rgba(255, 255, 255, 0.88) 100%
-    );
-    mask:
-      linear-gradient(#000 0 0) content-box,
-      linear-gradient(#000 0 0);
-    mask-composite: exclude;
-    pointer-events: none;
-  }
 }
 
 body[data-blur-zero='true'] .bento-panel,
@@ -894,10 +822,8 @@ body[data-lite-mode='true'] [data-blur-chrome] {
   backdrop-filter: none !important;
 }
 
-body[data-lite-mode='true'] .crystal-glass-btn::before,
-body[data-lite-mode='true'] .crystal-popover::before,
-body[data-lite-mode='true'] .crystal-nav-highlight::before,
-body[data-lite-mode='true'] .liquid-switch-thumb::before {
+body[data-lite-mode='true'] .prisme-chrome::before,
+body[data-lite-mode='true'] .crystal-popover::before {
   display: none;
 }
 
@@ -939,7 +865,7 @@ body[data-lite-mode='true'] .crystal-popover {
 
 .prisme-cv-app {
   content-visibility: auto;
-  contain-intrinsic-size: auto 66px;
+  contain-intrinsic-size: auto 62px;
 }
 
 .tabular-nums {

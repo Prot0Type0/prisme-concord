@@ -733,9 +733,16 @@ function SoftMeshLive2dCanvas({
         if (requestedLayersRef === layers) requestedLayersRef = null
         if (gen === loadGeneration) requestedMaxDim = 0
       }
+      const shouldAbortLoad = () =>
+        disposed ||
+        contextLost ||
+        gen !== loadGeneration ||
+        hibernated ||
+        document.hidden ||
+        !empathyRef.current.isActive
 
       for (const spec of layers) {
-        if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+        if (shouldAbortLoad()) {
           abortNext()
           return
         }
@@ -744,14 +751,18 @@ function SoftMeshLive2dCanvas({
         let bitmap: ImageBitmap | null = null
         try {
           const res = await fetch(url)
+          if (shouldAbortLoad()) {
+            abortNext()
+            return
+          }
           if (!res.ok) continue
           const blob = await res.blob()
-          if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+          if (shouldAbortLoad()) {
             abortNext()
             return
           }
           bitmap = await decodeClampedBitmap(blob, effectiveMaxDim)
-          if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+          if (shouldAbortLoad()) {
             bitmap.close()
             abortNext()
             return
@@ -856,7 +867,7 @@ function SoftMeshLive2dCanvas({
         }
       }
 
-      if (disposed || contextLost || gen !== loadGeneration || hibernated) {
+      if (shouldAbortLoad()) {
         abortNext()
         return
       }
@@ -1462,6 +1473,10 @@ function SoftMeshLive2dCanvas({
           const shiftY = eyeY * (spec.iris?.maxShiftY ?? 0.008)
           gl.uniform2f(uUvShift, shiftX, shiftY)
         } else {
+          // Bind a valid complete texture to unit 1 even when uUseMask is 0 so Adreno/ANGLE
+          // never logs "there is no texture bound to the unit 1" or falls back to a dummy sampler.
+          gl.activeTexture(gl.TEXTURE1)
+          gl.bindTexture(gl.TEXTURE_2D, layer.tex)
           gl.uniform1f(uUseMask, 0.0)
           gl.uniform2f(uUvShift, 0.0, 0.0)
         }
@@ -1646,10 +1661,13 @@ function SoftMeshLive2dCanvas({
       if (disposed) return
       contextLost = false
       if (initPipeline()) {
-        hibernated = false
         if (!document.hidden && empathyRef.current.isActive) {
+          hibernated = false
           measureCanvas(true)
           void loadAllLayers(effectiveLayersRef.current, true)
+        } else {
+          // Stay hibernated while inactive/hidden so the next wake reloads textures cleanly.
+          hibernateGpuResources()
         }
       } else {
         freeProgramResources()
@@ -2194,6 +2212,12 @@ export function CompanionStage({
     mq.addEventListener('change', sync)
     return () => mq.removeEventListener('change', sync)
   }, [chatMode])
+
+  useEffect(() => {
+    if (!isActive || isWideStage || !chatMode) {
+      setMedallionOpen(false)
+    }
+  }, [isActive, isWideStage, chatMode])
 
   const headerGlassLive = Boolean(glassLive && (!chatMode || isWideStage))
 

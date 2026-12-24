@@ -94,7 +94,16 @@ object VpnIpcServer {
     private val started = AtomicBoolean(false)
     private val activeClients = AtomicInteger(0)
     private val idleSyncSeq = AtomicLong(0L)
+    private val lastBootstrapSyncedGeneration = AtomicLong(0L)
+    private val deferredIdleSyncPending = AtomicBoolean(false)
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    internal enum class IdleSettingsSyncAction {
+        NONE,
+        PATCH_CORE,
+        REAPPLY_ACTIVE_PROFILE,
+        DEFER_UNTIL_STOPPED,
+    }
 
     internal class MemoryPressureController(
         private val isReady: () -> Boolean,
@@ -105,6 +114,8 @@ object VpnIpcServer {
         private val mutex = Mutex()
         private val nextSeq = AtomicLong(0L)
         private var lastAppliedSeq = 0L
+        private var lastAppliedLevel = -1
+        private var lastAppliedReleased = false
 
         fun allocateSeq(): Long = nextSeq.incrementAndGet()
 
@@ -115,14 +126,33 @@ object VpnIpcServer {
             guard: () -> Boolean = { true },
         ): Boolean {
             val clamped = level.coerceIn(0, 3)
+            val willRelease = release || clamped >= 2
             return mutex.withLock {
-                if (seq <= lastAppliedSeq || !guard() || !isReady()) {
+                if (seq <= 0L || !guard() || !isReady()) {
                     return@withLock false
                 }
-                lastAppliedSeq = seq
+                if (seq <= lastAppliedSeq) {
+                    // Reject duplicate sequences and stale lower/equal severity updates, but never
+                    // drop an out-of-order higher-severity pressure or emergency release when a
+                    // lower-severity / non-releasing call raced into the mutex first.
+                    val escalatesSeverity = seq < lastAppliedSeq && (
+                        clamped > lastAppliedLevel || (willRelease && !lastAppliedReleased)
+                    )
+                    if (!escalatesSeverity) {
+                        return@withLock false
+                    }
+                }
+                if (seq > lastAppliedSeq) {
+                    lastAppliedSeq = seq
+                    lastAppliedLevel = clamped
+                    lastAppliedReleased = willRelease
+                } else {
+                    lastAppliedLevel = maxOf(lastAppliedLevel, clamped)
+                    lastAppliedReleased = lastAppliedReleased || willRelease
+                }
                 runCatchingNonCancellation { setPressure(clamped) }
                     .onFailure { onError("core.setPressure($clamped)", it) }
-                if (release || clamped >= 2) {
+                if (willRelease) {
                     runCatchingNonCancellation { releaseMemory() }
                         .onFailure { onError("core.releaseMemory()", it) }
                 }
@@ -520,11 +550,7 @@ object VpnIpcServer {
                 if (clientClosed.get()) return@launch
                 if (initResult.isSuccess) {
                     openOrGetSession()
-                    applyMemoryPressure(
-                        level = 0,
-                        release = false,
-                        guard = { !clientClosed.get() && activeClients.get() > 0 },
-                    )
+                    ensureIdleProfileSyncedAfterBootstrap(app)
                 }
                 sendEnvelope(
                     JSONObject()
@@ -653,6 +679,9 @@ object VpnIpcServer {
                 "getStatus" -> {
                     if (!ConcordCore.isReady && ConcordCore.lastInitError == null) {
                         ConcordCore.ensureInitialized(app)
+                    }
+                    if (ConcordCore.isReady) {
+                        ensureIdleProfileSyncedAfterBootstrap(app)
                     }
                     val enriched = enrichSnapshot(app, PrismeVpnService.stateFlow.value)
                     JSONObject()
@@ -872,6 +901,33 @@ object VpnIpcServer {
                                     resetAutoProvisionedPort()
                                 }
                             }
+                        } else {
+                            when (
+                                determineIdleSettingsSyncAction(
+                                    vpnState = vpnState,
+                                    coreReady = ConcordCore.isReady,
+                                    previous = previous,
+                                    updated = updated,
+                                    hasActiveProfile = profileStore.getActiveProfile() != null,
+                                )
+                            ) {
+                                IdleSettingsSyncAction.PATCH_CORE -> {
+                                    val patched = runCatchingNonCancellation {
+                                        ConcordCore.patchConfigLocked(updated.toCorePatchJson())
+                                    }
+                                    if (patched.isFailure) {
+                                        Log.w(TAG, "Idle settings config.patch warning: ${patched.exceptionOrNull()?.message}")
+                                        syncActiveProfileWhenIdleAsync(app)
+                                    }
+                                }
+                                IdleSettingsSyncAction.REAPPLY_ACTIVE_PROFILE -> {
+                                    syncActiveProfileWhenIdleAsync(app)
+                                }
+                                IdleSettingsSyncAction.DEFER_UNTIL_STOPPED -> {
+                                    deferredIdleSyncPending.set(true)
+                                }
+                                IdleSettingsSyncAction.NONE -> Unit
+                            }
                         }
                         if (updated.showNotificationSpeed != previous.showNotificationSpeed) {
                             PrismeVpnService.notifySpeedSettingChanged(updated.showNotificationSpeed)
@@ -887,7 +943,8 @@ object VpnIpcServer {
                     ConcordCore.configMutex.withLock {
                         val previousKey = settingsStore.readTailscaleAuthKey()
                         val hasKey = settingsStore.setTailscaleAuthKey(key)
-                        val isConnected = PrismeVpnService.stateFlow.value.state == VpnState.CONNECTED
+                        val vpnState = PrismeVpnService.stateFlow.value.state
+                        val isConnected = vpnState == VpnState.CONNECTED
                         val settings = settingsStore.getSettings()
                         if (isConnected && settings.tailscaleEnabled && ConcordCore.isReady) {
                             val activePair = profileStore.getActiveProfile()
@@ -919,6 +976,12 @@ object VpnIpcServer {
                                         }
                                     }
                                 }
+                            }
+                        } else if (settings.tailscaleEnabled && profileStore.getActiveProfile() != null) {
+                            if (vpnState == VpnState.STOPPING) {
+                                deferredIdleSyncPending.set(true)
+                            } else if (!isVpnActiveState(vpnState) && ConcordCore.isReady) {
+                                syncActiveProfileWhenIdleAsync(app)
                             }
                         }
                         JSONObject()
@@ -1037,7 +1100,7 @@ object VpnIpcServer {
                     val release = params.optBoolean("release", false)
                     val fromUiTrim = params.optBoolean("fromUiTrim", false)
                     val allowTrim = !fromUiTrim || level == 0 || settingsStore.getSettings().backgroundMemoryTrim
-                    if (!allowTrim) {
+                    if (!allowTrim || (level == 0 && !release)) {
                         JSONObject().put("ok", true).put("skipped", true)
                     } else {
                         applyMemoryPressure(level = level, release = release || level >= 2)
@@ -1667,6 +1730,74 @@ object VpnIpcServer {
         }
     }
 
+    internal fun determineIdleSettingsSyncAction(
+        vpnState: VpnState,
+        coreReady: Boolean,
+        previous: VpnSettings,
+        updated: VpnSettings,
+        hasActiveProfile: Boolean,
+    ): IdleSettingsSyncAction {
+        val coreChanged = updated.coreDiffersFrom(previous)
+        val tailscaleChanged = updated.tailscaleDiffersFrom(previous)
+        if (!coreChanged && !tailscaleChanged) return IdleSettingsSyncAction.NONE
+        if (vpnState == VpnState.STOPPING) return IdleSettingsSyncAction.DEFER_UNTIL_STOPPED
+        if (isVpnActiveState(vpnState) || !coreReady || !hasActiveProfile) {
+            return IdleSettingsSyncAction.NONE
+        }
+        val clearedMixedPortOverride = previous.mixedPort > 0 && updated.mixedPort == 0
+        val clearedTestUrl = previous.testUrl.isNotEmpty() && updated.testUrl.isEmpty()
+        return if (tailscaleChanged || clearedMixedPortOverride || clearedTestUrl) {
+            IdleSettingsSyncAction.REAPPLY_ACTIVE_PROFILE
+        } else {
+            IdleSettingsSyncAction.PATCH_CORE
+        }
+    }
+
+    internal fun shouldSyncIdleProfileAfterStop(
+        prevState: VpnState,
+        prevActiveProfileId: String?,
+        currentActiveProfileId: String?,
+        deferredSyncPending: Boolean,
+    ): Boolean {
+        if (deferredSyncPending) return true
+        if (prevState == VpnState.STARTING && currentActiveProfileId != null) return true
+        return prevActiveProfileId != currentActiveProfileId
+    }
+
+    internal fun ensureIdleProfileSyncedAfterBootstrap(app: PrismeApp) {
+        if (!ConcordCore.isReady) return
+        val gen = ConcordCore.currentControlSessionGeneration
+        if (gen <= 0L) return
+        val state = PrismeVpnService.stateFlow.value.state
+        if (isVpnActiveState(state)) return
+        val needsBootstrapSync = lastBootstrapSyncedGeneration.get() != gen
+        val hadPendingSync = deferredIdleSyncPending.get()
+        if (!needsBootstrapSync && !hadPendingSync) return
+        val claimedBootstrap = lastBootstrapSyncedGeneration.getAndSet(gen) != gen
+        val claimedPending = deferredIdleSyncPending.getAndSet(false)
+        if (claimedBootstrap || claimedPending) {
+            syncActiveProfileWhenIdleAsync(app)
+        }
+    }
+
+    internal fun onVpnStopped(
+        app: PrismeApp,
+        prevState: VpnState,
+        prevActiveProfileId: String?,
+        currentActiveProfileId: String?,
+    ) {
+        val hadPending = deferredIdleSyncPending.getAndSet(false)
+        if (shouldSyncIdleProfileAfterStop(
+                prevState = prevState,
+                prevActiveProfileId = prevActiveProfileId,
+                currentActiveProfileId = currentActiveProfileId,
+                deferredSyncPending = hadPending,
+            )
+        ) {
+            syncActiveProfileWhenIdleAsync(app)
+        }
+    }
+
     private fun notifyOrSyncActiveProfile(app: PrismeApp) {
         val state = PrismeVpnService.stateFlow.value.state
         if (state == VpnState.CONNECTED || state == VpnState.STARTING) {
@@ -1676,12 +1807,26 @@ object VpnIpcServer {
         }
     }
 
-    private fun syncActiveProfileWhenIdleAsync(app: PrismeApp) {
-        if (!ConcordCore.isReady) return
+    internal fun syncActiveProfileWhenIdleAsync(app: PrismeApp) {
+        val initialState = PrismeVpnService.stateFlow.value.state
+        if (initialState == VpnState.STOPPING) {
+            deferredIdleSyncPending.set(true)
+            return
+        }
+        if (!ConcordCore.isReady) {
+            deferredIdleSyncPending.set(true)
+            return
+        }
+        if (isVpnActiveState(initialState)) return
+        deferredIdleSyncPending.set(false)
         val seq = idleSyncSeq.incrementAndGet()
         serverScope.launch {
             runCatchingNonCancellation {
                 val state = PrismeVpnService.stateFlow.value.state
+                if (state == VpnState.STOPPING) {
+                    deferredIdleSyncPending.set(true)
+                    return@runCatchingNonCancellation
+                }
                 if (isVpnActiveState(state) || !ConcordCore.isReady) {
                     return@runCatchingNonCancellation
                 }
@@ -1692,6 +1837,10 @@ object VpnIpcServer {
                 if (idleSyncSeq.get() != seq) return@runCatchingNonCancellation
                 ConcordCore.configMutex.withLock {
                     val stateNow = PrismeVpnService.stateFlow.value.state
+                    if (stateNow == VpnState.STOPPING) {
+                        deferredIdleSyncPending.set(true)
+                        return@withLock
+                    }
                     if (isVpnActiveState(stateNow) || !ConcordCore.isReady) {
                         return@withLock
                     }
@@ -1700,6 +1849,7 @@ object VpnIpcServer {
                     if (latestActive == null) {
                         ConcordCore.applyEmptyFallbackLocked("No active profile")
                         resetAutoProvisionedPort()
+                        lastBootstrapSyncedGeneration.set(ConcordCore.currentControlSessionGeneration)
                         return@withLock
                     }
                     val settings = app.vpnSettingsStore.getSettings()
@@ -1710,6 +1860,7 @@ object VpnIpcServer {
                     )
                     resetAutoProvisionedPort()
                     runCatchingNonCancellation { ConcordCore.patchConfigLocked(settings.toCorePatchJson()) }
+                    lastBootstrapSyncedGeneration.set(ConcordCore.currentControlSessionGeneration)
                 }
             }.onFailure {
                 Log.w(TAG, "Idle active profile sync warning: ${it.message}")

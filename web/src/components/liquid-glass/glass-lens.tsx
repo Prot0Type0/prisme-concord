@@ -17,6 +17,49 @@ const TRAVEL_H = 0.35
 const HOLD = 100
 /** The click that chooses comes right after the press is let go: this long (ms) without one, and the glass that appeared goes out. */
 const GRACE = 80
+/** Axis distance fraction (plus minimum px floor) at which the lens commits to landing without bouncing back to `traveling`. */
+export const LAND_HYSTERESIS_RATIO = 0.12
+export const LAND_HYSTERESIS_MIN_PX = 8
+/** Fast critically-damped landing detent for position/size once the lens enters its target zone. */
+export const LAND_SLIDE_SPRING = { omega: 34, zeta: 1 } as const
+/** Crisp critically-damped return for landing `press` / `bud` so `frost: 0 -> 1` completes in ~100–130ms with zero undershoot. */
+export const PRESS_CLOSE_SPRING = { omega: 38, zeta: 1 } as const
+
+/** Computes physical raster dimensions for crisp SVG rendering inside `uFront` / `uBack`. */
+export function resolveSvgRasterSize(w: number, h: number, devicePixelRatio: number) {
+  const raw = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1
+  const scale = Math.min(Math.max(raw, 1), 3)
+  return {
+    scale,
+    rw: Math.max(1, Math.round(w * scale)),
+    rh: Math.max(1, Math.round(h * scale)),
+  }
+}
+
+/** Returns true once the landing lens is visually indistinguishable from the resting DOM highlight. */
+export function isLensVisuallySettled(state: {
+  posErr: number
+  posVel: number
+  sizeErr: number
+  sizeVel: number
+  radErr: number
+  radVel: number
+  pressX: number
+  pressV: number
+  budX: number
+}): boolean {
+  return (
+    state.posErr < 0.5 &&
+    state.posVel < 20 &&
+    state.sizeErr < 0.5 &&
+    state.sizeVel < 20 &&
+    state.radErr < 0.5 &&
+    state.radVel < 20 &&
+    Math.abs(state.pressX) < 0.03 &&
+    Math.abs(state.pressV) < 1.2 &&
+    Math.abs(state.budX - 1) < 0.015
+  )
+}
 
 /** An option's centre and size; `r` = its corner radius in px, null for a pill. */
 type Box = { x: number; y: number; w: number; h: number; r: number | null }
@@ -29,25 +72,42 @@ function cornerOf(el: Element, w: number, h: number) {
 
 const svgCache = new WeakMap<Element, Map<string, HTMLImageElement>>()
 
-function drawSvg(ctx: CanvasRenderingContext2D, el: SVGSVGElement, color: string, x: number, y: number, w: number, h: number, redraw: () => void) {
-  let byColor = svgCache.get(el)
-  if (!byColor) svgCache.set(el, (byColor = new Map()))
-  let img = byColor.get(color)
+function getOrCreateSvgImage(el: SVGSVGElement, color: string, w: number, h: number, redraw?: () => void): HTMLImageElement {
+  const { scale, rw, rh } = resolveSvgRasterSize(w, h, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1)
+  const cacheKey = `${color}|${rw}x${rh}|${scale.toFixed(2)}`
+  let byKey = svgCache.get(el)
+  if (!byKey) svgCache.set(el, (byKey = new Map()))
+  let img = byKey.get(cacheKey)
   if (!img) {
-    if (byColor.size >= 12) byColor.clear()
+    if (byKey.size >= 16) byKey.clear()
     const clone = el.cloneNode(true) as SVGSVGElement
+    if (!clone.hasAttribute('viewBox')) {
+      const vb = el.viewBox?.baseVal
+      if (vb && vb.width > 0 && vb.height > 0) {
+        clone.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.width} ${vb.height}`)
+      } else {
+        const origW = parseFloat(el.getAttribute('width') || '') || w
+        const origH = parseFloat(el.getAttribute('height') || '') || h
+        if (origW > 0 && origH > 0) clone.setAttribute('viewBox', `0 0 ${origW} ${origH}`)
+      }
+    }
     clone.removeAttribute('class')
     clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-    clone.setAttribute('width', String(w))
-    clone.setAttribute('height', String(h))
+    clone.setAttribute('width', String(rw))
+    clone.setAttribute('height', String(rh))
     clone.style.color = color
     img = new Image()
-    img.onload = redraw
+    if (redraw) img.onload = redraw
     img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`
-    byColor.set(color, img)
-  } else if (!img.complete) {
+    byKey.set(cacheKey, img)
+  } else if (!img.complete && redraw) {
     img.onload = redraw
   }
+  return img
+}
+
+function drawSvg(ctx: CanvasRenderingContext2D, el: SVGSVGElement, color: string, x: number, y: number, w: number, h: number, redraw: () => void) {
+  const img = getOrCreateSvgImage(el, color, w, h, redraw)
   if (img.complete && img.naturalWidth) ctx.drawImage(img, x, y, w, h)
 }
 
@@ -132,80 +192,96 @@ function paintOptions(
   accentRgb: Rgb,
   isDark: boolean,
 ) {
-  const o = root.getBoundingClientRect()
-  let lang: string | undefined
+  // Temporarily apply `data-glass-moving` during frame-1 painting so `[[data-glass-moving]_&]:transition-none`
+  // flushes old-tab color transitions and icon scale transforms before `walk(root)` caches them.
+  const hadMoving = 'glassMoving' in root.dataset
+  if (!hadMoving) root.dataset.glassMoving = ''
   try {
-    lang = Intl.getCanonicalLocales(document.documentElement.lang)[0]
-  } catch {
-    // Not a language tag: the default locale's rules apply.
-  }
-  const walk = (el: Element, inJewel = false) => {
-    if (el instanceof HTMLCanvasElement || el.hasAttribute('data-glass-highlight')) return
-    const st = getComputedStyle(el)
-    if (st.display === 'none' || st.visibility === 'hidden') return
-    const r = el.getBoundingClientRect()
-    const x = r.left - o.left
-    const y = r.top - o.top
-    const isJewel = el.hasAttribute('data-companion-jewel')
-    const insideJewel = inJewel || isJewel
-    if (el instanceof SVGSVGElement) {
-      if (r.width < 1 || r.height < 1) return
-      if (insideJewel) {
-        drawSvg(back, el, st.color, x, y, r.width, r.height, redraw)
-        drawSvg(front, el, st.color, x, y, r.width, r.height, redraw)
-      } else {
-        drawSvg(back, el, through(st.color), x, y, r.width, r.height, redraw)
-        drawSvg(front, el, selectedColor, x, y, r.width, r.height, redraw)
-      }
-      return
+    const o = root.getBoundingClientRect()
+    let lang: string | undefined
+    try {
+      lang = Intl.getCanonicalLocales(document.documentElement.lang)[0]
+    } catch {
+      // Not a language tag: the default locale's rules apply.
     }
-    if (isJewel && r.width > 1 && r.height > 1) {
-      const jewelActive = el.getAttribute('data-companion-active') === 'true'
-      paintCompanionJewel(back, x, y, r.width, r.height, accentRgb, jewelActive, isDark)
-      paintCompanionJewel(front, x, y, r.width, r.height, accentRgb, jewelActive, isDark)
-    } else if (st.display !== 'contents' && r.width > 1 && r.height > 1) {
-      const radius = Math.min(parseFloat(st.borderTopLeftRadius) || 0, r.width / 2, r.height / 2)
-      if (visible(st.backgroundColor)) {
-        back.beginPath()
-        back.roundRect(x, y, r.width, r.height, radius)
-        back.fillStyle = st.backgroundColor
-        back.fill()
+    const walk = (el: Element, inJewel = false) => {
+      if (el instanceof HTMLCanvasElement || el.hasAttribute('data-glass-highlight')) return
+      const st = getComputedStyle(el)
+      if (st.display === 'none' || st.visibility === 'hidden') return
+      const isJewel = el.hasAttribute('data-companion-jewel')
+      const insideJewel = inJewel || isJewel
+      if (isJewel && el instanceof HTMLElement) {
+        // Flush CSS color/transform transitions on the Companion jewel before measuring & walking its icon
+        // so frame 1 paints the settled active icon color and scale with no handoff snap.
+        const prevTransition = el.style.transition
+        el.style.transition = 'none'
+        void getComputedStyle(el).color
+        el.style.transition = prevTransition
       }
-      const bw = parseFloat(st.borderTopWidth) || 0
-      if (bw > 0 && st.borderTopStyle !== 'none' && visible(st.borderTopColor)) {
-        back.beginPath()
-        back.roundRect(x + bw / 2, y + bw / 2, r.width - bw, r.height - bw, Math.max(0, radius - bw / 2))
-        back.lineWidth = bw
-        back.strokeStyle = st.borderTopColor
-        back.stroke()
+      const r = el.getBoundingClientRect()
+      const x = r.left - o.left
+      const y = r.top - o.top
+      if (el instanceof SVGSVGElement) {
+        if (r.width < 1 || r.height < 1) return
+        if (insideJewel) {
+          drawSvg(back, el, st.color, x, y, r.width, r.height, redraw)
+          drawSvg(front, el, st.color, x, y, r.width, r.height, redraw)
+        } else {
+          drawSvg(back, el, through(st.color), x, y, r.width, r.height, redraw)
+          drawSvg(front, el, selectedColor, x, y, r.width, r.height, redraw)
+        }
+        return
       }
-    }
-    for (const n of el.childNodes) {
-      if (n instanceof Element) walk(n, insideJewel)
-      else if (n.nodeType === Node.TEXT_NODE && n.textContent?.trim()) {
-        const range = document.createRange()
-        range.selectNodeContents(n)
-        const m = range.getBoundingClientRect()
-        if (m.width < 1) continue
-        // Labels are drawn as the page shows them (`uppercase` tabs).
-        const raw = n.textContent.trim()
-        const text = st.textTransform === 'uppercase' ? raw.toLocaleUpperCase(lang) : st.textTransform === 'lowercase' ? raw.toLocaleLowerCase(lang) : raw
-        for (const [ctx, color] of [
-          [back, through(st.color)],
-          [front, selectedColor],
-        ] as const) {
-          ctx.font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize} ${st.fontFamily}`
-          ctx.letterSpacing = st.letterSpacing === 'normal' ? '0px' : st.letterSpacing
-          ctx.textAlign = 'left'
-          ctx.textBaseline = 'alphabetic'
-          const mt = ctx.measureText(text)
-          ctx.fillStyle = color
-          ctx.fillText(text, m.left - o.left, m.top - o.top + (m.height - mt.fontBoundingBoxAscent - mt.fontBoundingBoxDescent) / 2 + mt.fontBoundingBoxAscent)
+      if (isJewel && r.width > 1 && r.height > 1) {
+        const jewelActive = el.getAttribute('data-companion-active') === 'true'
+        paintCompanionJewel(back, x, y, r.width, r.height, accentRgb, jewelActive, isDark)
+        paintCompanionJewel(front, x, y, r.width, r.height, accentRgb, jewelActive, isDark)
+      } else if (st.display !== 'contents' && r.width > 1 && r.height > 1) {
+        const radius = Math.min(parseFloat(st.borderTopLeftRadius) || 0, r.width / 2, r.height / 2)
+        if (visible(st.backgroundColor)) {
+          back.beginPath()
+          back.roundRect(x, y, r.width, r.height, radius)
+          back.fillStyle = st.backgroundColor
+          back.fill()
+        }
+        const bw = parseFloat(st.borderTopWidth) || 0
+        if (bw > 0 && st.borderTopStyle !== 'none' && visible(st.borderTopColor)) {
+          back.beginPath()
+          back.roundRect(x + bw / 2, y + bw / 2, r.width - bw, r.height - bw, Math.max(0, radius - bw / 2))
+          back.lineWidth = bw
+          back.strokeStyle = st.borderTopColor
+          back.stroke()
+        }
+      }
+      for (const n of el.childNodes) {
+        if (n instanceof Element) walk(n, insideJewel)
+        else if (n.nodeType === Node.TEXT_NODE && n.textContent?.trim()) {
+          const range = document.createRange()
+          range.selectNodeContents(n)
+          const m = range.getBoundingClientRect()
+          if (m.width < 1) continue
+          // Labels are drawn as the page shows them (`uppercase` tabs).
+          const raw = n.textContent.trim()
+          const text = st.textTransform === 'uppercase' ? raw.toLocaleUpperCase(lang) : st.textTransform === 'lowercase' ? raw.toLocaleLowerCase(lang) : raw
+          for (const [ctx, color] of [
+            [back, through(st.color)],
+            [front, selectedColor],
+          ] as const) {
+            ctx.font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize} ${st.fontFamily}`
+            ctx.letterSpacing = st.letterSpacing === 'normal' ? '0px' : st.letterSpacing
+            ctx.textAlign = 'left'
+            ctx.textBaseline = 'alphabetic'
+            const mt = ctx.measureText(text)
+            ctx.fillStyle = color
+            ctx.fillText(text, m.left - o.left, m.top - o.top + (m.height - mt.fontBoundingBoxAscent - mt.fontBoundingBoxDescent) / 2 + mt.fontBoundingBoxAscent)
+          }
         }
       }
     }
+    walk(root)
+  } finally {
+    if (!hadMoving) delete root.dataset.glassMoving
   }
-  walk(root)
 }
 
 export type GlassLensProps = {
@@ -362,9 +438,15 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       return best
     }
     let wasTraveling = false
+    /** Hysteresis latch: once the sliding lens reaches its target zone, never flip back to `traveling` on overshoot. */
+    let hasLanded = false
+    /** Wall-clock timestamp of the last `step()` so lazy tab-mount stalls do not slow-motion the analytical slide springs. */
+    let lastStepAt = 0
     const stop = () => {
       active = false
       wasTraveling = false
+      hasLanded = false
+      lastStepAt = 0
       press.x = press.v = 0
       apart = leaving = false
       bud.x = 1
@@ -387,7 +469,7 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       selectedColorTimer = window.setTimeout(() => {
         selectedColorTimer = 0
         const el = root.querySelector('[data-glass-highlight]')?.parentElement
-        if (!active && el) selectedColor = getComputedStyle(el).color
+        if (!active && el && !('glassTraveling' in root.dataset)) selectedColor = getComputedStyle(el).color
       }, 400)
     }
     const start = () => {
@@ -395,6 +477,8 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       place(target)
       slideMaxH = Math.max(slideMaxH, target.h)
       paintCacheKey = ''
+      hasLanded = false
+      lastStepAt = performance.now()
       active = true
     }
 
@@ -418,15 +502,28 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
           const near = nearest(px, py, all)
           if (near && all.length) goal = clampGoal(px, py, all, near, target.r)
         } else if (apart) goal = { x: mx.x, y: my.x, w: mw.x, h: mh.x, r: target.r } // Let go, it stays where it appeared.
-        const spring = dragging ? SPRINGS.drag : SPRINGS.slide
-        const a = stepSpring(mx, goal.x, spring, dt)
-        const b = stepSpring(my, goal.y, spring, dt)
-        const c = stepSpring(mw, goal.w, spring, dt)
-        const d = stepSpring(mh, goal.h, spring, dt)
-        const f = goal.r !== null && stepSpring(mr, goal.r, spring, dt)
-        // The lens stays clear until it is within 6 % of an option's size along its axis from its target.
-        const traveling = !dragging && Math.hypot(mx.x - goal.x, my.x - goal.y) > (vertical ? target.h : target.w) * 0.06
-        // Soft landing shimmer on light lenses; skip bright luminance-lift flash on dark obsidian lenses.
+        const now = performance.now()
+        const rawElapsed = lastStepAt > 0 ? (now - lastStepAt) / 1000 : dt
+        lastStepAt = now
+        // Analytical springs are unconditionally stable: allow up to 80ms catchup on free slides
+        // so first-mount lazy tab chunks never stretch a 350ms Dock glide into 900ms slow-motion.
+        const stepDt = !dragging && !pressed && !apart ? clamp(Math.max(dt, rawElapsed), dt, 0.08) : dt
+        const axisSize = vertical ? target.h : target.w
+        const landThreshold = Math.max(axisSize * LAND_HYSTERESIS_RATIO, LAND_HYSTERESIS_MIN_PX)
+        const landing = hasLanded && !dragging && !pressed && !apart && !leaving
+        const spring = dragging ? SPRINGS.drag : landing ? LAND_SLIDE_SPRING : SPRINGS.slide
+        const a = stepSpring(mx, goal.x, spring, stepDt)
+        const b = stepSpring(my, goal.y, spring, stepDt)
+        const c = stepSpring(mw, goal.w, spring, stepDt)
+        const d = stepSpring(mh, goal.h, spring, stepDt)
+        const f = goal.r !== null && stepSpring(mr, goal.r, spring, stepDt)
+        const distToGoal = Math.hypot(mx.x - goal.x, my.x - goal.y)
+        if (!dragging && !pressed && !apart && !leaving && distToGoal <= landThreshold) {
+          hasLanded = true
+        }
+        // Once latched into landing (`hasLanded`), never bounce back into `traveling` on overshoot.
+        const traveling = !dragging && !hasLanded && distToGoal > landThreshold
+        // Subtle landing glint on light lenses; strictly bounded by landing convergence (never delays stop()).
         const lightLens = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2] > 0.35
         if (wasTraveling && !traveling && !pressed && !apart && !leaving && lightLens) engine.light(view, { brief: true })
         wasTraveling = traveling
@@ -434,17 +531,40 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
         const open = pressed || traveling || apart
         if (!open || leaving) delete root.dataset.glassTraveling
         else if ('glassMoving' in root.dataset) root.dataset.glassTraveling = ''
-        const e = stepSpring(press, open ? 1 : 0, SPRINGS.press, dt)
-        const g = stepSpring(bud, leaving ? 0 : 1, SPRINGS.press, dt)
+        const e = stepSpring(press, open ? 1 : 0, open ? SPRINGS.press : PRESS_CLOSE_SPRING, stepDt)
+        const g = stepSpring(bud, leaving ? 0 : 1, leaving ? PRESS_CLOSE_SPRING : SPRINGS.press, stepDt)
         if (leaving && bud.x < 0.02) {
           stop()
           return false
         }
+        const visuallySettled =
+          !dragging &&
+          !pressed &&
+          !apart &&
+          !leaving &&
+          !traveling &&
+          isLensVisuallySettled({
+            posErr: distToGoal,
+            posVel: Math.hypot(mx.v, my.v),
+            sizeErr: Math.max(Math.abs(mw.x - goal.w), Math.abs(mh.x - goal.h)),
+            sizeVel: Math.max(Math.abs(mw.v), Math.abs(mh.v)),
+            radErr: goal.r !== null ? Math.abs(mr.x - goal.r) : 0,
+            radVel: goal.r !== null ? Math.abs(mr.v) : 0,
+            pressX: press.x,
+            pressV: press.v,
+            budX: bud.x,
+          })
+        if (visuallySettled) {
+          stop()
+          return false
+        }
         const moving = a || b || c || d || e || f || g
-        // Stay scheduled while waiting for a brief glow to settle so stop() is guaranteed to run.
-        const waitingGlow = !moving && !pressed && !apart && engine.lit(view)
-        if (!moving && !pressed && !apart && !waitingGlow) stop()
-        return moving || waitingGlow
+        // Hand off directly to native DOM as soon as motion ends; never hold the canvas for a glow tail.
+        if (!moving && !pressed && !apart) {
+          stop()
+          return false
+        }
+        return moving
       },
       lens: (refresh) => {
         if (!active || !target) return null
@@ -538,8 +658,8 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
             refract: lerp(6, 37, pc) * OPTICS * lerp(0.06, 1, pc),
             magnify: 0.12 * pc,
             dispersion: 0.12 * pc,
-            blurCenter: lerp(0.35, 4, frost),
-            blurEdge: lerp(2.2, 4, frost),
+            blurCenter: lerp(0.25, 0.55, frost),
+            blurEdge: lerp(1.6, 1.8, frost),
             frost,
           },
           cursorLight: true,
@@ -594,18 +714,27 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       surface = [s[0], s[1], s[2]]
       const t = engine.resolveColor(getComputedStyle(root).backgroundColor)
       track = [lerp(s[0], t[0], t[3]), lerp(s[1], t[1], t[3]), lerp(s[2], t[2], t[3])]
+      // Briefly suppress CSS transitions (and traveling color override if mid-flight) so we capture
+      // the true post-transition selected color instead of the 0ms stale grey value.
+      const hadTraveling = 'glassTraveling' in root.dataset
+      const prevTransition = el.style.transition
+      el.style.transition = 'none'
+      if (hadTraveling) delete root.dataset.glassTraveling
       const st = getComputedStyle(el)
-      if (!('glassTraveling' in root.dataset)) selectedColor = st.color
+      selectedColor = st.color
       // The corners the highlight shows: its own, or its option's when the option clips it.
       let r = cornerOf(hl, b.width, b.height)
       if (st.overflowX !== 'visible' || st.overflowY !== 'visible') r = Math.max(r, cornerOf(el, b.width, b.height))
+      if (hadTraveling) {
+        root.dataset.glassTraveling = ''
+        void getComputedStyle(el).color
+      }
+      el.style.transition = prevTransition
       const w = b.width
       const h = b.height
       return { x: b.left - a.left + w / 2, y: b.top - a.top + h / 2, w, h, r: r >= Math.min(w, h) / 2 - 0.5 ? null : r }
     }
     const sync = (slide: boolean) => {
-      const travelingNow = 'glassTraveling' in root.dataset
-      const keepColor = selectedColor
       const wasByKey = byKey
       if (slide) byKey = false
       const old = target
@@ -623,6 +752,7 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       if (apart) {
         apart = leaving = false
         clearTimeout(graceTimer)
+        graceTimer = 0
         fade?.cancel()
         fade = null
       }
@@ -631,9 +761,11 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
         if (active && !pressed) stop()
         return
       }
-      if (travelingNow) selectedColor = keepColor
       slideMaxH = Math.max(old.h, next.h)
+      paintCacheKey = ''
+      hasLanded = false
       start()
+      lastStepAt = performance.now()
       target = next
       engine.wake()
     }
@@ -661,6 +793,8 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       bud.x = bud.v = 0
       press.x = 1
       press.v = 0
+      hasLanded = false
+      lastStepAt = performance.now()
       apart = active = true
       dragX = x
       dragY = y
@@ -746,9 +880,12 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       const option = e.target instanceof Element ? e.target.closest('[role="radio"], [role="tab"]') : null
       if (!option) return
       clearTimeout(holdTimer)
+      holdTimer = 0
       clearTimeout(graceTimer)
-      // A new press ends glass that was on its way out.
-      if (leaving) stop()
+      graceTimer = 0
+      // A new press ends glass that was apart or on its way out so WAAPI `fade` never sticks.
+      if (leaving || apart) stop()
+      hasLanded = false
       const rect = root.getBoundingClientRect()
       syncOrientation(rect)
       pressed = true
@@ -786,12 +923,40 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
         engine.release?.(view)
       }
     }
+    let svgWarmTimer = 0
+    const scheduleWarmSvgs = () => {
+      clearTimeout(svgWarmTimer)
+      svgWarmTimer = window.setTimeout(() => {
+        svgWarmTimer = 0
+        if (!root.isConnected || document.hidden) return
+        if (!target) {
+          const m = measure()
+          if (m) target = m
+        }
+        const svgs = root.querySelectorAll('svg')
+        for (const svg of svgs) {
+          if (!(svg instanceof SVGSVGElement)) continue
+          const r = svg.getBoundingClientRect()
+          if (r.width < 1 || r.height < 1) continue
+          const st = getComputedStyle(svg)
+          if (st.display === 'none' || st.visibility === 'hidden') continue
+          const inJewel = svg.closest('[data-companion-jewel]') !== null
+          if (inJewel) {
+            getOrCreateSvgImage(svg, st.color, r.width, r.height)
+          } else {
+            getOrCreateSvgImage(svg, through(st.color), r.width, r.height)
+            getOrCreateSvgImage(svg, selectedColor, r.width, r.height)
+          }
+        }
+      }, 150)
+    }
     const refreshTheme = () => {
       paintCacheKey = ''
-      if (!active) {
-        const next = measure()
-        if (next) target = next
-      } else {
+      const next = measure()
+      if (next) target = next
+      scheduleWarmSvgs()
+      if (active) {
+        if (next) slideMaxH = Math.max(slideMaxH, next.h)
         view.dirty = true
         engine.wake()
       }
@@ -835,10 +1000,12 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
     })
     ro.observe(root)
     engine.add(view)
+    scheduleWarmSvgs()
 
     return () => {
       engine.remove(view)
       clearTimeout(selectedColorTimer)
+      clearTimeout(svgWarmTimer)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       canvas.width = 0
       canvas.height = 0

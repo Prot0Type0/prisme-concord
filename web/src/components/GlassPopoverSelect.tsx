@@ -128,6 +128,13 @@ export function GlassPopoverMenu({
   const menuRef = useRef<HTMLDivElement | null>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const restoreFocusOnCloseRef = useRef(false)
+  const wasOpenRef = useRef(false)
+  const onOpenChangeRef = useRef(onOpenChange)
+  onOpenChangeRef.current = onOpenChange
+  const onValueChangeRef = useRef(onValueChange)
+  onValueChangeRef.current = onValueChange
+  const optionsRef = useRef(options)
+  optionsRef.current = options
   const generatedListId = useId()
   const listId = externalListId ?? generatedListId
 
@@ -139,24 +146,21 @@ export function GlassPopoverMenu({
   )
   const useWebGL = Boolean(glassLive && !isLiteMode)
 
-  const closeMenu = useCallback(
-    (restoreFocus = false) => {
-      restoreFocusOnCloseRef.current = restoreFocus
-      onOpenChange(false)
-    },
-    [onOpenChange]
-  )
+  const closeMenu = useCallback((restoreFocus = false) => {
+    restoreFocusOnCloseRef.current = restoreFocus
+    onOpenChangeRef.current(false)
+  }, [])
 
   const updateCoords = useCallback(() => {
     const anchor = anchorRef.current
     if (!anchor || typeof window === 'undefined') return
     if (!anchor.isConnected || anchor.closest('[hidden]') !== null) {
-      onOpenChange(false)
+      onOpenChangeRef.current(false)
       return
     }
     const rect = anchor.getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) {
-      onOpenChange(false)
+      onOpenChangeRef.current(false)
       return
     }
     const vv = window.visualViewport
@@ -168,7 +172,7 @@ export function GlassPopoverMenu({
     const visibleBottom = offsetTop + viewportH
 
     if (rect.bottom <= visibleTop || rect.top >= visibleBottom) {
-      onOpenChange(false)
+      onOpenChangeRef.current(false)
       return
     }
 
@@ -216,13 +220,13 @@ export function GlassPopoverMenu({
       }
       return nextCoords
     })
-  }, [anchorRef, align, minWidth, onOpenChange])
+  }, [anchorRef, align, minWidth])
 
   useEffect(() => {
     if (disabled && open) {
-      onOpenChange(false)
+      onOpenChangeRef.current(false)
     }
-  }, [disabled, open, onOpenChange])
+  }, [disabled, open])
 
   useEffect(() => {
     if (!open && restoreFocusOnCloseRef.current) {
@@ -233,18 +237,24 @@ export function GlassPopoverMenu({
 
   useLayoutEffect(() => {
     if (!open) {
+      wasOpenRef.current = false
       setCoords(null)
       return
     }
-    const startIdx =
-      typeof initialActiveIndex === 'number' &&
-      initialActiveIndex >= 0 &&
-      initialActiveIndex < options.length
-        ? initialActiveIndex
-        : selectedIndex >= 0
-          ? selectedIndex
-          : 0
-    setActiveIndex(startIdx)
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true
+      const startIdx =
+        typeof initialActiveIndex === 'number' &&
+        initialActiveIndex >= 0 &&
+        initialActiveIndex < options.length
+          ? initialActiveIndex
+          : selectedIndex >= 0
+            ? selectedIndex
+            : 0
+      setActiveIndex(startIdx)
+    } else if (options.length > 0 && activeIndexRef.current >= options.length) {
+      setActiveIndex(options.length - 1)
+    }
     updateCoords()
   }, [open, selectedIndex, initialActiveIndex, options.length, updateCoords])
 
@@ -290,19 +300,20 @@ export function GlassPopoverMenu({
         closeMenu(false)
         return
       }
-      if (options.length === 0) return
+      const currentOptions = optionsRef.current
+      if (currentOptions.length === 0) return
       if (e.key === 'ArrowDown') {
         e.preventDefault()
-        setActiveIndex((prev) => (prev + 1) % options.length)
+        setActiveIndex((prev) => (prev + 1) % currentOptions.length)
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
-        setActiveIndex((prev) => (prev - 1 + options.length) % options.length)
+        setActiveIndex((prev) => (prev - 1 + currentOptions.length) % currentOptions.length)
       } else if (e.key === 'Home') {
         e.preventDefault()
         setActiveIndex(0)
       } else if (e.key === 'End') {
         e.preventDefault()
-        setActiveIndex(options.length - 1)
+        setActiveIndex(currentOptions.length - 1)
       } else if (e.key === 'Enter' || e.key === ' ') {
         const focusedInMenu =
           menuRef.current &&
@@ -310,9 +321,9 @@ export function GlassPopoverMenu({
           menuRef.current.contains(document.activeElement)
         if (focusedInMenu) {
           e.preventDefault()
-          const picked = options[activeIndexRef.current]
+          const picked = currentOptions[activeIndexRef.current]
           if (picked) {
-            onValueChange(picked.value)
+            onValueChangeRef.current(picked.value)
           }
           closeMenu(true)
         }
@@ -342,12 +353,12 @@ export function GlassPopoverMenu({
     if (anchor && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
         if (!anchor.isConnected || anchor.closest('[hidden]') !== null) {
-          onOpenChange(false)
+          onOpenChangeRef.current(false)
           return
         }
         const rect = anchor.getBoundingClientRect()
         if (rect.width === 0 && rect.height === 0) {
-          onOpenChange(false)
+          onOpenChangeRef.current(false)
         } else {
           updateCoords()
         }
@@ -369,16 +380,7 @@ export function GlassPopoverMenu({
       vv?.removeEventListener('resize', onReposition)
       vv?.removeEventListener('scroll', onReposition)
     }
-  }, [
-    open,
-    options,
-    anchorRef,
-    ignoreOutsideRef,
-    onValueChange,
-    onOpenChange,
-    closeMenu,
-    updateCoords,
-  ])
+  }, [open, anchorRef, ignoreOutsideRef, closeMenu, updateCoords])
 
   const openUpward = coords?.top === undefined
   const transformOrigin = `${openUpward ? 'bottom' : 'top'} ${align === 'end' ? 'right' : 'left'}`
@@ -399,7 +401,7 @@ export function GlassPopoverMenu({
         tabIndex={focused ? 0 : -1}
         onMouseEnter={() => setActiveIndex(idx)}
         onClick={() => {
-          onValueChange(opt.value)
+          onValueChangeRef.current(opt.value)
           closeMenu(true)
         }}
         className={`flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[14px] px-3 text-left text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--prisme-accent)] ${
@@ -517,17 +519,16 @@ export function GlassPopoverSelect({
   const labelId = useId()
   const listId = useId()
 
+  const controlledOnOpenChangeRef = useRef(controlledOnOpenChange)
+  controlledOnOpenChangeRef.current = controlledOnOpenChange
   const open = controlledOpen ?? uncontrolledOpen
-  const setOpen = useCallback(
-    (next: boolean) => {
-      if (controlledOnOpenChange) {
-        controlledOnOpenChange(next)
-      } else {
-        setUncontrolledOpen(next)
-      }
-    },
-    [controlledOnOpenChange]
-  )
+  const setOpen = useCallback((next: boolean) => {
+    if (controlledOnOpenChangeRef.current) {
+      controlledOnOpenChangeRef.current(next)
+    } else {
+      setUncontrolledOpen(next)
+    }
+  }, [])
 
   const selectedIndex = options.findIndex((o) => o.value === value)
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : undefined

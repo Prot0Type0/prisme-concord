@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -134,6 +134,67 @@ function saveDismissedWarnings(map: Record<string, string>): void {
   }
 }
 
+interface BypassAppRowProps {
+  app: InstalledAppInfo
+  selected: boolean
+  accentHex: string
+  onToggle: (pkg: string) => boolean | void
+}
+
+const BypassAppRow = memo(function BypassAppRow({
+  app,
+  selected,
+  accentHex,
+  onToggle,
+}: BypassAppRowProps) {
+  const handleToggle = useCallback(() => {
+    onToggle(app.packageName)
+  }, [onToggle, app.packageName])
+  const initials = app.label.slice(0, 2).toUpperCase()
+
+  return (
+    <div
+      data-bypass-app-row={app.packageName}
+      className="bento-tile prisme-cv-app flex h-[62px] items-center justify-between gap-3 rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] px-3.5 py-2"
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        {app.iconUrl ? (
+          <img
+            src={app.iconUrl}
+            alt=""
+            width={36}
+            height={36}
+            loading="lazy"
+            decoding="async"
+            className="size-9 shrink-0 rounded-[var(--r-inset)] object-cover"
+          />
+        ) : (
+          <div
+            className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] text-xs font-semibold"
+            style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+          >
+            {initials}
+          </div>
+        )}
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium">{app.label}</p>
+          <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
+            {app.packageName}
+          </p>
+        </div>
+      </div>
+
+      <GlassSwitchControl
+        size="sm"
+        checked={selected}
+        color={accentHex}
+        ariaLabel={`${app.label} (${app.packageName})`}
+        onChange={handleToggle}
+      />
+    </div>
+  )
+})
+
 export const ProfilesBypassView = memo(function ProfilesBypassView({
   isActive = true,
   tabSettled = true,
@@ -186,6 +247,11 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     loadDismissedWarnings
   )
   const [visibleAppCount, setVisibleAppCount] = useState(APP_PAGE_SIZE)
+  const [isWideLayout, setIsWideLayout] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const appListRef = useRef<HTMLDivElement | null>(null)
   const loadMoreRef = useRef<HTMLDivElement | null>(null)
@@ -195,6 +261,15 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     return () => {
       mountedRef.current = false
     }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 720px)')
+    const sync = () => setIsWideLayout(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
   }, [])
 
   const profileKey = activeProfileId || '__default__'
@@ -286,17 +361,20 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
     const sentinel = loadMoreRef.current
     const rootEl = appListRef.current
     if (!sentinel || typeof IntersectionObserver === 'undefined') return
+    // On <720px mobile the app list flows directly in window scroll (no nested scroll container);
+    // on >=720px desktop/fold it scrolls inside `appListRef` outside `.bento-panel`.
+    // Keep `visibleAppCount` out of deps so the observer is never torn down/recreated mid-scroll.
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
           setVisibleAppCount((prev) => Math.min(filteredApps.length, prev + APP_PAGE_SIZE))
         }
       },
-      { root: rootEl, rootMargin: '400px' }
+      { root: isWideLayout ? rootEl : null, rootMargin: isWideLayout ? '160px' : '240px' }
     )
     io.observe(sentinel)
     return () => io.disconnect()
-  }, [isActive, appHidden, hasMoreApps, filteredApps.length, visibleAppCount])
+  }, [isActive, appHidden, hasMoreApps, filteredApps.length, isWideLayout])
 
   const handleLocalYamlPick = () => {
     if (isNative) {
@@ -514,7 +592,9 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
 
   const resetAppListScroll = () => {
     setVisibleAppCount(APP_PAGE_SIZE)
-    if (appListRef.current) appListRef.current.scrollTop = 0
+    if (appListRef.current && appListRef.current.scrollTop > 0) {
+      appListRef.current.scrollTop = 0
+    }
   }
 
   const remoteProfileCount = useMemo(
@@ -616,21 +696,16 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {glassLive ? (
+            {glassLive && canImportUrl ? (
               <GlassActionButton
                 size="lg"
-                material={canImportUrl ? 'tinted' : 'clear'}
+                material="tinted"
                 resetAfter={1800}
-                disabled={!canImportUrl}
                 icon={<Download className="size-4" />}
                 pendingLabel={t('profiles.fetching')}
                 successLabel={t('profiles.imported')}
                 data-profiles-import-url=""
-                className={
-                  canImportUrl
-                    ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]'
-                    : '!text-[var(--prisme-ink-subtle)]'
-                }
+                className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
                 onAction={handleImportUrl}
               >
                 {t('profiles.importUrl')}
@@ -1114,80 +1189,47 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               />
             </div>
           </div>
-
-          <div
-            ref={appListRef}
-            data-bypass-app-list=""
-            data-total-filtered={filteredApps.length}
-            data-rendered-apps={isActive ? visibleApps.length : 0}
-            aria-busy={showAppsLoading}
-            className="flex max-h-[460px] flex-col gap-2 overflow-y-auto pr-0.5"
-          >
-            {!isActive ? null : showAppsLoading ? (
-              <p
-                role="status"
-                data-bypass-apps-loading=""
-                className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--prisme-ink-muted)]"
-              >
-                <Loader2 className="size-4 shrink-0 animate-spin" style={{ color: accentHex }} />
-                <span>{t('profiles.loadingApps')}</span>
-              </p>
-            ) : visibleApps.length === 0 ? (
-              <p className="py-6 text-center text-xs text-[var(--prisme-ink-muted)]">
-                {t('bypass.empty')}
-              </p>
-            ) : (
-              <>
-                {visibleApps.map((app) => {
-                  const selected = bypassSet.has(app.packageName)
-                  const initials = app.label.slice(0, 2).toUpperCase()
-                  return (
-                    <div
-                      key={app.packageName}
-                      data-bypass-app-row={app.packageName}
-                      className="bento-subpanel prisme-cv-app flex min-h-[56px] items-center justify-between gap-3 rounded-[var(--r-tile)] px-3.5 py-2"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        {app.iconUrl ? (
-                          <img
-                            src={app.iconUrl}
-                            alt=""
-                            loading="lazy"
-                            className="size-9 shrink-0 rounded-[var(--r-inset)] object-cover"
-                          />
-                        ) : (
-                          <div
-                            className="grid size-9 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] text-xs font-semibold"
-                            style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                          >
-                            {initials}
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium">{app.label}</p>
-                          <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-subtle)]">
-                            {app.packageName}
-                          </p>
-                        </div>
-                      </div>
-
-                      <GlassSwitchControl
-                        size="sm"
-                        checked={selected}
-                        color={accentHex}
-                        ariaLabel={`${app.label} (${app.packageName})`}
-                        onChange={() => {
-                          onToggleBypass(app.packageName)
-                        }}
-                      />
-                    </div>
-                  )
-                })}
-                {hasMoreApps && <div ref={loadMoreRef} data-bypass-load-more="" className="h-4 shrink-0" />}
-              </>
-            )}
-          </div>
         </section>
+
+        {/* Rendered outside `.bento-panel` (0 ancestor `backdrop-filter`):
+            flows directly in window scroll on <720px phones (0 nested scroll-trapping)
+            and uses a dedicated GPU-composited scroller on >=720px tablets/desktops. */}
+        <div
+          ref={appListRef}
+          data-bypass-app-list=""
+          data-total-filtered={filteredApps.length}
+          data-rendered-apps={visibleApps.length}
+          aria-busy={showAppsLoading}
+          className="flex flex-col gap-2 min-[720px]:max-h-[min(62dvh,560px)] min-[720px]:overflow-y-auto min-[720px]:overscroll-y-contain min-[720px]:pr-1"
+        >
+          {showAppsLoading ? (
+            <p
+              role="status"
+              data-bypass-apps-loading=""
+              className="bento-tile flex items-center justify-center gap-2 rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] py-8 text-xs text-[var(--prisme-ink-muted)]"
+            >
+              <Loader2 className="size-4 shrink-0 animate-spin" style={{ color: accentHex }} />
+              <span>{t('profiles.loadingApps')}</span>
+            </p>
+          ) : visibleApps.length === 0 ? (
+            <p className="bento-tile rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] py-6 text-center text-xs text-[var(--prisme-ink-muted)]">
+              {t('bypass.empty')}
+            </p>
+          ) : (
+            <>
+              {visibleApps.map((app) => (
+                <BypassAppRow
+                  key={app.packageName}
+                  app={app}
+                  selected={bypassSet.has(app.packageName)}
+                  accentHex={accentHex}
+                  onToggle={onToggleBypass}
+                />
+              ))}
+              {hasMoreApps && <div ref={loadMoreRef} data-bypass-load-more="" className="h-4 shrink-0" />}
+            </>
+          )}
+        </div>
       </div>
 
       <GlassDialog

@@ -1,11 +1,22 @@
 import { trimDomSnapshotMemory } from './dom-snapshot'
 
-function tabTransitionRemainingMs(): number {
+export function tabTransitionRemainingMs(): number {
   if (typeof window === 'undefined') return 0
   const until = (window as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil
   if (!until || !Number.isFinite(until)) return 0
   const now = until > 1e11 ? Date.now() : performance.now()
   return Math.max(0, until - now)
+}
+
+/**
+ * Resolves the effective DPR for a Liquid Glass view.
+ * Fronted lenses (`uFront`, e.g. `GlassLens`) paint crisp foreground icons and text over native
+ * DOM and therefore keep native resolution up to 3x even on coarse-pointer mobile screens;
+ * background-only glass keeps the memory-saving cap (1.5x coarse / 2x fine).
+ */
+export function resolveGlassDpr(devicePixelRatio: number, coarsePointer: boolean, fronted: boolean): number {
+  const raw = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1
+  return Math.min(raw, fronted ? 3 : coarsePointer ? 1.5 : 2)
 }
 
 export type Rgb = [number, number, number]
@@ -476,7 +487,7 @@ export const GLOW_SMALL: typeof GLOW = { ...GLOW, reach: 0.7, spread: 0.7, riseS
  * lens as it lands, a Slide to Confirm thumb that has ended in success. It peaks at once, holds
  * barely and fades fast; these replace GLOW's timing for that one light, whatever the glass's size.
  */
-export const GLOW_BRIEF = { hold: 0.05, riseSpeed: 90, fadeSpeed: 11, spreadSpeed: 10 }
+export const GLOW_BRIEF = { hold: 0.03, riseSpeed: 90, fadeSpeed: 18, spreadSpeed: 14 }
 
 /** The light on a morphing control (Popover): GLOW's, staying longer and adding up a little further. */
 export const MORPH_GLOW: typeof GLOW = { ...GLOW, stack: 3.5, hold: 0.5 }
@@ -2727,15 +2738,6 @@ function createEngine(): GlassEngine | null {
       st.width = `${m.width}px`
       st.height = `${m.height}px`
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, coarsePointer?.matches ? 1.5 : 2)
-    const devW = Math.max(2, Math.round(m.width * dpr))
-    const devH = Math.max(2, Math.round(m.height * dpr))
-    if (v.canvas.width !== devW || v.canvas.height !== devH) {
-      v.canvas.width = devW
-      v.canvas.height = devH
-      on.sent.length = 0
-    }
-
     // Nothing is asked of the GPU until this frame is known to differ from the one on the canvas:
     // the layers are painted here, on plain 2D canvases, and put into their textures at the end.
     const unit = m.unit
@@ -2748,6 +2750,14 @@ function createEngine(): GlassEngine | null {
     let layers: Layers | undefined
     // A painter that takes only `back` has no front layer: none is cleared or uploaded.
     const fronted = !!r && r.paint.length > 1
+    const dpr = resolveGlassDpr(window.devicePixelRatio || 1, !!coarsePointer?.matches, fronted)
+    const devW = Math.max(2, Math.round(m.width * dpr))
+    const devH = Math.max(2, Math.round(m.height * dpr))
+    if (v.canvas.width !== devW || v.canvas.height !== devH) {
+      v.canvas.width = devW
+      v.canvas.height = devH
+      on.sent.length = 0
+    }
     const skip = backSkipOf(m, dpr)
     /** What of the page's picture the glass reads (`refraction.part`): null = all of it. */
     const part = r?.part ? partOf(v, m, dpr, devW, devH, skip) : null
@@ -3635,14 +3645,51 @@ function createEngine(): GlassEngine | null {
     trimDomSnapshotMemory()
   }
 
+  const releaseActiveInputs = () => {
+    let changed = false
+    for (const [v, p] of pulls) {
+      if (p.by) {
+        letGo(v, p)
+        changed = true
+      }
+    }
+    if (beam.id !== -1) {
+      beam.id = -1
+      changed = true
+    }
+    for (const s of lights.values()) {
+      if (s.press || s.key) {
+        s.press = false
+        s.key = false
+        changed = true
+      }
+    }
+    for (const f of flashes.values()) {
+      if (f.by !== -1 || f.key) {
+        f.by = -1
+        f.key = false
+        changed = true
+      }
+    }
+    if (pointer.active) {
+      pointer.active = false
+      pointer.moved = true
+      changed = true
+    }
+    if (changed && !dead) wake()
+  }
+
   const onMemoryTrim = (e: Event) => {
     const level = (e as CustomEvent<{ level?: number }>).detail?.level
     trim(level === undefined || level >= 20)
   }
   const onVisibilityChange = () => {
-    if (document.hidden) trim(true)
-    else if (!dead && views.size > 0) wake()
+    if (document.hidden) {
+      releaseActiveInputs()
+      trim(true)
+    } else if (!dead && views.size > 0) wake()
   }
+  window.addEventListener('blur', releaseActiveInputs)
   window.addEventListener('prisme-memory-trim', onMemoryTrim)
   document.addEventListener('visibilitychange', onVisibilityChange)
 
@@ -3673,6 +3720,7 @@ function createEngine(): GlassEngine | null {
     darkMq.removeEventListener('change', invalidateAll)
     coarsePointer?.removeEventListener?.('change', invalidateAll)
     window.removeEventListener('resize', invalidateAll)
+    window.removeEventListener('blur', releaseActiveInputs)
     window.removeEventListener('prisme-memory-trim', onMemoryTrim)
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.removeEventListener('scroll', onWindowScroll, { capture: true })
@@ -3761,7 +3809,16 @@ function createEngine(): GlassEngine | null {
         })
       }
     },
-    release: releaseView,
+    release: (v) => {
+      releaseView(v)
+      const f = flashes.get(v)
+      if (f && f.by === -1 && !f.key) flashes.delete(v)
+      const l = lights.get(v)
+      if (l && !l.press && !l.key) {
+        l.glow.x = 0
+        l.glow.v = 0
+      }
+    },
     trim,
     wake,
     light: (v, how) => {
@@ -3769,7 +3826,7 @@ function createEngine(): GlassEngine | null {
       if (v.button === true || how?.press) flash(v, undefined, undefined, undefined, how?.on, how?.press === true && v.button !== true, how?.brief)
       else flash(v, undefined, undefined, how?.on ?? hostOf(v) ?? undefined, undefined, false, how?.brief)
     },
-    lit: (v) => (flashes.get(v)?.glow.x ?? 0) > 0.004 || (lights.get(v)?.glow.x ?? 0) > 0.004,
+    lit: (v) => (flashes.get(v)?.glow.x ?? 0) > 0.04 || (lights.get(v)?.glow.x ?? 0) > 0.04,
     drive: (step) => {
       drivers.add(step)
       if (dead) startCoast()

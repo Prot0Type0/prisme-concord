@@ -59,6 +59,8 @@ interface ProxiesViewProps {
   onCancelTestGroup: () => void
   onTogglePin: (nodeName: string) => void
   onChangeMode?: (mode: TunnelMode) => Promise<void> | void
+  /** Registered whenever drilled into a nested child group so Android back pops parent group first. */
+  backPopRef?: { current: (() => boolean) | null }
 }
 
 type ProxyDensity = 'compact' | 'list'
@@ -408,6 +410,7 @@ export const ProxiesView = memo(function ProxiesView({
   onCancelTestGroup,
   onTogglePin,
   onChangeMode,
+  backPopRef,
 }: ProxiesViewProps) {
   const { t } = useI18n()
   const glassActive = isActive && !appHidden
@@ -837,6 +840,21 @@ export const ProxiesView = memo(function ProxiesView({
     centerGroupTab(parent)
   }, [groupBackStack, centerGroupTab])
 
+  useEffect(() => {
+    if (!backPopRef) return
+    if (groupBackStack.length > 0) {
+      backPopRef.current = () => {
+        popGroupBackStack()
+        return true
+      }
+    } else {
+      backPopRef.current = null
+    }
+    return () => {
+      backPopRef.current = null
+    }
+  }, [backPopRef, groupBackStack.length, popGroupBackStack])
+
   const handleTestSingleNode = async (nodeName: string) => {
     setTestingNodes((prev) => ({ ...prev, [nodeName]: true }))
     try {
@@ -958,6 +976,7 @@ export const ProxiesView = memo(function ProxiesView({
         <>
           {/* Elevated L3 Liquid Glass Control Bar (sticky on >=720px; offscreen & Lite WebGL gated cleanly) */}
           <section
+            data-glass-skip=""
             data-blur-chrome=""
             className="prisme-chrome flex flex-col gap-2.5 rounded-[var(--r-panel)] px-3.5 py-3 min-[720px]:sticky min-[720px]:top-[calc(var(--safe-top)+74px)] min-[720px]:z-20"
           >

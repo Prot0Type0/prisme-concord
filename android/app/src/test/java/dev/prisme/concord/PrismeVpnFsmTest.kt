@@ -476,4 +476,212 @@ class PrismeVpnFsmTest {
         )
         assertEquals(LocalProxyEndpoint(0, null), LocalProxyEndpoint())
     }
+
+    @Test
+    fun connectedTunnelReuseRequiresMatchingActiveProfileAndNoInterruptedLiveApply() {
+        assertTrue(
+            PrismeVpnService.shouldReuseConnectedTunnel(
+                currentState = VpnState.CONNECTED,
+                forceRestart = false,
+                runningProfileId = "p_1",
+                desiredProfileId = "p_1",
+                interruptedLiveApply = false,
+            ),
+        )
+        assertFalse(
+            "Mismatched activeProfileId must not reuse old tunnel",
+            PrismeVpnService.shouldReuseConnectedTunnel(
+                currentState = VpnState.CONNECTED,
+                forceRestart = false,
+                runningProfileId = "p_1",
+                desiredProfileId = "p_2",
+                interruptedLiveApply = false,
+            ),
+        )
+        assertFalse(
+            "Interrupted live profile apply on same ID must re-apply instead of returning early",
+            PrismeVpnService.shouldReuseConnectedTunnel(
+                currentState = VpnState.CONNECTED,
+                forceRestart = false,
+                runningProfileId = "p_1",
+                desiredProfileId = "p_1",
+                interruptedLiveApply = true,
+            ),
+        )
+        assertFalse(
+            PrismeVpnService.shouldReuseConnectedTunnel(
+                currentState = VpnState.CONNECTED,
+                forceRestart = true,
+                runningProfileId = "p_1",
+                desiredProfileId = "p_1",
+                interruptedLiveApply = false,
+            ),
+        )
+        assertFalse(
+            PrismeVpnService.shouldReuseConnectedTunnel(
+                currentState = VpnState.CONNECTED,
+                forceRestart = false,
+                runningProfileId = null,
+                desiredProfileId = null,
+                interruptedLiveApply = false,
+            ),
+        )
+    }
+
+    @Test
+    fun stopTransitionIdleProfileSyncDetectsStoppingEditsAndStartingCancellations() {
+        assertFalse(
+            VpnIpcServer.shouldSyncIdleProfileAfterStop(
+                prevState = VpnState.CONNECTED,
+                prevActiveProfileId = "p_1",
+                currentActiveProfileId = "p_1",
+                deferredSyncPending = false,
+            ),
+        )
+        assertTrue(
+            "Switching profile during STOPPING must sync idle ConcordCore upon OFF",
+            VpnIpcServer.shouldSyncIdleProfileAfterStop(
+                prevState = VpnState.CONNECTED,
+                prevActiveProfileId = "p_1",
+                currentActiveProfileId = "p_2",
+                deferredSyncPending = false,
+            ),
+        )
+        assertTrue(
+            "Refreshing active profile or changing settings during STOPPING must sync upon OFF",
+            VpnIpcServer.shouldSyncIdleProfileAfterStop(
+                prevState = VpnState.CONNECTED,
+                prevActiveProfileId = "p_1",
+                currentActiveProfileId = "p_1",
+                deferredSyncPending = true,
+            ),
+        )
+        assertTrue(
+            "Cancelling STARTING before config.apply must still sync idle ConcordCore",
+            VpnIpcServer.shouldSyncIdleProfileAfterStop(
+                prevState = VpnState.STARTING,
+                prevActiveProfileId = "p_1",
+                currentActiveProfileId = "p_1",
+                deferredSyncPending = false,
+            ),
+        )
+    }
+
+    @Test
+    fun formatSystemDnsExcludesCustomTunDnsWhenSyncedBeforeInitialSeed() {
+        val servers = listOf(
+            java.net.InetAddress.getByName("10.10.0.2"),
+            java.net.InetAddress.getByName("172.19.0.2"),
+            java.net.InetAddress.getByName("127.0.0.1"),
+            java.net.InetAddress.getByName("8.8.8.8"),
+            java.net.InetAddress.getByName("2001:4860:4860::8888"),
+        )
+        // With activeTunDnsIp updated to custom 10.10.0.2 before seeding, 10.10.0.2 is excluded immediately.
+        val filteredCustom = PrismeVpnService.formatSystemDnsSocketAddresses(servers, selfTunDnsIp = "10.10.0.2")
+        val ipv6Host = java.net.InetAddress.getByName("2001:4860:4860::8888").hostAddress!!
+        assertEquals(listOf("8.8.8.8:53", "[$ipv6Host]:53"), filteredCustom)
+
+        // Contrast: if selfTunDnsIp were stale default 172.19.0.2, 10.10.0.2 would leak into initial DNS seed.
+        val filteredDefault = PrismeVpnService.formatSystemDnsSocketAddresses(servers, selfTunDnsIp = "172.19.0.2")
+        assertEquals(listOf("10.10.0.2:53", "8.8.8.8:53", "[$ipv6Host]:53"), filteredDefault)
+    }
+
+    @Test
+    fun idleSettingsSyncActionPatchesOrReappliesWhenOffAndDefersWhenStopping() {
+        val base = VpnSettings()
+
+        // Updating testUrl / testTimeoutMs / unifiedDelay / logLevel while OFF patches idle ConcordCore directly.
+        val updatedTest = base.copy(
+            testUrl = "https://cp.cloudflare.com/generate_204",
+            testTimeoutMs = 4000,
+            unifiedDelay = false,
+            logLevel = "debug",
+        )
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.PATCH_CORE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base,
+                updated = updatedTest,
+                hasActiveProfile = true,
+            ),
+        )
+
+        // Clearing testUrl or mixedPort override, or changing Tailscale config while OFF reapplies active profile.
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.REAPPLY_ACTIVE_PROFILE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base,
+                updated = base.copy(testUrl = ""),
+                hasActiveProfile = true,
+            ),
+        )
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.REAPPLY_ACTIVE_PROFILE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base.copy(mixedPort = 7890),
+                updated = base.copy(mixedPort = 0),
+                hasActiveProfile = true,
+            ),
+        )
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.REAPPLY_ACTIVE_PROFILE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base,
+                updated = base.copy(tailscaleEnabled = true),
+                hasActiveProfile = true,
+            ),
+        )
+
+        // Changes during STOPPING are deferred until OFF transition completes.
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.DEFER_UNTIL_STOPPED,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.STOPPING,
+                coreReady = true,
+                previous = base,
+                updated = updatedTest,
+                hasActiveProfile = true,
+            ),
+        )
+
+        // Non-core changes, missing profile, core not ready, or active tunnel states return NONE here.
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.NONE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base,
+                updated = base.copy(autoConnect = true),
+                hasActiveProfile = true,
+            ),
+        )
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.NONE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.OFF,
+                coreReady = true,
+                previous = base,
+                updated = updatedTest,
+                hasActiveProfile = false,
+            ),
+        )
+        assertEquals(
+            VpnIpcServer.IdleSettingsSyncAction.NONE,
+            VpnIpcServer.determineIdleSettingsSyncAction(
+                vpnState = VpnState.CONNECTED,
+                coreReady = true,
+                previous = base,
+                updated = updatedTest,
+                hasActiveProfile = true,
+            ),
+        )
+    }
 }

@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -36,8 +37,9 @@ interface SwitchPointerState {
 
 const DRAG_THUMB_TRAVEL_PX = 6
 const VERTICAL_SCROLL_CANCEL_PX = 8
-const SUPPRESS_CLICK_MS = 300
+const SUPPRESS_CLICK_TTL_MS = 400
 const TOGGLE_BLOOM_MS = 220
+const TOUCH_PRESS_DELAY_MS = 65
 
 function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -49,7 +51,7 @@ function nowMs(): number {
  * `touch-action: pan-y` for vertical page scrolling, 44px touch targets, full Space/Enter
  * keyboard accessibility, and zero idle GPU backdrop cost.
  */
-export function GlassSwitchControl({
+export const GlassSwitchControl = memo(function GlassSwitchControl({
   checked,
   onChange,
   ariaLabel,
@@ -73,14 +75,31 @@ export function GlassSwitchControl({
     dragging: false,
   })
   const suppressClickUntilRef = useRef(0)
+  const cancelledPointerIdRef = useRef<number | null>(null)
+  const detachWindowListenersRef = useRef<(() => void) | null>(null)
   const bloomTimerRef = useRef<number | null>(null)
+  const pressDelayTimerRef = useRef<number | null>(null)
+
+  const clearPressDelay = () => {
+    if (pressDelayTimerRef.current !== null) {
+      window.clearTimeout(pressDelayTimerRef.current)
+      pressDelayTimerRef.current = null
+    }
+  }
+
+  const detachWindowListeners = () => {
+    detachWindowListenersRef.current?.()
+    detachWindowListenersRef.current = null
+  }
 
   const armClickSuppression = () => {
-    suppressClickUntilRef.current = nowMs() + SUPPRESS_CLICK_MS
+    suppressClickUntilRef.current = nowMs() + SUPPRESS_CLICK_TTL_MS
   }
 
   useEffect(() => {
     return () => {
+      clearPressDelay()
+      detachWindowListeners()
       if (bloomTimerRef.current !== null) {
         window.clearTimeout(bloomTimerRef.current)
         bloomTimerRef.current = null
@@ -90,6 +109,9 @@ export function GlassSwitchControl({
 
   useEffect(() => {
     if (!disabled) return
+    clearPressDelay()
+    detachWindowListeners()
+    cancelledPointerIdRef.current = null
     pointerRef.current.pointerId = null
     pointerRef.current.dragging = false
     setPressing(false)
@@ -97,6 +119,7 @@ export function GlassSwitchControl({
   }, [disabled])
 
   const triggerToggleBloom = (durationMs = TOGGLE_BLOOM_MS) => {
+    clearPressDelay()
     if (bloomTimerRef.current !== null) {
       window.clearTimeout(bloomTimerRef.current)
     }
@@ -119,10 +142,72 @@ export function GlassSwitchControl({
     }
   }
 
+  const resetActiveGesture = (el?: HTMLButtonElement | null) => {
+    clearPressDelay()
+    detachWindowListeners()
+    if (el && pointerRef.current.pointerId !== null) {
+      releaseCaptureSafe(el, pointerRef.current.pointerId)
+    }
+    cancelledPointerIdRef.current = null
+    pointerRef.current.pointerId = null
+    pointerRef.current.dragging = false
+    setDragOffset(null)
+    setPressing(false)
+  }
+
+  const attachWindowListeners = (el: HTMLButtonElement) => {
+    detachWindowListeners()
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const onWinBlur = () => resetActiveGesture(el)
+    const onVisChange = () => {
+      if (document.hidden) resetActiveGesture(el)
+    }
+    const onWinPointerUp = (ev: globalThis.PointerEvent) => {
+      if (cancelledPointerIdRef.current !== null && ev.pointerId === cancelledPointerIdRef.current) {
+        cancelledPointerIdRef.current = null
+        armClickSuppression()
+        detachWindowListeners()
+        return
+      }
+      if (pointerRef.current.pointerId !== null && ev.pointerId === pointerRef.current.pointerId) {
+        resetActiveGesture(el)
+        armClickSuppression()
+      }
+    }
+    const onWinPointerCancel = (ev: globalThis.PointerEvent) => {
+      if (cancelledPointerIdRef.current !== null && ev.pointerId === cancelledPointerIdRef.current) {
+        cancelledPointerIdRef.current = null
+        detachWindowListeners()
+        return
+      }
+      if (pointerRef.current.pointerId !== null && ev.pointerId === pointerRef.current.pointerId) {
+        resetActiveGesture(el)
+      }
+    }
+    window.addEventListener('blur', onWinBlur)
+    document.addEventListener('visibilitychange', onVisChange)
+    window.addEventListener('pointerup', onWinPointerUp)
+    window.addEventListener('pointercancel', onWinPointerCancel)
+    detachWindowListenersRef.current = () => {
+      window.removeEventListener('blur', onWinBlur)
+      document.removeEventListener('visibilitychange', onVisChange)
+      window.removeEventListener('pointerup', onWinPointerUp)
+      window.removeEventListener('pointercancel', onWinPointerCancel)
+    }
+  }
+
   const handlePointerDown = (e: PointerEvent<HTMLButtonElement>) => {
     if (disabled) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    // Multi-touch guard: ignore secondary fingers while still allowing a fresh primary pointer to recover
+    // if an earlier gesture lost its pointerup/pointercancel (e.g. window blur or OS gesture takeover).
+    if (!e.isPrimary) return
+    if (pointerRef.current.pointerId !== null && pointerRef.current.pointerId !== e.pointerId) {
+      releaseCaptureSafe(e.currentTarget, pointerRef.current.pointerId)
+    }
     suppressClickUntilRef.current = 0
+    cancelledPointerIdRef.current = null
+    clearPressDelay()
     if (bloomTimerRef.current !== null) {
       window.clearTimeout(bloomTimerRef.current)
       bloomTimerRef.current = null
@@ -133,6 +218,18 @@ export function GlassSwitchControl({
       startY: e.clientY,
       startOffset: checked ? maxTravel : 0,
       dragging: false,
+    }
+    attachWindowListeners(e.currentTarget)
+    // Defer capture & pressing state on touch so vertical thumb scrolling never stalls or triggers layer promotion.
+    if (e.pointerType === 'touch') {
+      const activeId = e.pointerId
+      pressDelayTimerRef.current = window.setTimeout(() => {
+        pressDelayTimerRef.current = null
+        if (pointerRef.current.pointerId === activeId) {
+          setPressing(true)
+        }
+      }, TOUCH_PRESS_DELAY_MS)
+      return
     }
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId)
@@ -152,11 +249,21 @@ export function GlassSwitchControl({
     if (!active.dragging) {
       // Require actual clamped thumb travel so slight drift into a track end-stop never swallows a tap.
       if (Math.abs(clamped - active.startOffset) >= DRAG_THUMB_TRAVEL_PX && Math.abs(dx) >= Math.abs(dy)) {
+        clearPressDelay()
         active.dragging = true
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId)
+        } catch {
+          // Ignore synthetic pointer capture failures.
+        }
+        setPressing(true)
       } else if (e.pointerType !== 'mouse' && Math.abs(dy) > VERTICAL_SCROLL_CANCEL_PX) {
+        clearPressDelay()
         active.pointerId = null
         active.dragging = false
         releaseCaptureSafe(e.currentTarget, e.pointerId)
+        // Track the cancelled pointer until its lift so a long hold at scrollY=0 refreshes click suppression on pointerup.
+        cancelledPointerIdRef.current = e.pointerId
         armClickSuppression()
         setPressing(false)
         setDragOffset(null)
@@ -173,6 +280,9 @@ export function GlassSwitchControl({
     const active = pointerRef.current
     if (active.pointerId !== e.pointerId) return
 
+    clearPressDelay()
+    detachWindowListeners()
+    cancelledPointerIdRef.current = null
     const wasDragging = active.dragging
     const startOffset = active.startOffset
     const dx = e.clientX - active.startX
@@ -215,20 +325,13 @@ export function GlassSwitchControl({
   const handlePointerCancel = (e: PointerEvent<HTMLButtonElement>) => {
     const active = pointerRef.current
     if (active.pointerId !== e.pointerId) return
-    active.pointerId = null
-    active.dragging = false
-    releaseCaptureSafe(e.currentTarget, e.pointerId)
-    setDragOffset(null)
-    setPressing(false)
+    resetActiveGesture(e.currentTarget)
   }
 
   const handleLostPointerCapture = (e: PointerEvent<HTMLButtonElement>) => {
     const active = pointerRef.current
     if (active.pointerId !== e.pointerId) return
-    active.pointerId = null
-    active.dragging = false
-    setDragOffset(null)
-    setPressing(false)
+    resetActiveGesture(e.currentTarget)
   }
 
   const handleClick = (e: MouseEvent<HTMLButtonElement>) => {
@@ -285,13 +388,13 @@ export function GlassSwitchControl({
       </span>
     </button>
   )
-}
+})
 
 /**
  * Settings list row with label, optional description, and iOS 26 Liquid Glass tactile switch.
  * 100% backward compatible with existing `GlassToggle` props and 0-VRAM at rest.
  */
-export function GlassToggle({
+export const GlassToggle = memo(function GlassToggle({
   label,
   description,
   checked,
@@ -322,4 +425,4 @@ export function GlassToggle({
       />
     </div>
   )
-}
+})

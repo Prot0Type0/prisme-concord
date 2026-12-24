@@ -714,4 +714,226 @@ class ProfileStoreTest {
             worker.interrupt()
         }
     }
+
+    @Test
+    fun saveProfileRollsBackYamlOnIndexWriteFailureAndCleansOrphanTmpFilesOnStartup() {
+        val rootDir = tempFolder.newFolder("profiles_rollback_and_tmp")
+        var failIndexWrite = false
+        val store = ProfileStore(
+            rootDir = rootDir,
+            indexWriteInterceptor = {
+                if (failIndexWrite) throw IOException("Simulated ENOSPC while writing index.json")
+            },
+        )
+
+        val initial = store.saveProfile(
+            name = "Original",
+            yamlContent = "mode: rule\n# v1\n".toByteArray(Charsets.UTF_8),
+            sourceType = "yaml",
+        )
+        val initialFile = store.getProfileFile(initial.id)!!
+        assertEquals("mode: rule\n# v1\n", initialFile.readText(Charsets.UTF_8))
+
+        // 1. Failing index.json write during NEW profile save must delete the newly written orphan YAML.
+        failIndexWrite = true
+        val newErr = runCatching {
+            store.saveProfile(
+                name = "Orphan Candidate",
+                yamlContent = "mode: global\n# orphan\n".toByteArray(Charsets.UTF_8),
+                sourceType = "yaml",
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected IOException on index write failure, got $newErr", newErr is IOException)
+        val yamlFilesAfterNewFail = rootDir.listFiles { f -> f.name.endsWith(".yaml") }!!.map { it.name }
+        assertEquals(listOf("${initial.id}.yaml"), yamlFilesAfterNewFail)
+        assertTrue(rootDir.listFiles { f -> f.name.endsWith(".tmp") }.isNullOrEmpty())
+
+        // 2. Failing index.json write during EXISTING profile update must restore previous YAML content.
+        val updateErr = runCatching {
+            store.saveProfile(
+                name = "Updated Name",
+                yamlContent = "mode: direct\n# v2-corrupt\n".toByteArray(Charsets.UTF_8),
+                sourceType = "yaml",
+                existingId = initial.id,
+                requireExisting = true,
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected IOException on update index write failure, got $updateErr", updateErr is IOException)
+        assertEquals("mode: rule\n# v1\n", initialFile.readText(Charsets.UTF_8))
+        assertEquals("Original", store.listProfiles().single().name)
+        assertTrue(rootDir.listFiles { f -> f.name.endsWith(".tmp") }.isNullOrEmpty())
+
+        // 3. Startup cleans orphan .*.tmp files and recovers a missing indexed YAML from its .bak.tmp backup.
+        val orphanTmp = File(rootDir, ".index.json.deadbeef.tmp").apply { writeText("stale", Charsets.UTF_8) }
+        val crashedBak = File(rootDir, ".${initial.id}.yaml.crash123.bak.tmp")
+        assertTrue(initialFile.renameTo(crashedBak))
+        assertFalse(initialFile.exists())
+
+        val recoveredStore = ProfileStore(rootDir = rootDir)
+        assertFalse("Orphan .*.tmp must be deleted on startup", orphanTmp.exists())
+        assertFalse("Recovered .bak.tmp must be moved back into place", crashedBak.exists())
+        assertTrue("Indexed YAML must be recovered from .bak.tmp", initialFile.isFile)
+        assertEquals("mode: rule\n# v1\n", initialFile.readText(Charsets.UTF_8))
+        assertEquals(1, recoveredStore.listProfiles().size)
+    }
+
+    @Test
+    fun refreshProfileSerializesConcurrentRefreshesForSameProfileId() {
+        val rootDir = tempFolder.newFolder("profiles_refresh_serial")
+        val store = ProfileStore(rootDir = rootDir)
+        val expectedAuth = VpnIpcServer.formatBasicProxyAuthHeader("prisme_host", "serial_secret_77")
+        val profile = store.saveProfile(
+            name = "Serial Sub",
+            yamlContent = "mode: rule\n# v0\n".toByteArray(Charsets.UTF_8),
+            sourceType = "url",
+            sourceUrl = "https://sub.example.invalid/serial.yaml",
+        )
+
+        val requestSeq = AtomicInteger(0)
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+
+        val passthroughSslFactory = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun createSocket(): Socket = throw UnsupportedOperationException()
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+                object : SSLSocket() {
+                    private var params = SSLParameters()
+                    override fun getInputStream(): InputStream = s.getInputStream()
+                    override fun getOutputStream(): OutputStream = s.getOutputStream()
+                    override fun close() = s.close()
+                    override fun isClosed(): Boolean = s.isClosed
+                    override fun setSoTimeout(timeout: Int) { s.soTimeout = timeout }
+                    override fun getSupportedCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+                    override fun getEnabledCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+                    override fun setEnabledCipherSuites(suites: Array<String>) {}
+                    override fun getSupportedProtocols(): Array<String> = arrayOf("TLSv1.3")
+                    override fun getEnabledProtocols(): Array<String> = arrayOf("TLSv1.3")
+                    override fun setEnabledProtocols(protocols: Array<String>) {}
+                    override fun getSession(): SSLSession = java.lang.reflect.Proxy.newProxyInstance(
+                        SSLSession::class.java.classLoader,
+                        arrayOf(SSLSession::class.java),
+                    ) { _, m, _ -> if (m.name == "isValid") true else null } as SSLSession
+                    override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+                    override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {}
+                    override fun startHandshake() {}
+                    override fun setUseClientMode(mode: Boolean) {}
+                    override fun getUseClientMode(): Boolean = true
+                    override fun setNeedClientAuth(need: Boolean) {}
+                    override fun getNeedClientAuth(): Boolean = false
+                    override fun setWantClientAuth(want: Boolean) {}
+                    override fun getWantClientAuth(): Boolean = false
+                    override fun setEnableSessionCreation(flag: Boolean) {}
+                    override fun getEnableSessionCreation(): Boolean = true
+                    override fun getSSLParameters(): SSLParameters = params
+                    override fun setSSLParameters(p: SSLParameters?) { if (p != null) params = p }
+                }
+            override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+        }
+
+        fun readHead(input: InputStream): String {
+            val out = ByteArrayOutputStream()
+            var state = 0
+            while (true) {
+                val b = input.read()
+                if (b < 0) break
+                out.write(b)
+                state = when (state) {
+                    0 -> if (b == '\r'.code) 1 else 0
+                    1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                    2 -> if (b == '\r'.code) 3 else 0
+                    3 -> if (b == '\n'.code) return String(out.toByteArray(), Charsets.ISO_8859_1) else if (b == '\r'.code) 1 else 0
+                    else -> 0
+                }
+            }
+            return String(out.toByteArray(), Charsets.ISO_8859_1)
+        }
+
+        val prevSsl = AiCompanionClient.tunneledSslSocketFactoryProvider
+        val prevVerifier = AiCompanionClient.tunneledHostnameVerifier
+        AiCompanionClient.tunneledSslSocketFactoryProvider = { passthroughSslFactory }
+        AiCompanionClient.tunneledHostnameVerifier = HostnameVerifier { _, _ -> true }
+
+        val firstEntered = java.util.concurrent.CountDownLatch(1)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val proxyPort = server.localPort
+        val worker = Thread {
+            while (!server.isClosed) {
+                val client = try { server.accept() } catch (_: Throwable) { break }
+                Thread {
+                    client.use { sock ->
+                        runCatching {
+                            val input = sock.getInputStream()
+                            val output = sock.getOutputStream()
+                            readHead(input) // CONNECT
+                            output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            output.flush()
+                            readHead(input) // GET
+                            val cur = inFlight.incrementAndGet()
+                            maxConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+                            try {
+                                val seq = requestSeq.incrementAndGet()
+                                if (seq == 1) {
+                                    firstEntered.countDown()
+                                    Thread.sleep(200L)
+                                }
+                                val bodyBytes = "mode: rule\n# v$seq\n".toByteArray(Charsets.UTF_8)
+                                output.write(
+                                    ("HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n")
+                                        .toByteArray(Charsets.ISO_8859_1),
+                                )
+                                output.write(bodyBytes)
+                                output.flush()
+                            } finally {
+                                inFlight.decrementAndGet()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val errors = CopyOnWriteArrayList<Throwable>()
+            val t1 = Thread {
+                runCatching {
+                    store.refreshProfile(
+                        id = profile.id,
+                        localHttpProxyPort = proxyPort,
+                        failClosedWhenProxyUnavailable = true,
+                        localProxyBasicAuth = expectedAuth,
+                    )
+                }.onFailure { errors.add(it) }
+            }
+            val t2 = Thread {
+                firstEntered.await()
+                runCatching {
+                    store.refreshProfile(
+                        id = profile.id,
+                        localHttpProxyPort = proxyPort,
+                        failClosedWhenProxyUnavailable = true,
+                        localProxyBasicAuth = expectedAuth,
+                    )
+                }.onFailure { errors.add(it) }
+            }
+            t1.start()
+            t2.start()
+            t1.join(10_000L)
+            t2.join(10_000L)
+
+            assertTrue("Unexpected refresh errors: $errors", errors.isEmpty())
+            assertEquals("Same-ID refreshes must never overlap", 1, maxConcurrent.get())
+            assertEquals(2, requestSeq.get())
+            assertEquals("mode: rule\n# v2\n", store.getProfileFile(profile.id)!!.readText(Charsets.UTF_8))
+        } finally {
+            AiCompanionClient.tunneledSslSocketFactoryProvider = prevSsl
+            AiCompanionClient.tunneledHostnameVerifier = prevVerifier
+            runCatching { server.close() }
+            worker.interrupt()
+        }
+    }
 }

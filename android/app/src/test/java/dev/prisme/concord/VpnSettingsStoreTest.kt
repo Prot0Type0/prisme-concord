@@ -461,4 +461,25 @@ class VpnSettingsStoreTest {
         assertTrue(keyErr is IOException)
         assertFalse(failingStore.hasAiApiKey())
     }
+
+    @Test
+    fun cleansOwnOrphanTmpFilesOnStartupWithoutTouchingUnrelatedNoBackupFiles() {
+        val settingsDir = tempFolder.newFolder("cleanup_settings")
+        val secretDir = tempFolder.newFolder("cleanup_secrets")
+
+        val staleSettingsTmp = File(settingsDir, ".vpn_settings.json.stale.tmp").apply { writeText("{}", Charsets.UTF_8) }
+        val staleAiTmp = File(secretDir, ".ai_companion_key.secret.stale.tmp").apply { writeText("x", Charsets.UTF_8) }
+        val staleTsTmp = File(secretDir, ".tailscale_auth_key.secret.stale.tmp").apply { writeText("y", Charsets.UTF_8) }
+        val unrelatedSocket = File(secretDir, "vpn.ipc.sock").apply { writeText("sock", Charsets.UTF_8) }
+        val unrelatedTmp = File(secretDir, ".other_component.tmp").apply { writeText("keep", Charsets.UTF_8) }
+
+        val store = VpnSettingsStore(settingsDir, secretDir)
+        assertEquals(1500, store.getSettings().mtu)
+
+        assertFalse(staleSettingsTmp.exists())
+        assertFalse(staleAiTmp.exists())
+        assertFalse(staleTsTmp.exists())
+        assertTrue("Must never touch vpn.ipc.sock in noBackupFilesDir", unrelatedSocket.exists())
+        assertTrue("Must never touch unrelated tmp files in noBackupFilesDir", unrelatedTmp.exists())
+    }
 }

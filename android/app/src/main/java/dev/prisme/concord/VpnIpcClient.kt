@@ -13,6 +13,7 @@ import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -24,6 +25,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -48,7 +50,6 @@ class VpnIpcClient(
     private val appContext = context.applicationContext
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
-    private val paused = AtomicBoolean(false)
     private val hasReadyOnce = AtomicBoolean(false)
     private val pendingRpcReset = AtomicBoolean(false)
     private val connectionGeneration = AtomicInteger(0)
@@ -58,6 +59,169 @@ class VpnIpcClient(
     private val writeLock = Any()
     private val socketLock = Any()
     private val pauseLock = Any()
+
+    internal enum class BackgroundPauseState {
+        ACTIVE,
+        DRAINING,
+        PAUSED,
+        CLOSED,
+    }
+
+    /**
+     * Coordinates `onStop()` background pause while protecting in-flight `pendingCtl` requests
+     * (such as AI chat, subscription refresh, or settings apply) up to a bounded grace window.
+     * When no control requests are pending, disconnects and unbinds immediately.
+     */
+    internal class BackgroundPauseController(
+        private val hasPendingCtl: () -> Boolean,
+        private val onEnterPauseOrDrain: () -> Unit = {},
+        private val onDisconnectAndUnbind: () -> Unit,
+        private val onFailPendingCtl: (String) -> Unit,
+        private val onEnsureBound: () -> Unit,
+        private val onResumeWakeup: () -> Unit,
+        private val scheduleGraceTimeout: (Long, () -> Unit) -> Job,
+        private val graceTimeoutMs: Long = BACKGROUND_PAUSE_GRACE_MS,
+    ) {
+        private val lock = Any()
+        private var state: BackgroundPauseState = BackgroundPauseState.ACTIVE
+        private var pauseGeneration: Long = 0L
+        private var drainTimerJob: Job? = null
+
+        fun currentState(): BackgroundPauseState = synchronized(lock) { state }
+
+        fun isPausedOrDraining(): Boolean = synchronized(lock) {
+            state == BackgroundPauseState.PAUSED || state == BackgroundPauseState.DRAINING
+        }
+
+        fun isHardPaused(): Boolean = synchronized(lock) {
+            state == BackgroundPauseState.PAUSED
+        }
+
+        fun isDraining(): Boolean = synchronized(lock) {
+            state == BackgroundPauseState.DRAINING
+        }
+
+        fun isClosed(): Boolean = synchronized(lock) {
+            state == BackgroundPauseState.CLOSED
+        }
+
+        fun requestPause() {
+            val immediate: Boolean
+            val gen: Long
+            synchronized(lock) {
+                if (state != BackgroundPauseState.ACTIVE) return
+                gen = ++pauseGeneration
+                onEnterPauseOrDrain()
+                if (hasPendingCtl()) {
+                    state = BackgroundPauseState.DRAINING
+                    immediate = false
+                } else {
+                    state = BackgroundPauseState.PAUSED
+                    immediate = true
+                }
+            }
+            if (immediate) {
+                onDisconnectAndUnbind()
+                onFailPendingCtl("UI process paused in background")
+                return
+            }
+            val timer = scheduleGraceTimeout(graceTimeoutMs) {
+                finalizePause(expectedGen = gen, failReason = "UI process paused in background")
+            }
+            var cancelTimer = false
+            var drainAlreadyEmpty = false
+            synchronized(lock) {
+                if (state == BackgroundPauseState.DRAINING && pauseGeneration == gen) {
+                    drainTimerJob = timer
+                    if (!hasPendingCtl()) {
+                        drainAlreadyEmpty = true
+                    }
+                } else {
+                    cancelTimer = true
+                }
+            }
+            if (cancelTimer) {
+                timer.cancel()
+            } else if (drainAlreadyEmpty) {
+                finalizePause(expectedGen = gen, failReason = null)
+            }
+        }
+
+        fun onPendingCtlDrained() {
+            val gen = synchronized(lock) {
+                if (state == BackgroundPauseState.DRAINING && !hasPendingCtl()) {
+                    pauseGeneration
+                } else {
+                    -1L
+                }
+            }
+            if (gen >= 0L) {
+                finalizePause(expectedGen = gen, failReason = null)
+            }
+        }
+
+        fun onSocketResetWhileDraining() {
+            val gen = synchronized(lock) {
+                if (state == BackgroundPauseState.DRAINING) pauseGeneration else -1L
+            }
+            if (gen >= 0L) {
+                finalizePause(expectedGen = gen, failReason = "UI process paused in background")
+            }
+        }
+
+        private fun finalizePause(expectedGen: Long, failReason: String?) {
+            val timerToCancel: Job?
+            val shouldFinalize: Boolean
+            synchronized(lock) {
+                if (state == BackgroundPauseState.DRAINING && pauseGeneration == expectedGen) {
+                    state = BackgroundPauseState.PAUSED
+                    timerToCancel = drainTimerJob
+                    drainTimerJob = null
+                    shouldFinalize = true
+                } else {
+                    timerToCancel = null
+                    shouldFinalize = false
+                }
+            }
+            if (!shouldFinalize) return
+            timerToCancel?.cancel()
+            onDisconnectAndUnbind()
+            if (failReason != null) {
+                onFailPendingCtl(failReason)
+            }
+        }
+
+        fun resume(): Boolean {
+            val timerToCancel: Job?
+            val wasPausedOrDraining: Boolean
+            synchronized(lock) {
+                if (state == BackgroundPauseState.CLOSED || state == BackgroundPauseState.ACTIVE) {
+                    return false
+                }
+                wasPausedOrDraining = true
+                state = BackgroundPauseState.ACTIVE
+                pauseGeneration++
+                timerToCancel = drainTimerJob
+                drainTimerJob = null
+            }
+            timerToCancel?.cancel()
+            onEnsureBound()
+            onResumeWakeup()
+            return wasPausedOrDraining
+        }
+
+        fun close() {
+            val timerToCancel: Job?
+            synchronized(lock) {
+                if (state == BackgroundPauseState.CLOSED) return
+                state = BackgroundPauseState.CLOSED
+                pauseGeneration++
+                timerToCancel = drainTimerJob
+                drainTimerJob = null
+            }
+            timerToCancel?.cancel()
+        }
+    }
 
     @Volatile
     private var activeSocket: LocalSocket? = null
@@ -240,7 +404,7 @@ class VpnIpcClient(
         }
     }
 
-    private val bindController = ServiceBindController(
+    private val bindController: ServiceBindController = ServiceBindController(
         bindFn = { conn ->
             val intent = Intent(appContext, PrismeVpnService::class.java).apply {
                 action = PrismeVpnService.ACTION_BIND_IPC
@@ -260,14 +424,47 @@ class VpnIpcClient(
             notifyVpnProcessDisconnected()
         },
         onBindingDiedWhileActive = {
-            if (!closed.get() && !paused.get()) {
+            if (!closed.get() && !pauseController.isPausedOrDraining()) {
                 bindVpnService()
+            } else {
+                pauseController.onSocketResetWhileDraining()
+            }
+        },
+    )
+
+    private val pauseController: BackgroundPauseController = BackgroundPauseController(
+        hasPendingCtl = { pendingCtl.isNotEmpty() },
+        onEnterPauseOrDrain = {
+            synchronized(pauseLock) {
+                resumeSignal = CompletableDeferred()
+            }
+        },
+        onDisconnectAndUnbind = {
+            disconnectSocket()
+            bindController.unbind()
+        },
+        onFailPendingCtl = { reason ->
+            failAllPendingCtl(reason)
+        },
+        onEnsureBound = {
+            if (!bindController.isBound()) {
+                bindVpnService()
+            }
+        },
+        onResumeWakeup = {
+            val sig = synchronized(pauseLock) { resumeSignal }
+            sig.complete(Unit)
+        },
+        scheduleGraceTimeout = { timeoutMs, onTimeout ->
+            clientScope.launch {
+                delay(timeoutMs)
+                onTimeout()
             }
         },
     )
 
     private fun notifyVpnProcessDisconnected() {
-        if (closed.get() || paused.get()) return
+        if (closed.get() || pauseController.isPausedOrDraining()) return
         val prev = cachedVpnState.get()
         val prevState = prev.optNullableString("state") ?: "OFF"
         if (prevState == "CONNECTED" || prevState == "STARTING" || prevState == "STOPPING") {
@@ -281,11 +478,11 @@ class VpnIpcClient(
     }
 
     private fun bindVpnService() {
-        bindController.ensureBound(canBind = { !closed.get() && !paused.get() })
+        bindController.ensureBound(canBind = { !closed.get() && !pauseController.isHardPaused() })
     }
 
     private suspend fun awaitServiceBound(timeoutMs: Long) {
-        if (closed.get() || paused.get()) return
+        if (closed.get() || pauseController.isPausedOrDraining()) return
         val signal = bindController.currentConnectedSignal()
         runCatching { withTimeout(timeoutMs) { signal.await() } }
     }
@@ -294,7 +491,10 @@ class VpnIpcClient(
         bindVpnService()
 
         clientScope.launch {
-            awaitServiceBound(SERVICE_CONNECT_TIMEOUT_MS)
+            val socketFile = VpnIpcProtocol.resolveSocketFile(appContext)
+            if (!shouldSkipServiceBindWait(socketFile, priorConnectFailed = false)) {
+                awaitServiceBound(SERVICE_CONNECT_TIMEOUT_MS)
+            }
             connectionLoop()
         }
     }
@@ -303,16 +503,14 @@ class VpnIpcClient(
      * Releases the LocalSocket and unbinds `ACTION_BIND_IPC` while the UI Activity is backgrounded
      * so Android Cached App Freezer cannot freeze an active socket reader, `:vpn` can trim memory
      * while VPN is active, and `:vpn` is free to exit cleanly when VPN is OFF.
+     *
+     * When control requests (`pendingCtl`) are actively in flight, delays teardown until they
+     * finish (or up to [BACKGROUND_PAUSE_GRACE_MS]) so brief screen-offs or app switches do not
+     * turn long-running operations into spurious errors.
      */
     fun pauseForBackground() {
         if (closed.get()) return
-        synchronized(pauseLock) {
-            if (paused.getAndSet(true)) return
-            resumeSignal = CompletableDeferred()
-        }
-        disconnectSocket()
-        bindController.unbind()
-        failAllPendingCtl("UI process paused in background")
+        pauseController.requestPause()
     }
 
     /**
@@ -321,53 +519,50 @@ class VpnIpcClient(
      */
     fun resumeFromBackground() {
         if (closed.get()) return
-        val wasPaused: Boolean
-        val sig: CompletableDeferred<Unit>
-        synchronized(pauseLock) {
-            wasPaused = paused.getAndSet(false)
-            sig = resumeSignal
-        }
-        if (wasPaused) {
-            if (!bindController.isBound()) {
-                bindVpnService()
-            }
-            sig.complete(Unit)
-        }
+        pauseController.resume()
     }
 
     internal fun isBound(): Boolean = bindController.isBound()
 
     private suspend fun connectionLoop() {
         var backoffMs = INITIAL_BACKOFF_MS
+        var priorConnectFailed = false
         while (!closed.get()) {
-            if (paused.get()) {
+            if (pauseController.isPausedOrDraining()) {
                 val sig = synchronized(pauseLock) {
-                    if (!paused.get() || closed.get()) null else resumeSignal
+                    if (!pauseController.isPausedOrDraining() || closed.get()) null else resumeSignal
                 }
                 if (sig != null) {
                     runCatching { sig.await() }
                 }
                 backoffMs = INITIAL_BACKOFF_MS
-                if (!closed.get() && !paused.get()) {
+                priorConnectFailed = false
+                if (!closed.get() && !pauseController.isPausedOrDraining()) {
                     if (!bindController.isBound()) {
                         bindVpnService()
                     }
-                    awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                    val socketFile = VpnIpcProtocol.resolveSocketFile(appContext)
+                    if (!shouldSkipServiceBindWait(socketFile, priorConnectFailed = false)) {
+                        awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                    }
                 }
                 continue
             }
 
+            val socketFile = VpnIpcProtocol.resolveSocketFile(appContext)
             if (!bindController.isBound()) {
                 bindVpnService()
-                awaitServiceBound(SERVICE_REBIND_WAIT_MS)
-                if (closed.get() || paused.get()) continue
+                if (!shouldSkipServiceBindWait(socketFile, priorConnectFailed = priorConnectFailed)) {
+                    awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                }
+                if (closed.get() || pauseController.isPausedOrDraining()) continue
             }
 
             var socket: LocalSocket? = null
             var connectedAtMs = 0L
             stableConnectionAchieved = false
+            var connectedOk = false
             try {
-                val socketFile = VpnIpcProtocol.resolveSocketFile(appContext)
                 socket = LocalSocket()
                 socket.connect(
                     LocalSocketAddress(
@@ -379,7 +574,7 @@ class VpnIpcClient(
                 if (peerCreds == null || peerCreds.uid != Process.myUid()) {
                     throw SecurityException("Rejected unauthorized IPC server UID: ${peerCreds?.uid}")
                 }
-                if (closed.get() || paused.get()) {
+                if (closed.get() || pauseController.isPausedOrDraining()) {
                     runCatching { socket.close() }
                     continue
                 }
@@ -388,7 +583,7 @@ class VpnIpcClient(
 
                 connectionGeneration.incrementAndGet()
                 val accepted = synchronized(socketLock) {
-                    if (closed.get() || paused.get()) {
+                    if (closed.get() || pauseController.isPausedOrDraining()) {
                         false
                     } else {
                         activeSocket = socket
@@ -402,8 +597,10 @@ class VpnIpcClient(
                     runCatching { socket.close() }
                     continue
                 }
+                connectedOk = true
+                priorConnectFailed = false
 
-                while (!closed.get() && !paused.get()) {
+                while (!closed.get() && !pauseController.isHardPaused()) {
                     val frameStr = VpnIpcProtocol.readFrame(input) ?: break
                     handleIncomingFrame(frameStr)
                     if (stableConnectionAchieved) {
@@ -411,7 +608,10 @@ class VpnIpcClient(
                     }
                 }
             } catch (t: Throwable) {
-                if (!closed.get() && !paused.get()) {
+                if (!connectedOk) {
+                    priorConnectFailed = true
+                }
+                if (!closed.get() && !pauseController.isPausedOrDraining()) {
                     Log.d(TAG, "IPC socket loop reconnecting: ${t.message}")
                 }
             } finally {
@@ -434,11 +634,18 @@ class VpnIpcClient(
                 }
                 closeSocketGracefully(sockToClose)
                 failAllPendingCtl("IPC connection to :vpn reset")
+                if (pauseController.isDraining()) {
+                    pauseController.onSocketResetWhileDraining()
+                }
             }
 
-            if (!closed.get() && !paused.get()) {
-                delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+            if (!closed.get() && !pauseController.isPausedOrDraining()) {
+                if (!connectedOk && !bindController.currentConnectedSignal().isCompleted) {
+                    awaitServiceBound(SERVICE_REBIND_WAIT_MS)
+                } else {
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                }
             }
         }
     }
@@ -494,7 +701,7 @@ class VpnIpcClient(
 
     fun isConnected(): Boolean = activeOut != null
 
-    fun isPaused(): Boolean = paused.get()
+    fun isPaused(): Boolean = pauseController.isPausedOrDraining()
 
     fun isClosed(): Boolean = closed.get()
 
@@ -517,7 +724,7 @@ class VpnIpcClient(
                 .put("code", "ipc_closed")
                 .toString()
         }
-        if (paused.get()) {
+        if (pauseController.isPausedOrDraining()) {
             return JSONObject()
                 .put("error", "IPC client paused in background")
                 .put("code", "ipc_paused")
@@ -591,7 +798,7 @@ class VpnIpcClient(
         if (closed.get()) {
             throw IllegalStateException("IPC client closed")
         }
-        if (paused.get()) {
+        if (pauseController.isPausedOrDraining()) {
             throw IllegalStateException("IPC client paused in background")
         }
         if (!awaitConnected(connectTimeoutMs)) {
@@ -612,6 +819,12 @@ class VpnIpcClient(
         val encodedFrame = frame.toString()
         val callGen = try {
             synchronized(writeLock) {
+                if (closed.get()) {
+                    throw IllegalStateException("IPC client closed")
+                }
+                if (pauseController.isPausedOrDraining()) {
+                    throw IllegalStateException("IPC client paused in background")
+                }
                 val out = activeOut ?: throw IllegalStateException("IPC output stream unavailable")
                 val gen = connectionGeneration.get()
                 VpnIpcProtocol.writeFrame(out, writeLock, encodedFrame)
@@ -645,6 +858,9 @@ class VpnIpcClient(
             return result
         } finally {
             pendingCtl.remove(id)
+            if (pauseController.isDraining() && pendingCtl.isEmpty()) {
+                pauseController.onPendingCtlDrained()
+            }
         }
     }
 
@@ -660,7 +876,7 @@ class VpnIpcClient(
     }
 
     fun sendMemoryPressureAsync(level: Int, release: Boolean, fromUiTrim: Boolean = false) {
-        if (closed.get() || paused.get() || activeOut == null) return
+        if (closed.get() || pauseController.isPausedOrDraining() || activeOut == null) return
         clientScope.launch {
             runCatching {
                 callCtl(
@@ -709,8 +925,8 @@ class VpnIpcClient(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        pauseController.close()
         synchronized(pauseLock) {
-            paused.set(false)
             resumeSignal.complete(Unit)
         }
         disconnectSocket()
@@ -726,5 +942,13 @@ class VpnIpcClient(
         private const val STABLE_CONNECTION_MS = 3_000L
         private const val SERVICE_CONNECT_TIMEOUT_MS = 3_000L
         private const val SERVICE_REBIND_WAIT_MS = 1_500L
+        internal const val BACKGROUND_PAUSE_GRACE_MS = 45_000L
+
+        internal fun shouldSkipServiceBindWait(
+            socketFile: File,
+            priorConnectFailed: Boolean = false,
+        ): Boolean {
+            return !priorConnectFailed && socketFile.exists() && !socketFile.isDirectory
+        }
     }
 }

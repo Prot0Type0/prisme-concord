@@ -57,6 +57,7 @@ class PackManager internal constructor(
         private const val STAGE_PREFIX = ".stage_"
         private const val BACKUP_PREFIX = ".bak_"
         private const val CACHE_STAGE_PREFIX = "pack_stage_"
+        private const val STATE_TMP_PREFIX = ".packs_state.json."
         private val SAFE_PACK_ID = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
         private val SAFE_ACCENT_HEX = Regex("^#[0-9a-fA-F]{6}$")
         private val ALLOWED_EXTENSIONS = setOf("json", "webp", "png", "jpg", "jpeg", "avif", "svg")
@@ -76,12 +77,20 @@ class PackManager internal constructor(
     private fun writeStateLocked(state: JSONObject) {
         val parent = stateFile.parentFile ?: packsRootDir
         parent.mkdirs()
-        val tmp = File(parent, ".packs_state.json.${UUID.randomUUID()}.tmp")
-        val encoded = state.toString(2)
+        val tmp = File(parent, "${STATE_TMP_PREFIX}${UUID.randomUUID()}.tmp")
+        val encodedBytes = state.toString(2).toByteArray(Charsets.UTF_8)
         try {
-            tmp.writeText(encoded, Charsets.UTF_8)
+            FileOutputStream(tmp).use { out ->
+                out.write(encodedBytes)
+                out.flush()
+                out.fd.sync()
+            }
             if (!tmp.renameTo(stateFile)) {
-                tmp.copyTo(stateFile, overwrite = true)
+                FileOutputStream(stateFile).use { out ->
+                    out.write(encodedBytes)
+                    out.flush()
+                    out.fd.sync()
+                }
                 tmp.delete()
             }
         } catch (t: Throwable) {
@@ -172,6 +181,17 @@ class PackManager internal constructor(
             runCatching {
                 cacheRootDir.listFiles { f -> f.name.startsWith(CACHE_STAGE_PREFIX) }?.forEach { stale ->
                     runCatching { stale.deleteRecursively() }
+                }
+            }
+        }
+
+        val stateParent = stateFile.parentFile ?: packsRootDir
+        if (stateParent.isDirectory) {
+            runCatching {
+                stateParent.listFiles { f ->
+                    f.isFile && f.name.startsWith(STATE_TMP_PREFIX) && f.name.endsWith(".tmp")
+                }?.forEach { stale ->
+                    runCatching { stale.delete() }
                 }
             }
         }

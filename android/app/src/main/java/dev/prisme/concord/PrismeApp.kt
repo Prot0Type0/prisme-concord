@@ -54,6 +54,8 @@ class PrismeApp : Application() {
                 val result = ConcordCore.ensureInitialized(applicationContext)
                 if (result.isFailure) {
                     Log.e(TAG, "Concord core startup failed in :vpn", result.exceptionOrNull())
+                } else {
+                    VpnIpcServer.ensureIdleProfileSyncedAfterBootstrap(this@PrismeApp)
                 }
             }
         } else {

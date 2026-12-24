@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { evictDomSnapshotImage } from '@/components/liquid-glass/dom-snapshot'
 import { selectWallpaperForViewport } from '@/lib/pack-loader'
 import type { InstalledPack } from '@/lib/types'
@@ -243,6 +243,33 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
     wallpaperUrl && resolvedWallpaper?.sourceUrl === wallpaperUrl
       ? resolvedWallpaper.displayUrl
       : null
+  const prevDisplayWallpaperRef = useRef<string | null>(null)
+
+  const scheduleGlassHostMeasure = useCallback(() => {
+    if (typeof document === 'undefined' || document.body?.dataset?.liteMode === 'true') return
+    if (glassRefreshTimerRef.current !== null) {
+      window.clearTimeout(glassRefreshTimerRef.current)
+    }
+    // Notify mounted Liquid Glass hosts directly without spamming global window resize listeners.
+    glassRefreshTimerRef.current = window.setTimeout(() => {
+      glassRefreshTimerRef.current = null
+      if (document.body?.dataset?.liteMode === 'true') return
+      const hosts = document.querySelectorAll('[data-glass-host]')
+      for (const host of hosts) {
+        host.dispatchEvent(new Event('glass-measure'))
+      }
+    }, 140)
+  }, [])
+
+  useEffect(() => {
+    const prev = prevDisplayWallpaperRef.current
+    prevDisplayWallpaperRef.current = displayWallpaperUrl
+    // When a custom pack wallpaper is removed (`non-null -> null`), no <img> onLoad fires,
+    // so notify mounted Liquid Glass hosts to flush the cleared wallpaper from refraction caches.
+    if (prev !== null && displayWallpaperUrl === null) {
+      scheduleGlassHostMeasure()
+    }
+  }, [displayWallpaperUrl, scheduleGlassHostMeasure])
 
   useEffect(() => {
     if (typeof document === 'undefined' || !document.body) return
@@ -260,19 +287,7 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
   const handleWallpaperLoad = () => {
     if (!displayWallpaperUrl || lastNotifiedWallpaperRef.current === displayWallpaperUrl) return
     lastNotifiedWallpaperRef.current = displayWallpaperUrl
-    if (typeof document === 'undefined' || document.body?.dataset?.liteMode === 'true') return
-    if (glassRefreshTimerRef.current !== null) {
-      window.clearTimeout(glassRefreshTimerRef.current)
-    }
-    // Notify mounted Liquid Glass hosts directly without spamming global window resize listeners.
-    glassRefreshTimerRef.current = window.setTimeout(() => {
-      glassRefreshTimerRef.current = null
-      if (document.body?.dataset?.liteMode === 'true') return
-      const hosts = document.querySelectorAll('[data-glass-host]')
-      for (const host of hosts) {
-        host.dispatchEvent(new Event('glass-measure'))
-      }
-    }, 140)
+    scheduleGlassHostMeasure()
   }
 
   return (

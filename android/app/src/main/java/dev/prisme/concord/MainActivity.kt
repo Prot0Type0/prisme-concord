@@ -61,6 +61,31 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private lateinit var bridge: PrismeConcordBridge
     private lateinit var assetLoader: WebViewAssetLoader
 
+    internal enum class ActiveSafPicker {
+        NONE,
+        PROFILE,
+        PACK,
+        PREFS,
+        WEB_CHOOSER,
+    }
+
+    internal data class SavedLifecycleState(
+        val pendingProfilePickReqId: String? = null,
+        val pendingPackPickReqId: String? = null,
+        val pendingPrefsPickReqId: String? = null,
+        val safPickerInFlight: Boolean = false,
+        val activeSafPicker: ActiveSafPicker = ActiveSafPicker.NONE,
+        val vpnPrepareInFlight: Boolean = false,
+        val notificationPermissionRequested: Boolean = false,
+        val autoConnectEvaluated: Boolean = false,
+    )
+
+    internal enum class AutoConnectDecision {
+        DEFER_RETRY,
+        MARK_EVALUATED_NO_START,
+        START_VPN,
+    }
+
     private val iconCache = createIconCache()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingProfilePickReqId: String? = null
@@ -68,9 +93,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private var pendingPrefsPickReqId: String? = null
     private var pendingWebFileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var safPickerInFlight: Boolean = false
+    private var activeSafPicker: ActiveSafPicker = ActiveSafPicker.NONE
     private var vpnPrepareInFlight: Boolean = false
     private var notificationPermissionRequested: Boolean = false
     private var autoConnectEvaluated: Boolean = false
+    private var autoConnectInFlight: Boolean = false
     private var webViewPageLoaded: Boolean = false
     private var pendingWebViewReloadOnStart: Boolean = false
     private var backEvalInFlight: Boolean = false
@@ -78,7 +105,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private var backTimeoutRunnable: Runnable? = null
 
     @Volatile
-    private var isActivityForeground: Boolean = false
+    private var isActivityStarted: Boolean = false
+
+    @Volatile
+    private var isActivityResumed: Boolean = false
 
     private fun cancelPendingBackEvaluation() {
         backTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -106,7 +136,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 backTimeoutRunnable = null
                 backEvalInFlight = false
                 backEvalGeneration++
-                if (!isFinishing && !isDestroyed && isActivityForeground && targetView === webView) {
+                if (!isFinishing && !isDestroyed && isActivityResumed && targetView === webView) {
                     Log.w(TAG, "WebView back handler timed out after ${BACK_EVAL_TIMEOUT_MS}ms; delegating system back")
                     delegateSystemBack()
                 }
@@ -122,7 +152,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     backTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                     backTimeoutRunnable = null
                     backEvalInFlight = false
-                    if (isFinishing || isDestroyed || !isActivityForeground || targetView !== webView) {
+                    if (isFinishing || isDestroyed || !isActivityResumed || targetView !== webView) {
                         return@evaluateJavascript
                     }
                     if (rawResult?.trim() != "true") {
@@ -132,7 +162,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             } catch (_: Throwable) {
                 if (backEvalGeneration == gen) {
                     cancelPendingBackEvaluation()
-                    if (!isFinishing && !isDestroyed && isActivityForeground) {
+                    if (!isFinishing && !isDestroyed && isActivityResumed) {
                         delegateSystemBack()
                     }
                 }
@@ -183,7 +213,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val pickProfileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        safPickerInFlight = false
+        if (activeSafPicker == ActiveSafPicker.PROFILE) {
+            safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
+        }
         val reqId = pendingProfilePickReqId
         pendingProfilePickReqId = null
         if (reqId == null) return@registerForActivityResult
@@ -222,6 +255,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 val neverSent = !ipcDispatched || t.message in PRE_SEND_IPC_ERRORS
                 if (neverSent) {
                     runCatching { stagedFile?.delete() }
+                } else {
+                    bridge.invalidateProfilesCache()
                 }
                 bridge.completeAsyncCallback(
                     reqId,
@@ -235,7 +270,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val pickPackLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        safPickerInFlight = false
+        if (activeSafPicker == ActiveSafPicker.PACK) {
+            safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
+        }
         val reqId = pendingPackPickReqId
         pendingPackPickReqId = null
         if (reqId == null) return@registerForActivityResult
@@ -261,7 +299,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val pickPrefsJsonLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        safPickerInFlight = false
+        if (activeSafPicker == ActiveSafPicker.PREFS) {
+            safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
+        }
         val reqId = pendingPrefsPickReqId
         pendingPrefsPickReqId = null
         if (reqId == null) return@registerForActivityResult
@@ -294,7 +335,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private val webFileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        safPickerInFlight = false
+        if (activeSafPicker == ActiveSafPicker.WEB_CHOOSER) {
+            safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
+        }
         val callback = pendingWebFileChooserCallback
         pendingWebFileChooserCallback = null
         callback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
@@ -307,6 +351,36 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+
+        if (savedInstanceState != null) {
+            val restored = sanitizeRestoredLifecycleState(
+                SavedLifecycleState(
+                    pendingProfilePickReqId = savedInstanceState.getString(STATE_PENDING_PROFILE_PICK_REQ_ID),
+                    pendingPackPickReqId = savedInstanceState.getString(STATE_PENDING_PACK_PICK_REQ_ID),
+                    pendingPrefsPickReqId = savedInstanceState.getString(STATE_PENDING_PREFS_PICK_REQ_ID),
+                    safPickerInFlight = savedInstanceState.getBoolean(STATE_SAF_PICKER_IN_FLIGHT, false),
+                    activeSafPicker = runCatching {
+                        ActiveSafPicker.valueOf(
+                            savedInstanceState.getString(STATE_ACTIVE_SAF_PICKER, ActiveSafPicker.NONE.name),
+                        )
+                    }.getOrDefault(ActiveSafPicker.NONE),
+                    vpnPrepareInFlight = savedInstanceState.getBoolean(STATE_VPN_PREPARE_IN_FLIGHT, false),
+                    notificationPermissionRequested = savedInstanceState.getBoolean(
+                        STATE_NOTIFICATION_PERMISSION_REQUESTED,
+                        false,
+                    ),
+                    autoConnectEvaluated = savedInstanceState.getBoolean(STATE_AUTO_CONNECT_EVALUATED, false),
+                ),
+            )
+            pendingProfilePickReqId = restored.pendingProfilePickReqId
+            pendingPackPickReqId = restored.pendingPackPickReqId
+            pendingPrefsPickReqId = restored.pendingPrefsPickReqId
+            safPickerInFlight = restored.safPickerInFlight
+            activeSafPicker = restored.activeSafPicker
+            vpnPrepareInFlight = restored.vpnPrepareInFlight
+            notificationPermissionRequested = restored.notificationPermissionRequested
+            autoConnectEvaluated = restored.autoConnectEvaluated
+        }
 
         val app = applicationContext as PrismeApp
         assetLoader = WebViewAssetLoader.Builder()
@@ -416,6 +490,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 pendingWebFileChooserCallback?.onReceiveValue(null)
                 pendingWebFileChooserCallback = filePathCallback
                 safPickerInFlight = true
+                activeSafPicker = ActiveSafPicker.WEB_CHOOSER
                 val mimeTypes = buildFileChooserMimeTypes(fileChooserParams?.acceptTypes)
                 return try {
                     webFileChooserLauncher.launch(mimeTypes)
@@ -423,6 +498,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 } catch (t: Throwable) {
                     Log.w(TAG, "WebView file chooser launch failed: ${t.message}")
                     safPickerInFlight = false
+                    activeSafPicker = ActiveSafPicker.NONE
                     pendingWebFileChooserCallback = null
                     filePathCallback.onReceiveValue(null)
                     true
@@ -470,6 +546,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 super.onPageFinished(view, url)
                 webViewPageLoaded = true
                 if (::bridge.isInitialized) {
+                    bridge.onWebPageFinished()
                     bridge.pushCurrentStateAndInsets()
                     bridge.flushPendingUiIntents()
                     if (ipcClient.cachedRpcReady) {
@@ -493,7 +570,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 cancelPendingBackEvaluation()
                 runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
                 pendingWebFileChooserCallback = null
+                pendingProfilePickReqId = null
+                pendingPackPickReqId = null
+                pendingPrefsPickReqId = null
                 safPickerInFlight = false
+                activeSafPicker = ActiveSafPicker.NONE
                 runCatching { view.removeJavascriptInterface("PrismeConcordBridge") }
                 runCatching { (view.parent as? ViewGroup)?.removeView(view) }
                 runCatching { view.destroy() }
@@ -510,7 +591,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                     setContentView(recovered)
                     setupInsetsListener()
                     dispatchRenderProcessGoneRecovery(
-                        isForeground = isActivityForeground,
+                        isForeground = isActivityStarted,
                         setPendingReload = { pendingWebViewReloadOnStart = it },
                         loadUrl = { recovered.loadUrl(APP_ENTRY_URL) },
                         pauseWebView = { recovered.onPause() },
@@ -563,8 +644,20 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         )
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PENDING_PROFILE_PICK_REQ_ID, pendingProfilePickReqId)
+        outState.putString(STATE_PENDING_PACK_PICK_REQ_ID, pendingPackPickReqId)
+        outState.putString(STATE_PENDING_PREFS_PICK_REQ_ID, pendingPrefsPickReqId)
+        outState.putBoolean(STATE_SAF_PICKER_IN_FLIGHT, safPickerInFlight)
+        outState.putString(STATE_ACTIVE_SAF_PICKER, activeSafPicker.name)
+        outState.putBoolean(STATE_VPN_PREPARE_IN_FLIGHT, vpnPrepareInFlight)
+        outState.putBoolean(STATE_NOTIFICATION_PERMISSION_REQUESTED, notificationPermissionRequested)
+        outState.putBoolean(STATE_AUTO_CONNECT_EVALUATED, autoConnectEvaluated)
+    }
+
     override fun onStart() {
-        isActivityForeground = true
+        isActivityStarted = true
         // Resume IPC before super.onStart() so ActivityResult callbacks (OpenDocument / VpnService)
         // dispatched during ON_START immediately see an unpaused IPC client.
         if (::ipcClient.isInitialized) {
@@ -580,7 +673,8 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun onResume() {
-        isActivityForeground = true
+        isActivityStarted = true
+        isActivityResumed = true
         super.onResume()
         dispatchResumeSequence(
             pendingReload = pendingWebViewReloadOnStart,
@@ -589,18 +683,23 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             loadUrl = { webView.loadUrl(APP_ENTRY_URL) },
             resumeWebView = { webView.onResume() },
         )
+        if (!autoConnectEvaluated && ::ipcClient.isInitialized && ipcClient.cachedRpcReady) {
+            maybeEvaluateAutoConnect()
+        }
     }
 
     override fun onPause() {
-        // Keep WebView running during transient foreground dialogs / split-screen focus loss
-        // so onStop() can flush window.__prismeMemoryTrim(20) before pausing the renderer.
-        isActivityForeground = false
+        // Keep WebView running and isActivityStarted=true during transient foreground dialogs /
+        // split-screen focus loss so RenderProcess recovery still reloads visible panes and
+        // onStop() can flush window.__prismeMemoryTrim(20) before pausing the renderer.
+        isActivityResumed = false
         cancelPendingBackEvaluation()
         super.onPause()
     }
 
     override fun onStop() {
-        isActivityForeground = false
+        isActivityResumed = false
+        isActivityStarted = false
         cancelPendingBackEvaluation()
         dispatchStopTrim(
             isChangingConfigurations = isChangingConfigurations,
@@ -670,7 +769,11 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         iconCache.evictAll()
         runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
         pendingWebFileChooserCallback = null
+        pendingProfilePickReqId = null
+        pendingPackPickReqId = null
+        pendingPrefsPickReqId = null
         safPickerInFlight = false
+        activeSafPicker = ActiveSafPicker.NONE
         val app = applicationContext as PrismeApp
         if (::ipcClient.isInitialized && app.activeUiIpcClient === ipcClient) {
             app.activeUiIpcClient = null
@@ -691,28 +794,44 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
     private fun maybeEvaluateAutoConnect() {
         lifecycleScope.launch(Dispatchers.Main.immediate) {
-            if (autoConnectEvaluated || vpnPrepareInFlight || !isActivityForeground) return@launch
-            val check = withContext(Dispatchers.IO) {
-                val status = runCatchingNonCancellation { ipcClient.callCtl("getStatus", timeoutMs = 4_000L) }.getOrNull()
-                    ?: return@withContext null
-                val settings = runCatchingNonCancellation {
-                    ipcClient.callCtl("getVpnSettings", timeoutMs = 4_000L).optJSONObject("settings")
-                }.getOrNull() ?: return@withContext null
-                status to settings
-            } ?: return@launch
+            if (autoConnectEvaluated || autoConnectInFlight || vpnPrepareInFlight || !isActivityResumed) {
+                return@launch
+            }
+            autoConnectInFlight = true
+            try {
+                val check = withContext(Dispatchers.IO) {
+                    val status = runCatchingNonCancellation { ipcClient.callCtl("getStatus", timeoutMs = 4_000L) }.getOrNull()
+                        ?: return@withContext null
+                    val settings = runCatchingNonCancellation {
+                        ipcClient.callCtl("getVpnSettings", timeoutMs = 4_000L).optJSONObject("settings")
+                    }.getOrNull() ?: return@withContext null
+                    status to settings
+                } ?: return@launch
 
-            if (autoConnectEvaluated) return@launch
-            autoConnectEvaluated = true
-
-            val (status, settings) = check
-            val state = status.optJSONObject("vpn")?.optNullableString("state") ?: "OFF"
-            val hasProfile = status.optNullableString("activeProfileId") != null
-            if (state != "OFF" || !hasProfile) return@launch
-            if (!settings.optBoolean("autoConnect", false)) return@launch
-
-            if (!isActivityForeground || vpnPrepareInFlight) return@launch
-            if (VpnService.prepare(applicationContext) == null) {
-                startVpnServiceSafely()
+                val (status, settings) = check
+                val decision = decideAutoConnectEvaluation(
+                    alreadyEvaluated = autoConnectEvaluated,
+                    isActivityResumed = isActivityResumed && !isFinishing && !isDestroyed,
+                    vpnPrepareInFlight = vpnPrepareInFlight,
+                    vpnState = status.optJSONObject("vpn")?.optNullableString("state") ?: "OFF",
+                    hasActiveProfile = status.optNullableString("activeProfileId") != null,
+                    autoConnectEnabled = settings.optBoolean("autoConnect", false),
+                )
+                when (decision) {
+                    AutoConnectDecision.DEFER_RETRY -> return@launch
+                    AutoConnectDecision.MARK_EVALUATED_NO_START -> {
+                        autoConnectEvaluated = true
+                        return@launch
+                    }
+                    AutoConnectDecision.START_VPN -> {
+                        autoConnectEvaluated = true
+                        if (VpnService.prepare(applicationContext) == null) {
+                            startVpnServiceSafely()
+                        }
+                    }
+                }
+            } finally {
+                autoConnectInFlight = false
             }
         }
     }
@@ -779,6 +898,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     private fun proceedWithVpnPrepare() {
+        vpnPrepareInFlight = true
         try {
             val prepareIntent = VpnService.prepare(this)
             if (prepareIntent != null) {
@@ -804,11 +924,13 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             return
         }
         safPickerInFlight = true
+        activeSafPicker = ActiveSafPicker.PROFILE
         pendingProfilePickReqId = reqId
         try {
             pickProfileLauncher.launch(arrayOf("*/*"))
         } catch (t: Throwable) {
             safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
             pendingProfilePickReqId = null
             bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open file picker"))
         }
@@ -824,11 +946,13 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             return
         }
         safPickerInFlight = true
+        activeSafPicker = ActiveSafPicker.PACK
         pendingPackPickReqId = reqId
         try {
             pickPackLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
         } catch (t: Throwable) {
             safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
             pendingPackPickReqId = null
             bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open pack picker"))
         }
@@ -844,11 +968,13 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             return
         }
         safPickerInFlight = true
+        activeSafPicker = ActiveSafPicker.PREFS
         pendingPrefsPickReqId = reqId
         try {
             pickPrefsJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
         } catch (t: Throwable) {
             safPickerInFlight = false
+            activeSafPicker = ActiveSafPicker.NONE
             pendingPrefsPickReqId = null
             bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", t.message ?: "Unable to open JSON file picker"))
         }
@@ -873,7 +999,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun isForeground(): Boolean {
-        return isActivityForeground
+        return isActivityResumed
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -1017,11 +1143,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
             val webpBytes = iconCache.get(pkg) ?: renderAppIconWebp(pkg)?.also { iconCache.put(pkg, it) }
                 ?: return null
-            return buildNoStoreWebResponse(
-                mimeType = APP_ICON_MIME_TYPE,
-                encoding = null,
-                data = ByteArrayInputStream(webpBytes),
-            )
+            return buildAppIconWebResponse(ByteArrayInputStream(webpBytes))
         }
 
         private fun renderAppIconWebp(pkg: String): ByteArray? {
@@ -1060,7 +1182,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         private const val BACK_EVAL_TIMEOUT_MS = 400L
         private const val MAX_DEEP_LINK_URL_CHARS = 2048
         private const val MAX_DEEP_LINK_NAME_CHARS = 80
-        internal const val ICON_CACHE_MAX_BYTES = 512 * 1024
+        internal const val ICON_CACHE_MAX_BYTES = 2 * 1024 * 1024
         internal const val APP_ICON_SIZE_PX = 72
         internal const val APP_ICON_WEBP_QUALITY = 80
         internal const val APP_ICON_MIME_TYPE = "image/webp"
@@ -1072,10 +1194,21 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         internal val NO_STORE_RESPONSE_HEADERS: Map<String, String> = mapOf(
             "Cache-Control" to "no-store",
         )
+        internal val APP_ICON_RESPONSE_HEADERS: Map<String, String> = mapOf(
+            "Cache-Control" to "private, max-age=300",
+        )
         internal val PACK_RESPONSE_EXTRA_HEADERS: Map<String, String> = mapOf(
             "Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'; sandbox",
             "X-Content-Type-Options" to "nosniff",
         )
+        private const val STATE_PENDING_PROFILE_PICK_REQ_ID = "prisme.state.pendingProfilePickReqId"
+        private const val STATE_PENDING_PACK_PICK_REQ_ID = "prisme.state.pendingPackPickReqId"
+        private const val STATE_PENDING_PREFS_PICK_REQ_ID = "prisme.state.pendingPrefsPickReqId"
+        private const val STATE_SAF_PICKER_IN_FLIGHT = "prisme.state.safPickerInFlight"
+        private const val STATE_ACTIVE_SAF_PICKER = "prisme.state.activeSafPicker"
+        private const val STATE_VPN_PREPARE_IN_FLIGHT = "prisme.state.vpnPrepareInFlight"
+        private const val STATE_NOTIFICATION_PERMISSION_REQUESTED = "prisme.state.notificationPermissionRequested"
+        private const val STATE_AUTO_CONNECT_EVALUATED = "prisme.state.autoConnectEvaluated"
         private const val OPAQUE_BG_LIGHT = 0xFFF4EFE6.toInt()
         private const val OPAQUE_BG_DARK = 0xFF0B0E14.toInt()
         const val EXTRA_AUTO_START_VPN = "dev.prisme.concord.extra.AUTO_START_VPN"
@@ -1128,6 +1261,57 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 LOCAL_RESPONSE_REASON_PHRASE,
                 buildNoStoreResponseHeaders(extraHeaders),
                 data,
+            )
+        }
+
+        internal fun buildAppIconWebResponse(data: InputStream): WebResourceResponse {
+            return WebResourceResponse(
+                APP_ICON_MIME_TYPE,
+                null,
+                LOCAL_RESPONSE_STATUS_CODE,
+                LOCAL_RESPONSE_REASON_PHRASE,
+                APP_ICON_RESPONSE_HEADERS,
+                data,
+            )
+        }
+
+        internal fun decideAutoConnectEvaluation(
+            alreadyEvaluated: Boolean,
+            isActivityResumed: Boolean,
+            vpnPrepareInFlight: Boolean,
+            vpnState: String,
+            hasActiveProfile: Boolean,
+            autoConnectEnabled: Boolean,
+        ): AutoConnectDecision {
+            if (alreadyEvaluated || vpnPrepareInFlight || !isActivityResumed) {
+                return AutoConnectDecision.DEFER_RETRY
+            }
+            if (vpnState != "OFF" || !hasActiveProfile || !autoConnectEnabled) {
+                return AutoConnectDecision.MARK_EVALUATED_NO_START
+            }
+            return AutoConnectDecision.START_VPN
+        }
+
+        internal fun sanitizeRestoredLifecycleState(raw: SavedLifecycleState): SavedLifecycleState {
+            val hasMatchingReqId = when (raw.activeSafPicker) {
+                ActiveSafPicker.PROFILE -> !raw.pendingProfilePickReqId.isNullOrBlank()
+                ActiveSafPicker.PACK -> !raw.pendingPackPickReqId.isNullOrBlank()
+                ActiveSafPicker.PREFS -> !raw.pendingPrefsPickReqId.isNullOrBlank()
+                // WebView's ValueCallback cannot survive Activity recreation; clear in-flight flag
+                // so a newly loaded WebView can still open file choosers cleanly.
+                ActiveSafPicker.WEB_CHOOSER, ActiveSafPicker.NONE -> false
+            }
+            val safePicker = if (raw.safPickerInFlight && hasMatchingReqId) {
+                raw.activeSafPicker
+            } else {
+                ActiveSafPicker.NONE
+            }
+            return raw.copy(
+                safPickerInFlight = safePicker != ActiveSafPicker.NONE,
+                activeSafPicker = safePicker,
+                pendingProfilePickReqId = if (safePicker == ActiveSafPicker.PROFILE) raw.pendingProfilePickReqId else null,
+                pendingPackPickReqId = if (safePicker == ActiveSafPicker.PACK) raw.pendingPackPickReqId else null,
+                pendingPrefsPickReqId = if (safePicker == ActiveSafPicker.PREFS) raw.pendingPrefsPickReqId else null,
             )
         }
 

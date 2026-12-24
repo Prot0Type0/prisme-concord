@@ -1633,6 +1633,15 @@ export class DemoConcordEngine {
       nodeCount: 8,
     }
     this.profiles = [record, ...this.profiles]
+    if (!this.vpnState.activeProfileId) {
+      this.vpnState = { ...this.vpnState, activeProfileId: record.id }
+      try {
+        localStorage.setItem(DEMO_STORAGE_ACTIVE, record.id)
+      } catch {
+        // ignore
+      }
+      this.emitVpnState()
+    }
     this.saveProfiles()
     return record
   }
@@ -1649,6 +1658,15 @@ export class DemoConcordEngine {
       nodeCount: nodeMatches ? nodeMatches.length : 4,
     }
     this.profiles = [record, ...this.profiles]
+    if (!this.vpnState.activeProfileId) {
+      this.vpnState = { ...this.vpnState, activeProfileId: record.id }
+      try {
+        localStorage.setItem(DEMO_STORAGE_ACTIVE, record.id)
+      } catch {
+        // ignore
+      }
+      this.emitVpnState()
+    }
     this.saveProfiles()
     const warnings: CoreWarning[] = []
     if (!yaml.includes('proxies:') && !yaml.includes('proxy-providers:')) {

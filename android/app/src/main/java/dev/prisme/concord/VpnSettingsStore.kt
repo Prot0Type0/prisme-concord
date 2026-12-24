@@ -6,6 +6,7 @@ import android.system.Os
 import android.system.OsConstants
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -354,6 +355,20 @@ class VpnSettingsStore internal constructor(
     init {
         rootDir.mkdirs()
         secretRootDir.mkdirs()
+        cleanupOrphanTmpFiles(rootDir, SETTINGS_TMP_PREFIXES)
+        cleanupOrphanTmpFiles(secretRootDir, SECRET_TMP_PREFIXES)
+    }
+
+    private fun cleanupOrphanTmpFiles(dir: File, allowedPrefixes: List<String>) {
+        runCatching {
+            dir.listFiles { f ->
+                f.isFile &&
+                    f.name.endsWith(".tmp") &&
+                    allowedPrefixes.any { prefix -> f.name.startsWith(prefix) }
+            }?.forEach { stale ->
+                runCatching { stale.delete() }
+            }
+        }
     }
 
     private val settingsFile = File(rootDir, "vpn_settings.json")
@@ -473,11 +488,19 @@ class VpnSettingsStore internal constructor(
         val updated = mergeWithDefaults(previous, patch, lenient = false)
         rootDir.mkdirs()
         val tmp = File(rootDir, ".vpn_settings.json.${UUID.randomUUID()}.tmp")
-        val serialized = updated.toPersistedJson().toString(2)
+        val serializedBytes = updated.toPersistedJson().toString(2).toByteArray(Charsets.UTF_8)
         try {
-            tmp.writeText(serialized, Charsets.UTF_8)
+            FileOutputStream(tmp).use { out ->
+                out.write(serializedBytes)
+                out.flush()
+                out.fd.sync()
+            }
             if (!tmp.renameTo(settingsFile)) {
-                tmp.copyTo(settingsFile, overwrite = true)
+                FileOutputStream(settingsFile).use { out ->
+                    out.write(serializedBytes)
+                    out.flush()
+                    out.fd.sync()
+                }
                 tmp.delete()
             }
         } catch (t: Throwable) {
@@ -823,5 +846,7 @@ class VpnSettingsStore internal constructor(
             AiCompanionClient.PROVIDER_DEEPSEEK,
         )
         private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        private val SETTINGS_TMP_PREFIXES = listOf(".vpn_settings.json.")
+        private val SECRET_TMP_PREFIXES = listOf(".tailscale_auth_key.secret.", ".ai_companion_key.secret.")
     }
 }

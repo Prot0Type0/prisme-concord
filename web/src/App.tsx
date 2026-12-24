@@ -115,7 +115,7 @@ import type {
   VpnStatus,
 } from '@/lib/types'
 import type { CompanionChatView as CompanionChatViewType } from '@/views/CompanionChatView'
-import { OverviewView, useLiveTrafficFeed } from '@/views/OverviewView'
+import { OverviewView, resetLiveTrafficFeed, useLiveTrafficFeed } from '@/views/OverviewView'
 import type { SettingsCategory } from '@/views/SettingsView'
 
 const CompanionChatView = lazy(() =>
@@ -295,12 +295,18 @@ export function App() {
     category: SettingsCategory
     seq: number
   }>({ category: 'general', seq: 0 })
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('general')
   const [labSubTabSignal, setLabSubTabSignal] = useState<
     { subTab: LocalLabSubTab; seq: number } | undefined
   >(undefined)
   const labSubTabSeqRef = useRef(0)
   const pendingLabSubTabRef = useRef<LocalLabSubTab | null>(null)
+  const labCardFocusCounterRef = useRef(0)
   const [labCardFocusSeq, setLabCardFocusSeq] = useState(0)
+  const handleConsumeLabCardFocus = useCallback(() => {
+    setLabCardFocusSeq(0)
+  }, [])
+  const proxiesBackPopRef = useRef<(() => boolean) | null>(null)
   const [langMenuOpen, setLangMenuOpen] = useState(false)
   const [langInitialActiveIndex, setLangInitialActiveIndex] = useState<number | undefined>(
     undefined
@@ -597,7 +603,8 @@ export function App() {
             labSubTabSeqRef.current += 1
             setLabSubTabSignal({ subTab: options.labSubTab, seq: labSubTabSeqRef.current })
           }
-          setLabCardFocusSeq((n) => n + 1)
+          labCardFocusCounterRef.current += 1
+          setLabCardFocusSeq(labCardFocusCounterRef.current)
           notifyInfo(tRef.current('settings.lab.disabledToast'))
           if (currentTab === 'settings') {
             return
@@ -615,6 +622,7 @@ export function App() {
         }
       } else if (nextTab !== 'settings') {
         pendingLabSubTabRef.current = null
+        setLabCardFocusSeq(0)
       }
       if (nextTab === currentTab) {
         if (typeof window !== 'undefined' && window.scrollY > 0) {
@@ -723,6 +731,7 @@ export function App() {
       if (fromTab !== 'settings') {
         returnTabRef.current = fromTab
       }
+      setSettingsCategory(category)
       setSettingsNavSignal((prev) => ({ category, seq: prev.seq + 1 }))
       navigateToTab('settings', { preserveReturn: true, preserveCompanionReturn: true })
     },
@@ -911,6 +920,7 @@ export function App() {
     delayTimesRef.current = {}
     setDelays({})
     resetProbeState()
+    resetLiveTrafficFeed()
     setProxyGroups({ order: [], groups: [], nodes: [] })
     setRulesCount(0)
     setWarnings([])
@@ -971,8 +981,10 @@ export function App() {
         bumpCoreResetKey()
         cancelActiveDelayTests()
         resetProbeState()
+        resetLiveTrafficFeed()
       } else if (options?.forceCoreReset) {
         bumpCoreResetKey()
+        resetLiveTrafficFeed()
       }
     },
     [bumpCoreResetKey, cancelActiveDelayTests, resetProbeState]
@@ -1162,6 +1174,10 @@ export function App() {
         return true
       }
 
+      if (activeTabRef.current === 'proxies' && proxiesBackPopRef.current?.()) {
+        return true
+      }
+
       if (activeTabRef.current === 'network') {
         navigateToTab('settings')
         return true
@@ -1304,6 +1320,9 @@ export function App() {
     if (prevTestUrlEffectRef.current === vpnSettings.testUrl) return
     prevTestUrlEffectRef.current = vpnSettings.testUrl
     cancelActiveDelayTests()
+    // Clear previous endpoint delays immediately so stale numbers never linger if getProxyStates rejects (e.g. VPN OFF).
+    delayTimesRef.current = {}
+    setDelays({})
     const hydrateEpoch = delayHydrateEpochRef.current
     const targetUrl = vpnSettings.testUrl
     let cancelled = false
@@ -1325,24 +1344,29 @@ export function App() {
     [homeLayout]
   )
 
-  // Poll core stats & async process memory while Overview, Settings, or Network (for Tailscale goBytes) is active
-  // Defer initial tab-entry fetch by 380ms so renders never collide with the 280ms nav glide.
+  // Poll core stats & async process memory ONLY when a visible view actually consumes them:
+  // Overview (stats + optional telemetry processMem), Network Lab (stats), or Settings > Core (processMem).
+  // Keeps Settings > General / VPN / Appearance completely free of periodic 6s re-renders during scroll.
   useEffect(() => {
-    if (activeTab !== 'overview' && activeTab !== 'settings' && activeTab !== 'network') return
-    if (activeTab === 'network' && !prefs.labEnabled) return
+    const shouldPollCoreStats =
+      activeTab === 'overview' || (activeTab === 'network' && prefs.labEnabled)
     const shouldPollProcessMem =
-      activeTab === 'settings' || (activeTab === 'overview' && telemetryVisible)
+      (activeTab === 'settings' && settingsCategory === 'core') ||
+      (activeTab === 'overview' && telemetryVisible)
+    if (!shouldPollCoreStats && !shouldPollProcessMem) return
     const pull = () => {
       if (document.hidden) return
-      void concordRpc
-        .getCoreStats()
-        .then((st) => {
-          setStats(st)
-          if (typeof st.rules?.mainCount === 'number' && Number.isFinite(st.rules.mainCount)) {
-            setRulesCount(st.rules.mainCount)
-          }
-        })
-        .catch(() => {})
+      if (shouldPollCoreStats) {
+        void concordRpc
+          .getCoreStats()
+          .then((st) => {
+            setStats(st)
+            if (typeof st.rules?.mainCount === 'number' && Number.isFinite(st.rules.mainCount)) {
+              setRulesCount(st.rules.mainCount)
+            }
+          })
+          .catch(() => {})
+      }
       if (shouldPollProcessMem) {
         void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
       }
@@ -1353,30 +1377,41 @@ export function App() {
       window.clearTimeout(kickoff)
       window.clearInterval(timer)
     }
-  }, [activeTab, prefs.labEnabled, telemetryVisible, applyProcessMem])
+  }, [activeTab, settingsCategory, prefs.labEnabled, telemetryVisible, applyProcessMem])
 
-  // Capture last 15 log lines + Tailscale status ONLY while Companion chat tab is open (0 overhead when closed/OFF)
+  // Capture last 15 log lines ONLY while Companion chat tab is open and foregrounded (0 overhead when closed/hidden/OFF)
   useEffect(() => {
-    if (activeTab !== 'companion' || !vpnSettings.aiEnabled) return
-    let cancelled = false
+    if (activeTab !== 'companion' || !vpnSettings.aiEnabled || appHidden) return
     const unsubLogs = concordRpc.subscribeLogs('info', (batch) => {
       setAiRecentLogs((prev) => [...[...batch].reverse(), ...prev].slice(0, 15))
     })
-    if (!vpnSettings.tailscaleEnabled) {
-      setAiTailscaleState('stopped')
-    } else {
-      void concordRpc
-        .getMeshStatus()
-        .then((st) => {
-          if (!cancelled) setAiTailscaleState(st.state)
-        })
-        .catch(() => {})
-    }
     return () => {
-      cancelled = true
       unsubLogs()
     }
-  }, [activeTab, vpnSettings.aiEnabled, vpnSettings.tailscaleEnabled])
+  }, [activeTab, vpnSettings.aiEnabled, appHidden])
+
+  // Keep Tailscale mesh state fresh for Companion & Settings > Core diagnostics without polling
+  const wantsMeshStatus =
+    vpnSettings.tailscaleEnabled &&
+    !appHidden &&
+    (activeTab === 'companion' || (activeTab === 'settings' && settingsCategory === 'core'))
+  useEffect(() => {
+    if (!vpnSettings.tailscaleEnabled) {
+      setAiTailscaleState('stopped')
+      return
+    }
+    if (!wantsMeshStatus) return
+    let cancelled = false
+    void concordRpc
+      .getMeshStatus()
+      .then((st) => {
+        if (!cancelled) setAiTailscaleState(st.state)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [vpnSettings.tailscaleEnabled, wantsMeshStatus, vpn.state])
 
   const primaryProxyView = useMemo(
     () => resolvePrimaryProxyView(proxyGroups, general.mode, general.selections),
@@ -1399,15 +1434,17 @@ export function App() {
   )
 
   const favoriteNodes = useMemo(() => {
-    const groupNodes = selectableGroup?.all ?? primaryGroup?.all ?? []
+    if (!selectableGroup) return []
+    const groupNodes = selectableGroup.all ?? []
     const pinnedInGroup = pinnedNodes.filter((n) => groupNodes.includes(n))
     if (pinnedInGroup.length > 0) return pinnedInGroup
     return groupNodes.filter((n) => n !== 'DIRECT' && n !== 'REJECT').slice(0, 6)
-  }, [selectableGroup, primaryGroup, pinnedNodes])
+  }, [selectableGroup, pinnedNodes])
 
   const fastestAltNode = useMemo(() => {
-    const groupNodes = selectableGroup?.all ?? primaryGroup?.all ?? []
-    const currentChoice = selectableGroup?.now ?? activeNodeName
+    if (!selectableGroup) return null
+    const groupNodes = selectableGroup.all ?? []
+    const currentChoice = selectableGroup.now ?? activeNodeName
     let best: { name: string; delayMs: number } | null = null
     for (const name of groupNodes) {
       if (
@@ -1424,7 +1461,7 @@ export function App() {
       }
     }
     return best
-  }, [selectableGroup, primaryGroup, activeNodeName, delays])
+  }, [selectableGroup, activeNodeName, delays])
 
   // Empty `names: []` runs all 13 built-in Concord unlock checkers.
   const runServiceProbe = useCallback(async (silent = false): Promise<boolean> => {
@@ -1704,7 +1741,8 @@ export function App() {
         vpnSettingsRef.current = nextSettings
         setVpnSettings(nextSettings)
       } else {
-        return false
+        // Superseded by a newer in-flight write, but this write itself succeeded: do not roll back caller drafts.
+        return true
       }
       if (patch.tailscaleEnabled !== undefined) {
         void concordRpc.getCoreStats().then(setStats).catch(() => {})
@@ -1997,10 +2035,13 @@ export function App() {
   const handleImportUrl = useCallback(
     async (name: string, url: string) => {
       const record = await concordRpc.importProfileUrl(name, url)
-      reloadProfiles()
+      const listed = reloadProfiles()
+      if (listed.activeId !== null && (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED')) {
+        void refreshCoreSnapshot()
+      }
       notifySuccess(`${tRef.current('profiles.imported')}: ${record.name}`)
     },
-    [reloadProfiles]
+    [reloadProfiles, refreshCoreSnapshot]
   )
 
   const handleConfirmDeepLinkImport = useCallback(async () => {
@@ -2033,18 +2074,24 @@ export function App() {
         notifyError(tRef.current('errors.yamlImportFailed'), { description: res.error })
         return
       }
-      reloadProfiles()
+      const listed = reloadProfiles()
       if (res.warnings) setWarnings(res.warnings)
+      if (listed.activeId !== null && (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED')) {
+        void refreshCoreSnapshot()
+      }
       notifySuccess(`${tRef.current('profiles.imported')}: ${res.profile?.name || name}`)
     },
-    [reloadProfiles]
+    [reloadProfiles, refreshCoreSnapshot]
   )
 
   const handlePickNativeProfile = useCallback(async () => {
     try {
       const prof = await concordRpc.pickProfileFile()
       if (prof) {
-        reloadProfiles()
+        const listed = reloadProfiles()
+        if (listed.activeId !== null && (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED')) {
+          void refreshCoreSnapshot()
+        }
         notifySuccess(`${tRef.current('profiles.imported')}: ${prof.name}`)
       }
     } catch (err) {
@@ -2052,7 +2099,7 @@ export function App() {
         description: err instanceof Error ? err.message : undefined,
       })
     }
-  }, [reloadProfiles])
+  }, [reloadProfiles, refreshCoreSnapshot])
 
   const handleSelectProfile = useCallback(
     (id: string) => {
@@ -2866,6 +2913,7 @@ export function App() {
       notifyError(tRef.current('errors.fakeIpFlushFailed'), {
         description: err instanceof Error ? err.message : undefined,
       })
+      throw err
     }
   }, [])
 
@@ -3252,7 +3300,11 @@ export function App() {
                     data-nav-tab={item.id}
                     onClick={() => navigateToTab(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`relative z-10 flex h-[60px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-1 text-center text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out [[data-glass-moving]_&]:transition-none active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:py-0 lg:text-left lg:text-sm ${
+                    className={`relative z-10 flex h-[60px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-1 text-center text-[10px] font-medium ${
+                      railLensEnabled
+                        ? 'transition-transform duration-150 ease-out'
+                        : 'transition-[transform,color] duration-[200ms] ease-out'
+                    } [[data-glass-moving]_&]:transition-none active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:py-0 lg:text-left lg:text-sm ${
                       active
                         ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                         : 'text-[var(--prisme-ink-muted)]'
@@ -3262,7 +3314,7 @@ export function App() {
                       <span
                         aria-hidden="true"
                         data-glass-highlight=""
-                        className="crystal-nav-highlight prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[16px] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0"
+                        className="crystal-nav-highlight pointer-events-none absolute inset-[2px] rounded-[16px] [[data-glass-moving]_&]:!opacity-0"
                       />
                     )}
                     {/* Uniform fixed 28px icon slot encloses the Companion jewel cleanly with 0px baseline shift */}
@@ -3465,6 +3517,7 @@ export function App() {
                     onCancelTestGroup={handleCancelTestGroup}
                     onTogglePin={handleTogglePin}
                     onChangeMode={handleChangeModeSafe}
+                    backPopRef={proxiesBackPopRef}
                   />
                 </Suspense>
               </TabErrorBoundary>
@@ -3594,10 +3647,13 @@ export function App() {
                     bypassDirty={bypassDirty}
                     initialCategory={settingsNavSignal.category}
                     categorySignal={settingsNavSignal}
+                    onCategoryChange={setSettingsCategory}
                     coreResetKey={coreResetKey}
                     prefs={prefs}
                     vpnSettings={vpnSettings}
-                    processMem={processMem}
+                    processMem={
+                      activeTab === 'settings' && settingsCategory === 'core' ? processMem : null
+                    }
                     isDark={isDark}
                     accentHex={accentHex}
                     packs={packs}
@@ -3606,6 +3662,7 @@ export function App() {
                     isNative={concordRpc.isNative}
                     savedAt={settingsSavedAt}
                     labCardFocusSeq={labCardFocusSeq}
+                    onConsumeLabCardFocus={handleConsumeLabCardFocus}
                     onOpenLab={handleOpenLab}
                     onUpdatePrefs={updatePrefs}
                     onUpdateVpnSettings={handleUpdateVpnSettings}
@@ -3696,7 +3753,11 @@ export function App() {
                   data-mobile-nav-tab={item.id}
                   onClick={() => navigateToTab(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`relative z-10 flex h-[56px] min-w-0 cursor-pointer flex-col items-center justify-center gap-[2px] rounded-[22px] px-0 py-1 text-[10px] font-medium transition-[transform,color] duration-[240ms] ease-out [[data-glass-moving]_&]:transition-none active:scale-[0.97] sm:text-[11px] ${
+                  className={`relative z-10 flex h-[56px] min-w-0 cursor-pointer flex-col items-center justify-center gap-[2px] rounded-[22px] px-0 py-1 text-[10px] font-medium ${
+                    mobileLensEnabled
+                      ? 'transition-transform duration-150 ease-out'
+                      : 'transition-[transform,color] duration-[200ms] ease-out'
+                  } [[data-glass-moving]_&]:transition-none active:scale-[0.97] sm:text-[11px] ${
                     active
                       ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                       : 'text-[var(--prisme-ink-muted)]'
@@ -3706,7 +3767,7 @@ export function App() {
                     <span
                       aria-hidden="true"
                       data-glass-highlight=""
-                      className="crystal-nav-highlight prisme-hl-enter pointer-events-none absolute inset-[2px] rounded-[20px] transition-opacity duration-150 [[data-glass-moving]_&]:opacity-0"
+                      className="crystal-nav-highlight pointer-events-none absolute inset-[2px] rounded-[20px] [[data-glass-moving]_&]:!opacity-0"
                     />
                   )}
                   {/* Uniform 30px icon slot encloses the 30px Companion jewel cleanly and aligns all 5 tab labels on one baseline */}

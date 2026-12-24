@@ -222,35 +222,36 @@ class VpnIpcAndMemoryTrimTest {
 
     @Test
     @Suppress("DEPRECATION")
-    fun mainActivityIconCacheIsByteBoundedAt512KiBAndTrimMemoryContractMatches() {
-        assertEquals(512 * 1024, MainActivity.ICON_CACHE_MAX_BYTES)
+    fun mainActivityIconCacheIsByteBoundedAt2MiBAndTrimMemoryContractMatches() {
+        assertEquals(2 * 1024 * 1024, MainActivity.ICON_CACHE_MAX_BYTES)
         assertEquals(72, MainActivity.APP_ICON_SIZE_PX)
         assertEquals(80, MainActivity.APP_ICON_WEBP_QUALITY)
         assertEquals("image/webp", MainActivity.APP_ICON_MIME_TYPE)
+        assertEquals("private, max-age=300", MainActivity.APP_ICON_RESPONSE_HEADERS["Cache-Control"])
         assertEquals(Bitmap.CompressFormat.WEBP_LOSSY, MainActivity.iconCompressFormat(Build.VERSION_CODES.R))
         assertEquals(Bitmap.CompressFormat.WEBP, MainActivity.iconCompressFormat(Build.VERSION_CODES.Q))
 
         // Verify byte-bounded LruCache sizeOf, LRU eviction, zero-byte floor, and evictAll().
         val cache = MainActivity.createIconCache()
-        assertEquals(512 * 1024, cache.maxSize())
+        assertEquals(2 * 1024 * 1024, cache.maxSize())
 
         cache.put("pkg.empty", ByteArray(0))
         assertEquals(1, cache.size())
         cache.evictAll()
         assertEquals(0, cache.size())
 
-        val chunk200k = ByteArray(200 * 1024) { 1 }
-        cache.put("pkg.a", chunk200k)
-        cache.put("pkg.b", ByteArray(200 * 1024) { 2 })
-        assertEquals(400 * 1024, cache.size())
+        val chunk800k = ByteArray(800 * 1024) { 1 }
+        cache.put("pkg.a", chunk800k)
+        cache.put("pkg.b", ByteArray(800 * 1024) { 2 })
+        assertEquals(1600 * 1024, cache.size())
 
-        // Touch pkg.a so pkg.b becomes LRU; inserting 200 KiB more exceeds 512 KiB and must evict pkg.b.
+        // Touch pkg.a so pkg.b becomes LRU; inserting 800 KiB more exceeds 2 MiB and must evict pkg.b.
         assertNotNull(cache.get("pkg.a"))
-        cache.put("pkg.c", ByteArray(200 * 1024) { 3 })
-        assertNull("LRU entry pkg.b must be evicted to stay within 512 KiB budget", cache.get("pkg.b"))
+        cache.put("pkg.c", ByteArray(800 * 1024) { 3 })
+        assertNull("LRU entry pkg.b must be evicted to stay within 2 MiB budget", cache.get("pkg.b"))
         assertNotNull(cache.get("pkg.a"))
         assertNotNull(cache.get("pkg.c"))
-        assertEquals(400 * 1024, cache.size())
+        assertEquals(1600 * 1024, cache.size())
 
         cache.evictAll()
         assertEquals(0, cache.size())
@@ -674,5 +675,204 @@ class VpnIpcAndMemoryTrimTest {
         assertEquals(listOf("setPressure:3", "releaseMemory"), failingOps)
         assertEquals(listOf("core.setPressure(3)"), failingErrors)
         assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun memoryPressureControllerPreservesOutOfOrderEmergencyReleaseOverLowerLevelRace() = runBlocking {
+        val ops = CopyOnWriteArrayList<String>()
+        val controller = VpnIpcServer.MemoryPressureController(
+            isReady = { true },
+            setPressure = { level -> ops.add("setPressure:$level") },
+            releaseMemory = { ops.add("releaseMemory") },
+        )
+
+        // Emergency level=3 release=true allocated first (seq N), but lower level=0/1 raced ahead (seq N+1).
+        val emergencySeq = controller.allocateSeq()
+        val lowerSeq = controller.allocateSeq()
+
+        assertTrue(controller.apply(level = 0, release = false, seq = lowerSeq))
+        assertTrue(
+            "Out-of-order emergency level=3 release=true must NOT be dropped by a lower-level race",
+            controller.apply(level = 3, release = true, seq = emergencySeq),
+        )
+        assertEquals(listOf("setPressure:0", "setPressure:3", "releaseMemory"), ops)
+
+        // Duplicate or lower/equal stale update after emergency must still be dropped.
+        ops.clear()
+        assertFalse(controller.apply(level = 3, release = true, seq = emergencySeq))
+        assertFalse(controller.apply(level = 1, release = false, seq = emergencySeq))
+        assertTrue(ops.isEmpty())
+
+        // Out-of-order level=1 release=true racing behind level=1 release=false still executes releaseMemory().
+        val bgReleaseSeq = controller.allocateSeq()
+        val nonReleaseSeq = controller.allocateSeq()
+        assertTrue(controller.apply(level = 1, release = false, seq = nonReleaseSeq))
+        assertTrue(
+            "Out-of-order release=true must not be dropped by a non-releasing same-level update",
+            controller.apply(level = 1, release = true, seq = bgReleaseSeq),
+        )
+        assertEquals(listOf("setPressure:1", "setPressure:1", "releaseMemory"), ops)
+    }
+
+    @Test
+    fun vpnIpcClientSkipsServiceBindWaitOnlyWhenSocketExistsAndPriorConnectDidNotFail() {
+        val tempDir = java.nio.file.Files.createTempDirectory("vpn_ipc_sock_test").toFile()
+        try {
+            val missing = java.io.File(tempDir, "vpn.ipc.sock")
+            assertFalse(VpnIpcClient.shouldSkipServiceBindWait(missing, priorConnectFailed = false))
+
+            assertTrue(missing.createNewFile())
+            assertTrue(VpnIpcClient.shouldSkipServiceBindWait(missing, priorConnectFailed = false))
+            assertFalse(VpnIpcClient.shouldSkipServiceBindWait(missing, priorConnectFailed = true))
+
+            val dirPath = java.io.File(tempDir, "not_a_socket_dir").apply { mkdirs() }
+            assertFalse(VpnIpcClient.shouldSkipServiceBindWait(dirPath, priorConnectFailed = false))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun backgroundPauseControllerProtectsInFlightPendingCtlAndTearsDownImmediatelyWhenIdle() {
+        val hasPending = AtomicBoolean(false)
+        val disconnectCount = AtomicInteger(0)
+        val failReasons = CopyOnWriteArrayList<String>()
+        val ensureBoundCount = AtomicInteger(0)
+        val resumeWakeupCount = AtomicInteger(0)
+        var scheduledTimeoutAction: (() -> Unit)? = null
+        var timerCancelled = AtomicBoolean(false)
+
+        val controller = VpnIpcClient.BackgroundPauseController(
+            hasPendingCtl = { hasPending.get() },
+            onDisconnectAndUnbind = { disconnectCount.incrementAndGet() },
+            onFailPendingCtl = { reason -> failReasons.add(reason) },
+            onEnsureBound = { ensureBoundCount.incrementAndGet() },
+            onResumeWakeup = { resumeWakeupCount.incrementAndGet() },
+            scheduleGraceTimeout = { _, onTimeout ->
+                scheduledTimeoutAction = onTimeout
+                timerCancelled = AtomicBoolean(false)
+                kotlinx.coroutines.Job().also { job ->
+                    job.invokeOnCompletion { timerCancelled.set(true) }
+                }
+            },
+            graceTimeoutMs = 45_000L,
+        )
+
+        // 1. Idle background pause disconnects & unbinds immediately.
+        controller.requestPause()
+        assertEquals(VpnIpcClient.BackgroundPauseState.PAUSED, controller.currentState())
+        assertEquals(1, disconnectCount.get())
+        assertEquals(listOf("UI process paused in background"), failReasons)
+        assertTrue(controller.resume())
+        assertEquals(VpnIpcClient.BackgroundPauseState.ACTIVE, controller.currentState())
+        assertEquals(1, ensureBoundCount.get())
+        assertEquals(1, resumeWakeupCount.get())
+
+        // 2. Background pause while pendingCtl is in flight enters DRAINING without disconnecting;
+        //    returning to foreground cancels the grace timer and preserves the in-flight request.
+        disconnectCount.set(0)
+        failReasons.clear()
+        hasPending.set(true)
+        controller.requestPause()
+        assertEquals(VpnIpcClient.BackgroundPauseState.DRAINING, controller.currentState())
+        assertTrue(controller.isPausedOrDraining())
+        assertFalse(controller.isHardPaused())
+        assertEquals(0, disconnectCount.get())
+        assertTrue(failReasons.isEmpty())
+
+        assertTrue(controller.resume())
+        assertEquals(VpnIpcClient.BackgroundPauseState.ACTIVE, controller.currentState())
+        assertTrue("Grace timer must be cancelled on resume", timerCancelled.get())
+        // Stale timeout callback firing after resume must be a no-op.
+        scheduledTimeoutAction?.invoke()
+        assertEquals(VpnIpcClient.BackgroundPauseState.ACTIVE, controller.currentState())
+        assertEquals(0, disconnectCount.get())
+
+        // 3. When the last pendingCtl completes while DRAINING, immediately finalizes PAUSED without failing callers.
+        controller.requestPause()
+        assertEquals(VpnIpcClient.BackgroundPauseState.DRAINING, controller.currentState())
+        hasPending.set(false)
+        controller.onPendingCtlDrained()
+        assertEquals(VpnIpcClient.BackgroundPauseState.PAUSED, controller.currentState())
+        assertEquals(1, disconnectCount.get())
+        assertTrue("Clean drain must not fail completed ctl calls", failReasons.isEmpty())
+        assertTrue(controller.resume())
+
+        // 4. If grace timeout expires while pendingCtl is still blocked, tears down and fails pendingCtl.
+        disconnectCount.set(0)
+        failReasons.clear()
+        hasPending.set(true)
+        controller.requestPause()
+        assertEquals(VpnIpcClient.BackgroundPauseState.DRAINING, controller.currentState())
+        scheduledTimeoutAction?.invoke()
+        assertEquals(VpnIpcClient.BackgroundPauseState.PAUSED, controller.currentState())
+        assertEquals(1, disconnectCount.get())
+        assertEquals(listOf("UI process paused in background"), failReasons)
+    }
+
+    @Test
+    fun webPageDeliveryCoordinatorGuardsColdStartIntentsAndPageEpochAcrossReloads() {
+        val delivery = PrismeConcordBridge.WebPageDeliveryCoordinator()
+        val epoch1 = delivery.onPageStartedOrWebViewAttached()
+        assertFalse(delivery.isPageLoaded())
+
+        // 1. Cold-start intents queued before onPageFinished must NOT be pushed or cleared early.
+        val deepLinkJson = """{"url":"https://example.com/sub.yaml","name":"Tokyo"}"""
+        delivery.queueDeepLink(deepLinkJson)
+        delivery.queueOpenTab("profiles")
+        assertNull(delivery.beginDeepLinkPushOnMain(epoch1))
+        assertNull(delivery.beginOpenTabPushOnMain(epoch1))
+        assertEquals(deepLinkJson, delivery.peekDeepLink())
+        assertEquals("profiles", delivery.peekOpenTab())
+
+        // React mount pull consumes intact payloads cleanly.
+        assertEquals(deepLinkJson, delivery.consumeDeepLink())
+        assertEquals("profiles", delivery.consumeOpenTab())
+        assertNull(delivery.consumeDeepLink())
+        assertNull(delivery.consumeOpenTab())
+
+        // 2. After onPageFinished, failed JS push (delivered=false) keeps payload intact;
+        //    successful push consumes only matching payload and requests retry if a newer one arrived.
+        delivery.onPageFinished()
+        delivery.queueDeepLink(deepLinkJson)
+        val firstPush = delivery.beginDeepLinkPushOnMain(epoch1)
+        assertEquals(deepLinkJson, firstPush)
+        assertEquals("Peek must remain populated while evaluateJavascript is in flight", deepLinkJson, delivery.peekDeepLink())
+        assertNull("Duplicate concurrent push for identical payload is coalesced", delivery.beginDeepLinkPushOnMain(epoch1))
+        assertFalse(delivery.completeDeepLinkPushOnMain(epoch1, deepLinkJson, delivered = false))
+        assertEquals(deepLinkJson, delivery.peekDeepLink())
+
+        val secondPush = delivery.beginDeepLinkPushOnMain(epoch1)
+        assertEquals(deepLinkJson, secondPush)
+        val newerDeepLink = """{"url":"https://example.com/new.yaml","name":"Osaka"}"""
+        delivery.queueDeepLink(newerDeepLink)
+        assertTrue(
+            "Completion of old payload while a newer payload is queued must request retry without consuming newer payload",
+            delivery.completeDeepLinkPushOnMain(epoch1, deepLinkJson, delivered = true),
+        )
+        assertEquals(newerDeepLink, delivery.peekDeepLink())
+        assertEquals(newerDeepLink, delivery.beginDeepLinkPushOnMain(epoch1))
+        assertFalse(delivery.completeDeepLinkPushOnMain(epoch1, newerDeepLink, delivered = true))
+        assertNull(delivery.peekDeepLink())
+
+        // 3. P2-1: Stale onIpcReconnected(gen=5) callback from epoch1 completing AFTER reload (epoch2)
+        //    must NOT advance epoch2's lastDeliveredGeneration.
+        assertTrue(delivery.beginIpcReconnectOnMain(epoch1, generation = 5))
+        val epoch2 = delivery.onPageStartedOrWebViewAttached()
+        delivery.resetMainThreadInFlight(epoch2)
+        // Stale epoch1 callback arrives late with delivered=true.
+        delivery.completeIpcReconnectOnMain(epoch1, generation = 5, delivered = true)
+        assertEquals(0, delivery.lastDeliveredGeneration())
+        // Stale getBridgeInfo() from epoch1 also cannot advance epoch2.
+        delivery.recordObservedReadyGeneration(epoch1, generation = 5)
+        assertEquals(0, delivery.lastDeliveredGeneration())
+
+        // New page (epoch2) receives onIpcReconnected(gen=5) cleanly onPageFinished.
+        delivery.onPageFinished()
+        assertTrue(delivery.shouldScheduleIpcReconnect(5))
+        assertTrue(delivery.beginIpcReconnectOnMain(epoch2, generation = 5))
+        delivery.completeIpcReconnectOnMain(epoch2, generation = 5, delivered = true)
+        assertEquals(5, delivery.lastDeliveredGeneration())
+        assertFalse(delivery.shouldScheduleIpcReconnect(5))
     }
 }
