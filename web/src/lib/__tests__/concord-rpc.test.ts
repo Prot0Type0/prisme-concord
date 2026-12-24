@@ -192,8 +192,8 @@ describe('ConcordRpcClient native streams, $/credit, $/cancel, and IPC reconnect
   it('enforces strict GitHub HTTPS whitelist in openExternalUrl and exposes getAppMeta defaults', () => {
     const client = new ConcordRpcClient()
     const meta = client.getAppMeta()
-    expect(meta.versionName).toBe('0.5.0')
-    expect(meta.versionCode).toBe(16)
+    expect(meta.versionName).toBe('0.5.1')
+    expect(meta.versionCode).toBe(17)
     expect(meta.githubRepo).toBe('Prot0Type0/prisme-concord')
     expect(DEFAULT_VPN_SETTINGS.aiEnabled).toBe(true)
 
