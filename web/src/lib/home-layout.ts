@@ -9,13 +9,14 @@ export interface HomeWidgetConfig {
 }
 
 export const HOME_LAYOUT_STORAGE_KEY = 'prisme-home-layout-v1'
+export const HOME_LAYOUT_MIGRATION_KEY = 'prisme-home-layout-v2-migrated'
 
 export const DEFAULT_HOME_LAYOUT: readonly HomeWidgetConfig[] = [
   { id: 'vpn', size: 'full', visible: true },
   { id: 'throughput', size: 'half', visible: true },
   { id: 'probe', size: 'half', visible: true },
-  { id: 'companion', size: 'full', visible: true },
   { id: 'telemetry', size: 'full', visible: true },
+  { id: 'companion', size: 'full', visible: false },
 ]
 
 const CANONICAL_MAP = new Map<HomeWidgetId, HomeWidgetConfig>(
@@ -80,8 +81,39 @@ export function normalizeHomeLayout(raw: unknown): HomeWidgetConfig[] {
 export function loadHomeLayout(): HomeWidgetConfig[] {
   try {
     const raw = localStorage.getItem(HOME_LAYOUT_STORAGE_KEY)
-    if (!raw) return DEFAULT_HOME_LAYOUT.map((w) => ({ ...w }))
-    return normalizeHomeLayout(JSON.parse(raw))
+    const migratedFlag = localStorage.getItem(HOME_LAYOUT_MIGRATION_KEY) === '1'
+
+    if (raw === null) {
+      try {
+        localStorage.setItem(HOME_LAYOUT_MIGRATION_KEY, '1')
+      } catch {
+        // ignore storage errors
+      }
+      return DEFAULT_HOME_LAYOUT.map((w) => ({ ...w }))
+    }
+
+    let parsed: unknown = null
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      parsed = null
+    }
+    const normalized = normalizeHomeLayout(parsed)
+
+    if (!migratedFlag) {
+      const migrated = normalizeHomeLayout(
+        normalized.map((w) => (w.id === 'companion' ? { ...w, visible: false } : w))
+      )
+      try {
+        localStorage.setItem(HOME_LAYOUT_STORAGE_KEY, JSON.stringify(migrated))
+        localStorage.setItem(HOME_LAYOUT_MIGRATION_KEY, '1')
+      } catch {
+        // ignore storage errors
+      }
+      return migrated
+    }
+
+    return normalized
   } catch {
     return DEFAULT_HOME_LAYOUT.map((w) => ({ ...w }))
   }

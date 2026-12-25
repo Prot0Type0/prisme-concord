@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "prisme-hime",
+  "name": "Hime · Prisme",
+  "version": "1.2.0",
+  "author": "Prisme Concord",
+  "license": "CC-BY-4.0",
+  "companion": {
+    "displayName": "Hime",
+    "live2dManifest": "companion/manifest.json",
+    "fallbackSprite": "companion/sprites/idle.webp",
+    "defaultVariant": "daylight",
+    "variants": [
+      {
+        "id": "daylight",
+        "label": "Champagne Pearl",
+        "themeHint": "light"
+      },
+      {
+        "id": "obsidian",
+        "label": "Obsidian Night",
+        "themeHint": "dark"
+      }
+    ]
+  }
+}

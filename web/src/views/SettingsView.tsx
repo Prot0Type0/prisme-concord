@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  Activity,
   AlertTriangle,
   Check,
   ChevronRight,
@@ -26,6 +27,8 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
+import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider'
+import { Switch } from '@/components/liquid-glass/controls/Switch'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import {
@@ -46,7 +49,8 @@ import { ScrollSafeSlider } from '@/components/ScrollSafeSlider'
 import { concordRpc, isPublicHttpUrl, validateAiBaseUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
 import { GLASS_TAB_HIGHLIGHT, HERO_OPTICS, MODAL_OPTICS } from '@/lib/glass-optics'
-import { useI18n, type LanguagePreference, type ResolvedLocale } from '@/lib/i18n'
+import { useI18n, type LanguagePreference } from '@/lib/i18n'
+import type { LocalLabSubTab } from '@/lib/local-companion'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import {
   ACCENT_PRESETS,
@@ -101,37 +105,6 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
     // ignore
   }
   return false
-}
-
-/**
- * View-local plain-language helper copy for expert maintenance actions. Kept here (not in the
- * shared dictionary) because it only explains controls rendered by this view.
- */
-const SETTINGS_HELP_COPY: Record<
-  ResolvedLocale,
-  { dns: string; fakeIp: string; geo: string; pressure: string; ipv6: string }
-> = {
-  en: {
-    dns: 'Drops cached DNS answers so the next lookup resolves fresh.',
-    fakeIp: 'Resets the Fake-IP pool when apps keep reaching stale addresses.',
-    geo: 'Downloads the latest GeoIP / GeoSite data used by routing rules.',
-    pressure: 'Asks the core to shed caches as if Android reported low memory.',
-    ipv6: 'Also routes IPv6 traffic through the Concord tunnel.',
-  },
-  'zh-CN': {
-    dns: '清除已缓存的 DNS 结果，下次解析将重新查询。',
-    fakeIp: '当应用持续连到过期地址时，重置 Fake-IP 地址池。',
-    geo: '下载分流规则所用的最新 GeoIP / GeoSite 数据。',
-    pressure: '模拟 Android 低内存通知，让核心主动收缩缓存。',
-    ipv6: '让 IPv6 流量同样经由 Concord 隧道路由。',
-  },
-  ja: {
-    dns: 'キャッシュ済みの DNS 応答を破棄し、次回の名前解決を最新化します。',
-    fakeIp: 'アプリが古いアドレスへ接続し続ける場合に Fake-IP プールをリセットします。',
-    geo: 'ルーティングルールが参照する GeoIP / GeoSite データを最新版に更新します。',
-    pressure: 'Android の低メモリ通知と同様に、コアへキャッシュ縮小を指示します。',
-    ipv6: 'IPv6 通信も Concord トンネル経由でルーティングします。',
-  },
 }
 
 /** Strips internal RPC identifiers such as "(core.setPressure)" from user-facing labels. */
@@ -295,6 +268,9 @@ interface SettingsViewProps {
   accentHex: string
   packs: InstalledPack[]
   activePackId: string | null
+  presetAvatarEnabled?: boolean
+  onSetPresetAvatarEnabled?: (enabled: boolean) => void
+  builtinPresetPack?: InstalledPack
   bypassCount?: number
   isNative: boolean
   savedAt: number
@@ -307,6 +283,7 @@ interface SettingsViewProps {
   onOpenAiChat?: () => void
   onOpenProfiles?: () => void
   onOpenLab?: () => void
+  onOpenNetworkInspector?: (subTab: LocalLabSubTab) => void
   labCardFocusSeq?: number
   onConsumeLabCardFocus?: () => void
   onClearDnsCache: () => Promise<void>
@@ -350,6 +327,9 @@ export const SettingsView = memo(function SettingsView({
   accentHex,
   packs,
   activePackId,
+  presetAvatarEnabled,
+  onSetPresetAvatarEnabled,
+  builtinPresetPack,
   bypassCount = 0,
   isNative,
   savedAt,
@@ -362,6 +342,7 @@ export const SettingsView = memo(function SettingsView({
   onOpenAiChat,
   onOpenProfiles,
   onOpenLab,
+  onOpenNetworkInspector,
   labCardFocusSeq = 0,
   onConsumeLabCardFocus,
   onClearDnsCache,
@@ -378,10 +359,9 @@ export const SettingsView = memo(function SettingsView({
   onActivatePack,
   onDeletePack,
 }: SettingsViewProps) {
-  const { t, locale, langPref, setLangPref } = useI18n()
+  const { t, langPref, setLangPref } = useI18n()
   const staticGlassLive = isActive && !appHidden && !prefs.reducedEffects
   const buttonGlassLive = staticGlassLive && tabSettled
-  const helpCopy = SETTINGS_HELP_COPY[locale] ?? SETTINGS_HELP_COPY.en
   const renderCountRef = useRef(0)
   renderCountRef.current += 1
   const [category, setCategory] = useState<SettingsCategory>(
@@ -1147,14 +1127,12 @@ export const SettingsView = memo(function SettingsView({
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
               <GlassToggle
                 label={t('settings.general.autoConnect')}
-                description={t('settings.general.autoConnectDesc')}
                 color={accentHex}
                 checked={vpnSettings.autoConnect}
                 onChange={(checked) => onUpdateVpnSettings({ autoConnect: checked })}
               />
               <GlassToggle
                 label={t('settings.general.notifSpeed')}
-                description={t('settings.general.notifSpeedDesc')}
                 color={accentHex}
                 checked={vpnSettings.showNotificationSpeed}
                 onChange={(checked) => onUpdateVpnSettings({ showNotificationSpeed: checked })}
@@ -1162,12 +1140,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
 
             <div className="flex flex-col gap-3 border-t border-[var(--prisme-border)] pt-4">
-              <div>
-                <h3 className="text-sm font-semibold">{t('settings.general.backupTitle')}</h3>
-                <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                  {t('settings.general.backupDesc')}
-                </p>
-              </div>
+              <h3 className="text-sm font-semibold">{t('settings.general.backupTitle')}</h3>
               <div className="flex flex-wrap gap-2.5">
                 <GlassPillButton
                   size="md"
@@ -1294,32 +1267,80 @@ export const SettingsView = memo(function SettingsView({
               />
             </div>
 
-            <ScrollSafeSlider
-              label={t('settings.general.delayTimeout')}
-              min={1500}
-              max={15000}
-              step={500}
-              value={draftTimeoutMs}
-              color={accentHex}
-              formatValue={(v) => `${v} ms`}
-              onChange={(v) => {
-                setDraftTimeoutMs(v)
-                scheduleVpnPatch({ testTimeoutMs: v })
-              }}
-            />
+            {staticGlassLive ? (
+              <div className="w-full [&>*]:max-w-none">
+                <RangeSlider
+                  label={t('settings.general.delayTimeout')}
+                  min={1500}
+                  max={15000}
+                  step={500}
+                  value={draftTimeoutMs}
+                  color={accentHex}
+                  size="md"
+                  showValue
+                  onChange={(v) => {
+                    setDraftTimeoutMs(v)
+                    if (
+                      v !== vpnSettingsRef.current.testTimeoutMs ||
+                      'testTimeoutMs' in pendingVpnPatchRef.current
+                    ) {
+                      scheduleVpnPatch({ testTimeoutMs: v })
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <ScrollSafeSlider
+                label={t('settings.general.delayTimeout')}
+                min={1500}
+                max={15000}
+                step={500}
+                value={draftTimeoutMs}
+                color={accentHex}
+                formatValue={(v) => `${v} ms`}
+                onChange={(v) => {
+                  setDraftTimeoutMs(v)
+                  scheduleVpnPatch({ testTimeoutMs: v })
+                }}
+              />
+            )}
 
-            <ScrollSafeSlider
-              label={t('settings.general.delayConcurrency')}
-              min={1}
-              max={32}
-              step={1}
-              value={draftConcurrency}
-              color={accentHex}
-              onChange={(v) => {
-                setDraftConcurrency(v)
-                scheduleVpnPatch({ testConcurrency: v })
-              }}
-            />
+            {staticGlassLive ? (
+              <div className="w-full [&>*]:max-w-none">
+                <RangeSlider
+                  label={t('settings.general.delayConcurrency')}
+                  min={1}
+                  max={32}
+                  step={1}
+                  value={draftConcurrency}
+                  color={accentHex}
+                  size="md"
+                  showValue
+                  onChange={(v) => {
+                    setDraftConcurrency(v)
+                    if (
+                      v !== vpnSettingsRef.current.testConcurrency ||
+                      'testConcurrency' in pendingVpnPatchRef.current
+                    ) {
+                      scheduleVpnPatch({ testConcurrency: v })
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <ScrollSafeSlider
+                label={t('settings.general.delayConcurrency')}
+                min={1}
+                max={32}
+                step={1}
+                value={draftConcurrency}
+                color={accentHex}
+                onChange={(v) => {
+                  setDraftConcurrency(v)
+                  scheduleVpnPatch({ testConcurrency: v })
+                }}
+              />
+            )}
           </section>
 
           {/* Optional BYOK AI Companion (Default OFF · Isolated Native HTTPS · Explicit Confirmation) */}
@@ -1342,9 +1363,6 @@ export const SettingsView = memo(function SettingsView({
                     </span>
                   )}
                 </h2>
-                <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                  {t('settings.ai.sub')}
-                </p>
               </div>
               {vpnSettings.aiHasApiKey ? (
                 <span
@@ -1368,7 +1386,6 @@ export const SettingsView = memo(function SettingsView({
             <div className="bento-subpanel rounded-[var(--r-tile)] p-4">
               <GlassToggle
                 label={t('settings.ai.enable')}
-                description={t('settings.ai.enableDesc')}
                 color={accentHex}
                 checked={vpnSettings.aiEnabled}
                 onChange={(checked) => onUpdateVpnSettings({ aiEnabled: checked })}
@@ -1380,16 +1397,6 @@ export const SettingsView = memo(function SettingsView({
                 data-ai-settings-body=""
                 className="grid grid-cols-1 gap-4 border-t border-[var(--prisme-border)] pt-4 min-[720px]:grid-cols-2"
               >
-                {!vpnSettings.aiHasApiKey && (
-                  <p
-                    data-ai-local-ready-hint=""
-                    className="flex items-start gap-2 rounded-[var(--r-tile)] border border-emerald-500/20 bg-emerald-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-emerald-800 [word-break:auto-phrase] min-[720px]:col-span-2 dark:text-emerald-300"
-                  >
-                    <Sparkles className="mt-0.5 size-3.5 shrink-0" />
-                    <span>{t('settings.ai.localReadyHint')}</span>
-                  </p>
-                )}
-
                 <div className="flex flex-col gap-3">
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium">{t('settings.ai.provider')}</span>
@@ -1408,8 +1415,10 @@ export const SettingsView = memo(function SettingsView({
                             setFetchingModels(false)
                             aiDraftsRef.current.baseUrl = ''
                             aiDraftsRef.current.model = ''
+                            aiDraftsRef.current.apiKey = ''
                             setDraftAiBaseUrl('')
                             setDraftAiModel('')
+                            setDraftAiKey('')
                             void enqueueAiOp(() =>
                               commitVpnSettings({ aiProvider: v, aiBaseUrl: '', aiModel: '' })
                             )
@@ -1433,8 +1442,10 @@ export const SettingsView = memo(function SettingsView({
                             setFetchingModels(false)
                             aiDraftsRef.current.baseUrl = ''
                             aiDraftsRef.current.model = ''
+                            aiDraftsRef.current.apiKey = ''
                             setDraftAiBaseUrl('')
                             setDraftAiModel('')
+                            setDraftAiKey('')
                             void enqueueAiOp(() =>
                               commitVpnSettings({ aiProvider: v, aiBaseUrl: '', aiModel: '' })
                             )
@@ -1626,10 +1637,6 @@ export const SettingsView = memo(function SettingsView({
                         </GlassPillButton>
                       )}
                     </div>
-
-                    <p className="text-[11px] leading-snug text-[var(--prisme-ink-muted)]">
-                      {t('settings.ai.apiKeyHint')}
-                    </p>
                   </div>
 
                   <div className="flex flex-col gap-1.5">
@@ -1942,21 +1949,18 @@ export const SettingsView = memo(function SettingsView({
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
               <GlassToggle
                 label={t('settings.vpn.ipv6')}
-                description={helpCopy.ipv6}
                 color={accentHex}
                 checked={vpnSettings.ipv6}
                 onChange={(checked) => commitVpnSettings({ ipv6: checked })}
               />
               <GlassToggle
                 label={t('settings.vpn.bypassLan')}
-                description={t('settings.vpn.bypassLanDesc')}
                 color={accentHex}
                 checked={vpnSettings.bypassLan}
                 onChange={(checked) => commitVpnSettings({ bypassLan: checked })}
               />
               <GlassToggle
                 label={t('settings.vpn.allowLan')}
-                description={t('settings.vpn.allowLanDesc')}
                 color={accentHex}
                 checked={vpnSettings.allowLan}
                 onChange={(checked) => commitVpnSettings({ allowLan: checked })}
@@ -2153,21 +2157,6 @@ export const SettingsView = memo(function SettingsView({
                   </LiteActionButton>
                 )}
               </div>
-
-              <div className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
-                <p>
-                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.clearDns')}:</strong>{' '}
-                  {helpCopy.dns}
-                </p>
-                <p>
-                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.flushFakeIp')}:</strong>{' '}
-                  {helpCopy.fakeIp}
-                </p>
-                <p>
-                  <strong className="font-medium text-[var(--prisme-ink)]">{t('settings.vpn.updateGeo')}:</strong>{' '}
-                  {helpCopy.geo}
-                </p>
-              </div>
             </div>
           </section>
         </div>
@@ -2251,14 +2240,12 @@ export const SettingsView = memo(function SettingsView({
             <div className="flex flex-col gap-4 border-t border-[var(--prisme-border)] pt-4">
               <GlassToggle
                 label={t('settings.core.unifiedDelay')}
-                description={t('settings.core.unifiedDelayDesc')}
                 color={accentHex}
                 checked={vpnSettings.unifiedDelay}
                 onChange={(checked) => onUpdateVpnSettings({ unifiedDelay: checked })}
               />
               <GlassToggle
                 label={t('settings.core.tcpConcurrent')}
-                description={t('settings.core.tcpConcurrentDesc')}
                 color={accentHex}
                 checked={vpnSettings.tcpConcurrent}
                 onChange={(checked) => onUpdateVpnSettings({ tcpConcurrent: checked })}
@@ -2268,12 +2255,7 @@ export const SettingsView = memo(function SettingsView({
 
           <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
             <div className="flex flex-col gap-3 min-[480px]:flex-row min-[480px]:items-start min-[480px]:justify-between">
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold">{t('settings.core.memoryTitle')}</h2>
-                <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                  {t('settings.core.memoryDesc')}
-                </p>
-              </div>
+              <h2 className="min-w-0 text-base font-semibold">{t('settings.core.memoryTitle')}</h2>
               <GlassPillButton
                 size="sm"
                 icon={<RefreshCw className="size-3.5" />}
@@ -2387,9 +2369,6 @@ export const SettingsView = memo(function SettingsView({
                   ]}
                 />
               )}
-              <p className="px-1 text-[11px] leading-snug text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                {helpCopy.pressure}
-              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -2589,7 +2568,6 @@ export const SettingsView = memo(function SettingsView({
 
                 <GlassToggle
                   label={t('studio.batterySaver')}
-                  description={t('studio.batterySaverDesc')}
                   color={accentHex}
                   checked={prefs.reducedEffects}
                   onChange={(checked) => {
@@ -2779,117 +2757,186 @@ export const SettingsView = memo(function SettingsView({
                 />
               </div>
 
-              <div className="flex flex-col gap-2.5">
-                <div
-                  className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-4 min-[480px]:flex-row min-[480px]:items-center min-[480px]:justify-between"
-                  style={
-                    activePackId === null
-                      ? {
-                          borderColor: accentHex,
-                          boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 40%, transparent)`,
-                        }
-                      : undefined
-                  }
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold">{t('studio.builtinName')}</span>
-                      <span className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] font-medium dark:bg-white/[0.1]">
-                        {t('studio.builtinTag')}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                      {t('studio.builtinDesc')}
-                    </p>
-                  </div>
+              {(() => {
+                const activePack = packs.find((p) => p.id === activePackId) ?? null
+                const isCustomPackActive =
+                  activePack !== null &&
+                  (activePack.source === 'native' || activePack.source === 'browser')
+                const isMinimalActive = !isCustomPackActive && presetAvatarEnabled === false
+                const isPresetHimeActive = !isCustomPackActive && presetAvatarEnabled !== false
+                const customPacks = packs.filter(
+                  (p) =>
+                    p.source !== 'preset' &&
+                    (!builtinPresetPack || p.id !== builtinPresetPack.id)
+                )
 
-                  <GlassPillButton
-                    size="md"
-                    tone={activePackId === null ? 'active' : 'default'}
-                    onClick={() => onActivatePack(null)}
-                  >
-                    {activePackId === null ? t('profiles.active') : t('studio.use')}
-                  </GlassPillButton>
-                </div>
-
-                {packs.map((pack) => {
-                  const isActive = pack.id === activePackId
-                  const hasWallpapers = Boolean(
-                    pack.manifest.wallpapers && Object.values(pack.manifest.wallpapers).some(Boolean)
-                  )
-                  // Only a declared Live2D rig earns the WebGL badge (unused `variants` must not)
-                  const hasLive2d = Boolean(pack.manifest.companion?.live2dManifest)
-                  return (
-                    <div
-                      key={pack.id}
-                      className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-4"
+                return (
+                  <div className="flex flex-col gap-2.5">
+                    <button
+                      type="button"
+                      data-avatar-source="minimal"
+                      aria-pressed={isMinimalActive}
+                      onClick={() => {
+                        onActivatePack(null)
+                        onSetPresetAvatarEnabled?.(false)
+                      }}
+                      className="bento-subpanel flex min-h-[52px] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-tile)] px-4 py-3 text-left transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.99]"
                       style={
-                        isActive
+                        isMinimalActive
                           ? {
                               borderColor: accentHex,
-                              boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 40%, transparent)`,
+                              backgroundColor: `color-mix(in srgb, ${accentHex} 10%, transparent)`,
+                              boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 38%, transparent)`,
                             }
                           : undefined
                       }
                     >
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold">{pack.name}</p>
-                        <p className="mt-0.5 text-xs text-[var(--prisme-ink-muted)]">
-                          {pack.author || t('stage.localArchive')} · v{pack.manifest.schemaVersion}
-                        </p>
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {hasWallpapers && (
-                            <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] font-medium dark:bg-white/[0.1]">
-                              {t('studio.multiAspectWallpaper')}
-                            </span>
-                          )}
-                          {hasLive2d && (
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: 'var(--prisme-accent-ink)' }}
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className="grid size-8 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] bg-black/[0.04] text-[var(--prisme-ink-muted)] dark:bg-white/[0.06]"
+                        >
+                          <Palette className="size-4" />
+                        </span>
+                        <span className="min-w-0 truncate text-sm font-semibold text-[var(--prisme-ink)]">
+                          {t('studio.minimalModeName')}
+                        </span>
+                      </span>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                          isMinimalActive
+                            ? 'bg-[var(--prisme-accent-soft)] text-[var(--prisme-accent-ink)]'
+                            : 'bg-black/[0.05] text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]'
+                        }`}
+                      >
+                        {isMinimalActive && <Check className="size-3 shrink-0" />}
+                        <span>{isMinimalActive ? t('profiles.active') : t('studio.use')}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-avatar-source="preset-hime"
+                      aria-pressed={isPresetHimeActive}
+                      onClick={() => {
+                        onActivatePack(null)
+                        onSetPresetAvatarEnabled?.(true)
+                      }}
+                      className="bento-subpanel flex min-h-[52px] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-tile)] px-4 py-3 text-left transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.99]"
+                      style={
+                        isPresetHimeActive
+                          ? {
+                              borderColor: accentHex,
+                              backgroundColor: `color-mix(in srgb, ${accentHex} 10%, transparent)`,
+                              boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 38%, transparent)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className="grid size-8 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] bg-[var(--prisme-accent-soft)] text-[var(--prisme-accent-ink)]"
+                        >
+                          <Sparkles className="size-4" />
+                        </span>
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-semibold text-[var(--prisme-ink)]">
+                            {t('studio.presetHimeName')}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium whitespace-nowrap"
+                            style={{
+                              backgroundColor: 'var(--prisme-accent-soft)',
+                              color: 'var(--prisme-accent-ink)',
+                            }}
+                          >
+                            {t('studio.presetHimeTag')}
+                          </span>
+                        </span>
+                      </span>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                          isPresetHimeActive
+                            ? 'bg-[var(--prisme-accent-soft)] text-[var(--prisme-accent-ink)]'
+                            : 'bg-black/[0.05] text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]'
+                        }`}
+                      >
+                        {isPresetHimeActive && <Check className="size-3 shrink-0" />}
+                        <span>{isPresetHimeActive ? t('profiles.active') : t('studio.use')}</span>
+                      </span>
+                    </button>
+
+                    {customPacks.map((pack) => {
+                      const isActive = pack.id === activePackId
+                      const hasWallpapers = Boolean(
+                        pack.manifest.wallpapers &&
+                          Object.values(pack.manifest.wallpapers).some(Boolean)
+                      )
+                      // Only a declared Live2D rig earns the WebGL badge (unused `variants` must not)
+                      const hasLive2d = Boolean(pack.manifest.companion?.live2dManifest)
+                      return (
+                        <div
+                          key={pack.id}
+                          data-avatar-source="custom"
+                          className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-4"
+                          style={
+                            isActive
+                              ? {
+                                  borderColor: accentHex,
+                                  boxShadow: `0 0 0 1px color-mix(in srgb, ${accentHex} 40%, transparent)`,
+                                }
+                              : undefined
+                          }
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold">{pack.name}</p>
+                            <p className="mt-0.5 text-xs text-[var(--prisme-ink-muted)]">
+                              {pack.author || t('stage.localArchive')} · v{pack.manifest.schemaVersion}
+                            </p>
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {hasWallpapers && (
+                                <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] font-medium dark:bg-white/[0.1]">
+                                  {t('studio.multiAspectWallpaper')}
+                                </span>
+                              )}
+                              {hasLive2d && (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                  style={{
+                                    backgroundColor: 'var(--prisme-accent-soft)',
+                                    color: 'var(--prisme-accent-ink)',
+                                  }}
+                                >
+                                  <Layers className="size-2.5" />
+                                  WebGL Live2D
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--prisme-border)] pt-2.5">
+                            <GlassPillButton
+                              size="sm"
+                              tone={isActive ? 'active' : 'default'}
+                              onClick={() => onActivatePack(isActive ? null : pack.id)}
                             >
-                              <Layers className="size-2.5" />
-                              WebGL Live2D
-                            </span>
-                          )}
+                              {isActive ? t('profiles.active') : t('studio.activate')}
+                            </GlassPillButton>
+                            <GlassPillButton
+                              size="sm"
+                              icon={<Trash2 className="size-3.5" />}
+                              onClick={() => setPendingDeletePack(pack)}
+                            >
+                              {t('studio.remove')}
+                            </GlassPillButton>
+                          </div>
                         </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--prisme-border)] pt-2.5">
-                        <GlassPillButton
-                          size="sm"
-                          tone={isActive ? 'active' : 'default'}
-                          onClick={() => onActivatePack(isActive ? null : pack.id)}
-                        >
-                          {isActive ? t('profiles.active') : t('studio.activate')}
-                        </GlassPillButton>
-                        <GlassPillButton
-                          size="sm"
-                          icon={<Trash2 className="size-3.5" />}
-                          onClick={() => setPendingDeletePack(pack)}
-                        >
-                          {t('studio.remove')}
-                        </GlassPillButton>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-
-              <div className="bento-subpanel rounded-[var(--r-tile)] p-4 text-xs">
-                <p className="font-semibold">{t('studio.specTitle')}</p>
-                <pre className="mt-2 overflow-x-auto rounded-[var(--r-inset)] bg-black/[0.05] p-3 font-mono text-[11px] leading-relaxed dark:bg-white/[0.06]">
-{`my-pack.zip
-├── pack.json         # schemaVersion: 1
-├── wallpapers/       # desktop/fold/mobile .webp
-└── companion/
-    ├── manifest.json # Soft-mesh Live2D rig
-    └── layers/*.webp # RGBA textures <= 512px`}
-                </pre>
-                <p className="mt-2 text-[11px] text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                  {t('studio.specFoot')}
-                </p>
-              </div>
+                      )
+                    })}
+                  </div>
+                )
+              })()}
             </section>
           </div>
         </div>
@@ -2903,31 +2950,70 @@ export const SettingsView = memo(function SettingsView({
           labCardHighlighted ? 'ring-2 ring-[var(--prisme-accent)]' : ''
         }`}
       >
-        <div className="flex items-start gap-3">
+        <div className="flex items-center gap-3">
           <div
             aria-hidden="true"
             className="grid size-10 shrink-0 place-items-center rounded-[var(--r-inset)] border border-[var(--prisme-border)] bg-[var(--prisme-accent-soft)] text-[var(--prisme-accent-ink)] shadow-[inset_0_1px_0_color-mix(in_srgb,var(--crystal-hi)_62%,transparent)]"
           >
             <FlaskConical className="size-4" />
           </div>
-          <div className="min-w-0 flex-1">
-            <h2 className="text-base font-semibold tracking-tight text-[var(--prisme-ink)]">
-              {t('settings.lab.title')}
-            </h2>
-            <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-              {t('settings.lab.desc')}
-            </p>
-          </div>
+          <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight text-[var(--prisme-ink)]">
+            {t('settings.lab.title')}
+          </h2>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            data-settings-open-network=""
+            onClick={() => onOpenNetworkInspector?.('connections')}
+            className="crystal-glass-btn lg-press flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-tile)] px-3.5 text-sm font-semibold text-[var(--prisme-ink)]"
+          >
+            <span className="relative z-10 flex min-w-0 items-center gap-2">
+              <Activity className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
+              <span className="truncate">{t('lab.tab.flows')}</span>
+            </span>
+            <ChevronRight className="relative z-10 size-4 shrink-0 text-[var(--prisme-ink-muted)]" />
+          </button>
+
+          <button
+            type="button"
+            data-settings-open-dns=""
+            onClick={() => onOpenNetworkInspector?.('dns')}
+            className="crystal-glass-btn lg-press flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-tile)] px-3.5 text-sm font-semibold text-[var(--prisme-ink)]"
+          >
+            <span className="relative z-10 flex min-w-0 items-center gap-2">
+              <Globe className="size-4 shrink-0 text-[var(--prisme-accent-ink)]" />
+              <span className="truncate">{t('lab.tab.dns')}</span>
+            </span>
+            <ChevronRight className="relative z-10 size-4 shrink-0 text-[var(--prisme-ink-muted)]" />
+          </button>
         </div>
 
         <div className="bento-subpanel rounded-[var(--r-tile)] p-4">
-          <GlassToggle
-            label={t('settings.lab.enable')}
-            description={t('settings.lab.enableDesc')}
-            color={accentHex}
-            checked={Boolean(prefs.labEnabled)}
-            onChange={(checked) => onUpdatePrefs({ labEnabled: checked })}
-          />
+          {staticGlassLive ? (
+            <div className="flex w-full items-center justify-between gap-3">
+              <span className="text-sm font-medium text-[var(--prisme-ink)]">
+                {t('settings.lab.enable')}
+              </span>
+              <span className="shrink-0 [&_label]:sr-only">
+                <Switch
+                  size="md"
+                  color={accentHex}
+                  checked={Boolean(prefs.labEnabled)}
+                  label={t('settings.lab.enable')}
+                  onChange={(checked) => onUpdatePrefs({ labEnabled: checked })}
+                />
+              </span>
+            </div>
+          ) : (
+            <GlassToggle
+              label={t('settings.lab.enable')}
+              color={accentHex}
+              checked={Boolean(prefs.labEnabled)}
+              onChange={(checked) => onUpdatePrefs({ labEnabled: checked })}
+            />
+          )}
         </div>
 
         <div

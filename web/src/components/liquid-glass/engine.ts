@@ -536,7 +536,7 @@ export const SPRINGS = {
   budOut: { omega: 10.8, zeta: 0.75 },
   budIn: { omega: 31.46, zeta: 1 },
   /** A lens sliding to the newly selected option. */
-  slide: { omega: 14, zeta: 0.75 },
+  slide: { omega: 13.5, zeta: 0.84 },
   /** A dragged lens following the finger. */
   drag: { omega: 40, zeta: 0.999 },
 } as const
@@ -2119,6 +2119,7 @@ function createEngine(): GlassEngine | null {
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
   const coarsePointer = typeof window !== 'undefined' ? window.matchMedia?.('(pointer: coarse)') : undefined
   let dead = false
+  let uiTrimmed = false
 
   const releaseMirrored = (v: GlassView) => {
     const a = mirrored.get(v)
@@ -3643,6 +3644,9 @@ function createEngine(): GlassEngine | null {
       }
     }
     trimDomSnapshotMemory()
+    if ((hidden || uiTrimmed || isLiteMode()) && views.size === 0) {
+      destroy(true)
+    }
   }
 
   const releaseActiveInputs = () => {
@@ -3681,16 +3685,26 @@ function createEngine(): GlassEngine | null {
 
   const onMemoryTrim = (e: Event) => {
     const level = (e as CustomEvent<{ level?: number }>).detail?.level
-    trim(level === undefined || level >= 20)
+    const aggressive = level === undefined || level >= 20
+    if (aggressive) uiTrimmed = true
+    trim(aggressive)
+  }
+  const onAppResume = () => {
+    uiTrimmed = false
+    if (!dead && views.size > 0) wake()
   }
   const onVisibilityChange = () => {
     if (document.hidden) {
       releaseActiveInputs()
       trim(true)
-    } else if (!dead && views.size > 0) wake()
+    } else {
+      uiTrimmed = false
+      if (!dead && views.size > 0) wake()
+    }
   }
   window.addEventListener('blur', releaseActiveInputs)
   window.addEventListener('prisme-memory-trim', onMemoryTrim)
+  window.addEventListener('prisme-app-resume', onAppResume)
   document.addEventListener('visibilitychange', onVisibilityChange)
 
   // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
@@ -3706,8 +3720,14 @@ function createEngine(): GlassEngine | null {
   coarsePointer?.addEventListener?.('change', invalidateAll)
   // A radial bend scales with the viewport.
   window.addEventListener('resize', invalidateAll, { passive: true })
-  glCanvas.addEventListener('webglcontextlost', () => {
+  let api: GlassEngine | undefined
+  const destroy = (loseGl: boolean) => {
+    if (dead) return
     dead = true
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
+    }
     clearTimeout(transitionTimer)
     transitionTimer = 0
     clearTimeout(scrolling.timer)
@@ -3722,6 +3742,7 @@ function createEngine(): GlassEngine | null {
     window.removeEventListener('resize', invalidateAll)
     window.removeEventListener('blur', releaseActiveInputs)
     window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+    window.removeEventListener('prisme-app-resume', onAppResume)
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.removeEventListener('scroll', onWindowScroll, { capture: true })
     window.removeEventListener('pointermove', onMouseMove)
@@ -3771,12 +3792,19 @@ function createEngine(): GlassEngine | null {
       if (host && p.scaled) host.style.scale = ''
     }
     pulls.clear()
+    if (loseGl) {
+      glCanvas.width = 1
+      glCanvas.height = 1
+      if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext()
+    }
     startCoast()
-    engine = undefined
-  })
+    if (engine === api) engine = undefined
+  }
+  glCanvas.addEventListener('webglcontextlost', () => destroy(false))
 
-  return {
+  api = {
     add: (v) => {
+      uiTrimmed = false
       views.add(v)
       meltsChanged = true
       wake()
@@ -3835,6 +3863,7 @@ function createEngine(): GlassEngine | null {
     },
     resolveColor,
   }
+  return api
 }
 
 const liteModeListeners = new Set<() => void>()

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Compass,
   Minus,
@@ -31,6 +31,7 @@ import {
 import type {
   CompanionDialogueKey,
   InstalledPack,
+  Live2dInteractionConfig,
   Live2dLayerSpec,
   Live2dMoodConfig,
   Live2dNeckFollowConfig,
@@ -45,12 +46,51 @@ interface CompanionFraming {
   offsetY: number
 }
 
-export type CompanionExternalMood = 'thinking' | 'interact' | 'happy' | 'alert' | 'calm' | null
+export type CompanionTouchZone = 'headPat' | 'cheekTouch' | 'armTap' | 'poke'
+
+export type CompanionExternalMood =
+  | 'calm'
+  | 'happy'
+  | 'affectionate'
+  | 'curious'
+  | 'thinking'
+  | 'excited'
+  | 'alert'
+  | 'sleepy'
+  | 'interact'
+  | null
 
 export interface CompanionExternalImpulse {
-  kind: 'headPat' | 'poke'
+  kind: CompanionTouchZone
   seq: number
 }
+
+export interface CompanionSpeakingPulse {
+  seq: number
+  durationMs: number
+}
+
+export interface CompanionStageControlHandle {
+  toggleGyro: () => void
+  toggleFraming: () => void
+  resetFraming: () => void
+}
+
+export interface CompanionStageUiState {
+  gyroEnabled: boolean
+  framingOpen: boolean
+  canRenderWebgl: boolean
+  isFramingModified: boolean
+}
+
+export interface CompanionVariantChangeDetail {
+  packId?: string | null
+  auto?: boolean
+  variantId?: string | null
+  source?: 'chat' | 'stage'
+}
+
+export const COMPANION_VARIANT_CHANGE_EVENT = 'prisme-companion-variant-change'
 
 interface CompanionStageProps {
   activePack: InstalledPack | null
@@ -69,11 +109,23 @@ interface CompanionStageProps {
   glassLive?: boolean
   reducedEffects?: boolean
   chatMode?: boolean
+  fullPage?: boolean
+  imeFocused?: boolean
   companionTitle?: string
   activeModelLabel?: string
   medallionCollapsed?: boolean
   externalMood?: CompanionExternalMood
   externalImpulse?: CompanionExternalImpulse | null
+  speakingPulse?: CompanionSpeakingPulse | null
+  mobileAvatarControl?: ReactNode
+  mobileStageToggleControl?: ReactNode
+  stageControlRef?: { current: CompanionStageControlHandle | null }
+  onStageUiStateChange?: (state: CompanionStageUiState) => void
+  onReactionTrigger?: (zone: CompanionTouchZone) => void
+  onDialogueTap?: () => void
+  onVariantsResolved?: (
+    variants: Array<{ id: string; label: string; themeHint?: 'light' | 'dark' | 'any' }>
+  ) => void
   compact?: boolean
   embedded?: boolean
   onOpenStudio: () => void
@@ -108,12 +160,16 @@ interface EmpathySnapshot {
   slow: boolean
   compact: boolean
   chatMode: boolean
+  fullPage: boolean
+  imeFocused: boolean
+  medallionCollapsed: boolean
+  isWideStage: boolean
   isActive: boolean
   reducedEffects: boolean
   externalMood: CompanionExternalMood
   gyroEnabled: boolean
   framing: CompanionFraming
-  reaction: 'none' | 'headPat' | 'poke'
+  reaction: 'none' | CompanionTouchZone
   reactionUntil: number
 }
 
@@ -288,17 +344,260 @@ function resolveAnchor(
   return fallback
 }
 
+const DEFAULT_EMOTION_MOODS: Record<string, Live2dMoodConfig> = {
+  idle: {
+    blush: 0.08,
+    lidFloor: 0,
+    smileLid: 0,
+    breathSpeed: 1.4,
+    headTiltZ: 0,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 0.92,
+    armLift: 0,
+    bounceAmp: 0,
+  },
+  connected: {
+    blush: 0.14,
+    lidFloor: 0,
+    smileLid: 0,
+    breathSpeed: 1.46,
+    headTiltZ: 0.008,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 1.0,
+    armLift: 0.015,
+    bounceAmp: 0,
+  },
+  calm: {
+    blush: 0.1,
+    lidFloor: 0.04,
+    smileLid: 0,
+    breathSpeed: 1.32,
+    headTiltZ: 0,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 0.88,
+    armLift: 0,
+    bounceAmp: 0,
+  },
+  happy: {
+    blush: 0.28,
+    lidFloor: 0,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 0,
+    breathSpeed: 1.54,
+    headTiltZ: 0.02,
+    gazeBiasX: 0,
+    gazeBiasY: -0.04,
+    hipSwayScale: 1.16,
+    armLift: 0.036,
+    bounceAmp: 0.0016,
+  },
+  affectionate: {
+    blush: 0.48,
+    lidFloor: 0,
+    smileLid: 1,
+    mouthOpen: 0,
+    mouthRound: 0,
+    breathSpeed: 1.42,
+    headTiltZ: -0.028,
+    gazeBiasX: 0.03,
+    gazeBiasY: -0.03,
+    hipSwayScale: 1.06,
+    armLift: 0.046,
+    bounceAmp: 0.0008,
+  },
+  curious: {
+    blush: 0.14,
+    lidFloor: 0,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 0,
+    breathSpeed: 1.56,
+    headTiltZ: 0.04,
+    gazeBiasX: 0.06,
+    gazeBiasY: -0.05,
+    hipSwayScale: 1.02,
+    armLift: 0.03,
+    bounceAmp: 0.001,
+  },
+  thinking: {
+    blush: 0.08,
+    lidFloor: 0.35,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 1,
+    breathSpeed: 1.34,
+    headTiltZ: -0.024,
+    gazeBiasX: -0.14,
+    gazeBiasY: -0.12,
+    hipSwayScale: 0.72,
+    armLift: 0.02,
+    bounceAmp: 0,
+  },
+  excited: {
+    blush: 0.34,
+    lidFloor: 0,
+    smileLid: 1,
+    mouthOpen: 1,
+    mouthRound: 0,
+    breathSpeed: 1.78,
+    headTiltZ: 0.024,
+    gazeBiasX: 0,
+    gazeBiasY: -0.06,
+    hipSwayScale: 1.38,
+    armLift: 0.075,
+    bounceAmp: 0.0032,
+  },
+  alert: {
+    blush: 0.04,
+    lidFloor: 0,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 0,
+    breathSpeed: 1.88,
+    headTiltZ: 0,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 0.66,
+    armLift: 0.016,
+    bounceAmp: 0,
+  },
+  error: {
+    blush: 0.04,
+    lidFloor: 0,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 1,
+    breathSpeed: 1.94,
+    headTiltZ: 0,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 0.65,
+    armLift: 0.016,
+    bounceAmp: 0,
+  },
+  sleepy: {
+    blush: 0.16,
+    lidFloor: 1,
+    smileLid: 0,
+    mouthOpen: 0,
+    mouthRound: 0,
+    breathSpeed: 0.96,
+    headTiltZ: -0.032,
+    gazeBiasX: 0,
+    gazeBiasY: 0.16,
+    hipSwayScale: 0.55,
+    armLift: -0.015,
+    bounceAmp: 0,
+  },
+  interact: {
+    blush: 0.54,
+    lidFloor: 1,
+    smileLid: 1,
+    mouthOpen: 1,
+    mouthRound: 0,
+    breathSpeed: 1.6,
+    headTiltZ: 0.026,
+    gazeBiasX: 0,
+    gazeBiasY: 0,
+    hipSwayScale: 1.15,
+    armLift: 0.05,
+    bounceAmp: 0.002,
+  },
+}
+
+export interface ExclusiveFacialCelInput {
+  hasSmileLayer: boolean
+  hasClosedLayer: boolean
+  hasHalfLayer: boolean
+  hasOpenMouth: boolean
+  hasRoundMouth: boolean
+  smileVal: number
+  blinkVal: number
+  isSpeaking: boolean
+  speakOpenWave: number
+  speakRoundWave: number
+  moodMouthOpen: number
+  moodMouthRound: number
+}
+
+export interface ExclusiveFacialCelState {
+  eye: 'open' | 'half' | 'closed' | 'smile'
+  mouth: 'none' | 'open' | 'round'
+}
+
+export function resolveExclusiveFacialCels(
+  inp: ExclusiveFacialCelInput
+): ExclusiveFacialCelState {
+  let eye: ExclusiveFacialCelState['eye'] = 'open'
+  if (inp.hasSmileLayer && inp.smileVal >= 0.55) {
+    eye = 'smile'
+  } else if (inp.hasClosedLayer && inp.blinkVal >= (inp.hasHalfLayer ? 0.62 : 0.45)) {
+    eye = 'closed'
+  } else if (inp.hasHalfLayer && inp.blinkVal >= 0.22) {
+    eye = 'half'
+  }
+
+  let mouth: ExclusiveFacialCelState['mouth'] = 'none'
+  if (inp.isSpeaking) {
+    const o = inp.hasOpenMouth ? inp.speakOpenWave : 0
+    const r = inp.hasRoundMouth ? inp.speakRoundWave : 0
+    if (r >= 0.42 && r > o * 1.05) {
+      mouth = 'round'
+    } else if (o >= 0.38) {
+      mouth = 'open'
+    }
+  } else {
+    const o = inp.hasOpenMouth ? inp.moodMouthOpen : 0
+    const r = inp.hasRoundMouth ? inp.moodMouthRound : 0
+    if (Math.max(o, r) >= 0.5) {
+      mouth = r > o ? 'round' : 'open'
+    }
+  }
+  return { eye, mouth }
+}
+
 function moodForEmpathy(snap: EmpathySnapshot, now: number): string {
-  if (now < snap.reactionUntil && snap.reaction !== 'none') return 'interact'
-  if (snap.externalMood === 'interact') return 'interact'
-  if (snap.externalMood === 'thinking') return 'thinking'
-  if (snap.externalMood === 'happy') return 'happy'
-  if (snap.externalMood === 'alert') return 'alert'
-  if (snap.externalMood === 'calm') return 'calm'
-  if (snap.vpnState === 'CONNECTED') return 'connected'
+  if (now < snap.reactionUntil && snap.reaction !== 'none') {
+    if (snap.reaction === 'headPat') return 'interact'
+    if (snap.reaction === 'cheekTouch') return 'affectionate'
+    if (snap.reaction === 'armTap') return 'curious'
+    return 'excited'
+  }
+  if (snap.externalMood) return snap.externalMood
+  if (snap.vpnState === 'CONNECTED') {
+    if (snap.highSpeed) return 'excited'
+    if (snap.slow) return 'alert'
+    return 'connected'
+  }
   if (snap.vpnState === 'STARTING' || snap.vpnState === 'STOPPING') return 'thinking'
   if (snap.vpnState === 'ERROR') return 'error'
   return 'idle'
+}
+
+function classifyTouchZone(
+  charU: number,
+  charV: number,
+  rig: Live2dRigManifest | null,
+  fallbackInteraction?: Live2dInteractionConfig
+): CompanionTouchZone {
+  const inter = rig?.interaction ?? fallbackInteraction
+  const rawHead = inter?.headZoneV ?? [0, 0.22]
+  const explicitFace = inter?.faceZoneV
+  const faceZone: [number, number] = explicitFace ?? [0.22, Math.max(0.36, rawHead[1])]
+  const crownMaxV = explicitFace
+    ? rawHead[1] >= faceZone[1]
+      ? faceZone[0]
+      : rawHead[1]
+    : Math.min(rawHead[1], faceZone[0])
+  const armZoneU = inter?.armZoneU ?? 0.2
+  if (charV <= crownMaxV) return 'headPat'
+  if (charV <= faceZone[1]) return 'cheekTouch'
+  if (Math.abs(charU - 0.5) >= armZoneU) return 'armTap'
+  return 'poke'
 }
 
 function resolveMaxLive2dTextureDim(reducedEffects: boolean): number {
@@ -378,15 +677,17 @@ function SoftMeshLive2dCanvas({
   variantId,
   empathy,
   externalImpulse,
+  speakingPulse,
+  fallbackInteraction,
   onZoneTap,
-  onMedallionTap,
 }: {
   rig: Live2dRigManifest
   variantId: string | null
   empathy: EmpathySnapshot
   externalImpulse?: CompanionExternalImpulse | null
-  onZoneTap: (zone: 'headPat' | 'poke') => void
-  onMedallionTap?: () => void
+  speakingPulse?: CompanionSpeakingPulse | null
+  fallbackInteraction?: Live2dInteractionConfig
+  onZoneTap: (zone: CompanionTouchZone) => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -400,12 +701,28 @@ function SoftMeshLive2dCanvas({
     smoothY: 0,
   })
   const burstRef = useRef(0)
+  const armTapImpulseRef = useRef(0)
   const bounceVelRef = useRef(0)
   const lastExternalImpulseSeqRef = useRef(externalImpulse?.seq ?? 0)
+  const speakingStartRef = useRef(0)
+  const speakingUntilRef = useRef(0)
+  const lastSpeakingSeqRef = useRef(speakingPulse?.seq ?? 0)
+  const cameraViewRef = useRef<{
+    focusY: number
+    halfY: number
+    scaleX: number
+    charAspect: number
+  }>({
+    focusY: rig.camera?.focusCenterY ?? 0.3725,
+    halfY: rig.camera?.halfSpanY ?? 0.76,
+    scaleX: 1,
+    charAspect: (rig.canvasWidth ?? rig.width ?? 832) / Math.max(1, rig.canvasHeight ?? rig.height ?? 1248),
+  })
   const tapPointerRef = useRef<{
     pointerId: number
     startX: number
     startY: number
+    startAt: number
     cancelled: boolean
   } | null>(null)
   const boostUntilRef = useRef(0)
@@ -432,7 +749,7 @@ function SoftMeshLive2dCanvas({
 
   // Optional DeviceOrientationEvent gyroscope listener with 5s auto-recenter + 1.5° deadzone in render loop
   useEffect(() => {
-    if (!empathy.gyroEnabled) {
+    if (!empathy.gyroEnabled || !empathy.isActive) {
       gyroRef.current = {
         rawGamma: null,
         rawBeta: null,
@@ -474,7 +791,7 @@ function SoftMeshLive2dCanvas({
         smoothY: 0,
       }
     }
-  }, [empathy.gyroEnabled])
+  }, [empathy.gyroEnabled, empathy.isActive])
 
   useEffect(() => {
     const host = hostRef.current
@@ -976,6 +1293,32 @@ function SoftMeshLive2dCanvas({
     const camHalfY = rig.camera?.halfSpanY ?? 0.76
     const peekFocusY = Math.max(0.18, Math.min(camFocusY, faceCenter[1] + 0.085))
     const medallionFocusY = Math.max(0.14, Math.min(peekFocusY, faceCenter[1] + 0.025))
+    const scenicHalfY = clamp(camHalfY * 0.7, 0.48, 0.56)
+    const scenicHalfX = Math.min(camHalfX, charAspect * 0.78)
+    const scenicFocusY = clamp(faceCenter[1] + 0.034, 0.5 * scenicHalfY + 0.012, camFocusY)
+
+    // Full-page full-body extent [minV, maxV] across non-eye-mask layers (fallback [0.03, 1.0])
+    let rigMinV = 1.0
+    let rigMaxV = 0.0
+    let hasExtent = false
+    for (const l of rig.layers) {
+      if (l.role === 'eye-mask') continue
+      if (l.uv && l.uv.length === 4) {
+        rigMinV = Math.min(rigMinV, l.uv[1])
+        rigMaxV = Math.max(rigMaxV, l.uv[3])
+        hasExtent = true
+      }
+    }
+    const minV = hasExtent && rigMaxV > rigMinV ? clamp(rigMinV, 0, 0.45) : 0.03
+    const maxV = hasExtent && rigMaxV > rigMinV ? clamp(rigMaxV, 0.55, 1.0) : 1.0
+    const fullFocusY = clamp((minV + maxV) * 0.5 + 0.02, 0.46, 0.54)
+    const fullHalfY = clamp((maxV - minV) * 0.52, 0.46, 0.54)
+    const fullWorldHalfY = fullHalfY * 2.24
+    const fullWorldHalfX = charAspect * fullHalfY * 2.04 * 0.92
+    const imeFocusY = clamp(faceCenter[1] + 0.08, 0.24, 0.36)
+    const imeHalfY = 0.32
+    const imeWorldHalfY = imeHalfY * 2.0
+    const imeWorldHalfX = charAspect * 0.3 * 2.0
     const isParallaxOnly = rig.renderer === 'parallax-2d'
 
     syncBodyParams(effectiveLayersRef.current)
@@ -987,19 +1330,39 @@ function SoftMeshLive2dCanvas({
     let eyeX = 0
     let eyeY = 0
     let bounceY = 0
+    let breathPhase = 0
+    let hipPhase = 0
+    let smoothMoodTiltZ = 0
+    let smoothGazeBiasX = 0
+    let smoothGazeBiasY = 0
+    let smoothHipScale = 1.0
+    let smoothArmLift = 0
+    let smoothBounceAmp = 0
+    let smoothZoomBonus = 0
     let peekBlend = empathyRef.current.compact ? 1 : 0
     let medallionBlend =
       empathyRef.current.chatMode && canvas.clientWidth > 0 && canvas.clientWidth <= 110 ? 1 : 0
+    let scenicBlend =
+      !empathyRef.current.fullPage &&
+      empathyRef.current.chatMode &&
+      !empathyRef.current.medallionCollapsed &&
+      canvas.clientHeight > 0 &&
+      canvas.clientWidth / Math.max(1, canvas.clientHeight) > 1.05
+        ? 1
+        : 0
+    let imeBlend = empathyRef.current.fullPage && empathyRef.current.imeFocused ? 1 : 0
 
     const render = (now: number) => {
       rafId = 0
+      const emp = empathyRef.current
       if (
         disposed ||
         contextLost ||
         hibernated ||
         document.hidden ||
         !isVisible ||
-        !empathyRef.current.isActive ||
+        !emp.isActive ||
+        (!emp.fullPage && emp.chatMode && emp.medallionCollapsed && !emp.isWideStage) ||
         !program
       ) {
         return
@@ -1016,12 +1379,21 @@ function SoftMeshLive2dCanvas({
         if (pendingWidth <= 2 || pendingHeight <= 2) return
       }
 
-      const emp = empathyRef.current
       const staticMode = reducedMotion || emp.reducedEffects
+      const targetAspect = pendingWidth / Math.max(1, pendingHeight)
+      const isImeTarget = emp.fullPage && emp.imeFocused
+      const isScenicTarget =
+        !emp.fullPage && emp.chatMode && !emp.medallionCollapsed && targetAspect > 1.05
       const isMedallionTarget =
-        emp.chatMode && canvas.clientWidth > 0 && canvas.clientWidth <= 110
+        !emp.fullPage &&
+        !isScenicTarget &&
+        emp.chatMode &&
+        canvas.clientWidth > 0 &&
+        canvas.clientWidth <= 110
       const isBustPeekTarget =
-        emp.compact || (emp.chatMode && canvas.clientWidth > 110 && canvas.clientWidth < 180)
+        !emp.fullPage &&
+        !isScenicTarget &&
+        (emp.compact || (emp.chatMode && canvas.clientWidth > 110 && canvas.clientWidth < 180))
       const currentMoodKey = moodForEmpathy(emp, now)
       if (prevMoodKey && currentMoodKey !== prevMoodKey) {
         boostUntilRef.current = Math.max(boostUntilRef.current, now + 1800)
@@ -1031,16 +1403,20 @@ function SoftMeshLive2dCanvas({
       const needsResize = canvas.width !== pendingWidth || canvas.height !== pendingHeight
       const blendingStage =
         Math.abs(peekBlend - (isBustPeekTarget ? 1 : 0)) > 0.01 ||
-        Math.abs(medallionBlend - (isMedallionTarget ? 1 : 0)) > 0.01
+        Math.abs(medallionBlend - (isMedallionTarget ? 1 : 0)) > 0.01 ||
+        Math.abs(scenicBlend - (isScenicTarget ? 1 : 0)) > 0.01 ||
+        Math.abs(imeBlend - (isImeTarget ? 1 : 0)) > 0.008
+      const speakingActive = now < speakingUntilRef.current
       const isBoosted =
         needsResize ||
         staticMode ||
         now < boostUntilRef.current ||
+        speakingActive ||
         emp.gyroEnabled ||
         (now < emp.reactionUntil && emp.reaction !== 'none') ||
         blendingStage
 
-      // Throttle idle animation cleanly to 30fps (33.3ms); auto-boost to 60fps on interaction/gyro/mood/blend
+      // Throttle idle animation cleanly to 30fps (33.3ms); auto-boost to 60fps on interaction/gyro/mood/blend/speaking
       if (!isBoosted && lastDrawMs > 0 && now - lastDrawMs < IDLE_FRAME_INTERVAL_MS - 1) {
         if (!staticMode) rafId = requestAnimationFrame(render)
         return
@@ -1057,7 +1433,7 @@ function SoftMeshLive2dCanvas({
       lastMs = now
       const t = (now - startMs) / 1000
 
-      // Smoothly transition between full stage (0), bust-up peek (1), and <720px circular medallion portrait zoom
+      // Smoothly transition between full stage, bust-up peek, scenic upper half-body, IME portrait, and compact zoom
       const isMedallion = isMedallionTarget
       const isBustPeek = isBustPeekTarget
       peekBlend = staticMode
@@ -1070,6 +1446,16 @@ function SoftMeshLive2dCanvas({
           ? 1
           : 0
         : lerp(medallionBlend, isMedallion ? 1 : 0, dt * 10)
+      scenicBlend = staticMode
+        ? isScenicTarget
+          ? 1
+          : 0
+        : lerp(scenicBlend, isScenicTarget ? 1 : 0, dt * 10)
+      imeBlend = staticMode
+        ? isImeTarget
+          ? 1
+          : 0
+        : lerp(imeBlend, isImeTarget ? 1 : 0, dt * 7.5)
 
       // Full-body 2.5D gyroscope filter: 5s slow baseline auto-recenter + 1.5° deadzone
       const ptr = pointerRef.current
@@ -1106,6 +1492,7 @@ function SoftMeshLive2dCanvas({
       ptr.x = lerp(ptr.x, targetGazeX, dt * 8)
       ptr.y = lerp(ptr.y, targetGazeY, dt * 8)
       burstRef.current *= Math.exp(-dt * 4.2)
+      armTapImpulseRef.current *= Math.exp(-dt * 4.8)
 
       const bounceAccel = -bounceY * 150
       bounceVelRef.current = (bounceVelRef.current + bounceAccel * dt) * Math.exp(-12.5 * dt)
@@ -1113,29 +1500,75 @@ function SoftMeshLive2dCanvas({
 
       const interacting = now < emp.reactionUntil && emp.reaction !== 'none'
       const isHeadPat = interacting && emp.reaction === 'headPat'
+      const isCheekTouch = interacting && emp.reaction === 'cheekTouch'
       const moodKey = moodForEmpathy(emp, now)
-      const mood: Live2dMoodConfig =
+      const rigMood: Live2dMoodConfig | undefined =
         rig.moods?.[moodKey] ??
         (moodKey === 'alert'
           ? rig.moods?.error
-          : moodKey === 'happy'
-            ? (rig.moods?.interact ?? rig.moods?.connected)
-            : moodKey === 'calm'
-              ? rig.moods?.idle
-              : undefined) ??
-        {}
+          : moodKey === 'happy' || moodKey === 'excited' || moodKey === 'affectionate'
+            ? (rig.moods?.connected ?? rig.moods?.idle)
+            : moodKey === 'sleepy'
+              ? (rig.moods?.sleeping ?? rig.moods?.idle)
+              : moodKey === 'calm' || moodKey === 'curious'
+                ? rig.moods?.idle
+                : undefined)
+      const mood: Live2dMoodConfig = {
+        ...(DEFAULT_EMOTION_MOODS[moodKey] ?? DEFAULT_EMOTION_MOODS.calm),
+        ...(rigMood ?? {}),
+      }
 
-      const speedBoost = emp.highSpeed ? 1.18 : emp.vpnState === 'OFF' ? 0.78 : 1.0
-      const moodBreathScale =
-        emp.externalMood === 'alert'
-          ? 1.22
-          : emp.externalMood === 'happy'
-            ? 1.12
-            : emp.externalMood === 'calm'
-              ? 0.86
-              : 1.0
-      const breathSpeed = (mood.breathSpeed ?? 1.48) * speedBoost * moodBreathScale
-      const breath = staticMode ? 0 : Math.sin(t * breathSpeed)
+      smoothMoodTiltZ = staticMode ? 0 : lerp(smoothMoodTiltZ, mood.headTiltZ ?? 0, dt * 4.2)
+      smoothGazeBiasX = staticMode ? 0 : lerp(smoothGazeBiasX, mood.gazeBiasX ?? 0, dt * 4.5)
+      smoothGazeBiasY = staticMode ? 0 : lerp(smoothGazeBiasY, mood.gazeBiasY ?? 0, dt * 4.5)
+      smoothHipScale = staticMode ? 1 : lerp(smoothHipScale, mood.hipSwayScale ?? 1.0, dt * 3.6)
+      smoothArmLift = staticMode ? 0 : lerp(smoothArmLift, mood.armLift ?? 0, dt * 4.5)
+      smoothBounceAmp = staticMode ? 0 : lerp(smoothBounceAmp, mood.bounceAmp ?? 0, dt * 4.5)
+      const targetZoomBonus =
+        moodKey === 'curious' ? 0.025 : moodKey === 'affectionate' ? 0.015 : 0
+      smoothZoomBonus = staticMode ? 0 : lerp(smoothZoomBonus, targetZoomBonus, dt * 4.2)
+
+      // 60fps multi-syllable vowel lip-sync envelope (active whenever no touch reaction overrides)
+      let speakOpenWave = 0
+      let speakRoundWave = 0
+      const isSpeaking = !staticMode && now < speakingUntilRef.current && emp.reaction === 'none'
+      if (isSpeaking) {
+        const remain = speakingUntilRef.current - now
+        const envelope = Math.min(1, remain / 220)
+        const tSec = (now - speakingStartRef.current) * 0.001
+        const syllableGate = 0.55 + 0.45 * Math.sin(tSec * 5.4)
+        speakOpenWave =
+          Math.max(0, 0.52 + 0.48 * Math.sin(tSec * 12.8 + Math.sin(tSec * 3.7))) *
+          syllableGate *
+          envelope
+        speakRoundWave =
+          Math.max(0, 0.45 + 0.55 * Math.sin(tSec * 9.1 + 1.1)) *
+          (1 - 0.55 * speakOpenWave) *
+          syllableGate *
+          envelope
+      }
+
+      const speedBoost = emp.highSpeed ? 1.16 : emp.vpnState === 'OFF' ? 0.82 : 1.0
+      const breathSpeed = (mood.breathSpeed ?? 1.44) * speedBoost
+      breathPhase = (breathPhase + dt * breathSpeed) % (Math.PI * 200)
+      hipPhase = (hipPhase + dt * 0.42 * smoothHipScale) % (Math.PI * 200)
+      const breath = staticMode ? 0 : Math.sin(breathPhase)
+      const moodBounceY = staticMode ? 0 : -Math.abs(Math.sin(t * 3.4)) * smoothBounceAmp
+
+      const hasSmileLayer = compiledLayers.some((l) => l.spec.role === 'blink-smile')
+      const hasClosedLayer = compiledLayers.some((l) => l.spec.role === 'blink-closed')
+      const hasHalfLayer = compiledLayers.some((l) => l.spec.role === 'blink-half')
+      const openMouthLayer = compiledLayers.find(
+        (l) => l.spec.role === 'mouth' && (l.spec.mouth?.channel ?? 'open') === 'open'
+      )
+      const roundMouthLayer = compiledLayers.find(
+        (l) => l.spec.role === 'mouth' && l.spec.mouth?.channel === 'round'
+      )
+      const smileVal = clamp(
+        Math.max(isHeadPat || isCheekTouch ? 1 : 0, mood.smileLid ?? 0),
+        0,
+        1
+      )
 
       if (staticMode) {
         blinkStartAt = -1
@@ -1153,38 +1586,68 @@ function SoftMeshLive2dCanvas({
           autoBlink = p < 0.45 ? p / 0.45 : 1 - (p - 0.45) / 0.55
         }
       }
-      const patLid = isHeadPat ? 0.88 : 0
-      const blinkVal = clamp(Math.max(mood.lidFloor ?? 0, patLid, autoBlink), 0, 1)
+      const legacySmileLid = !hasSmileLayer && smileVal > 0.55 ? (smileVal - 0.35) / 0.65 : 0
+      const patLid = !hasSmileLayer && isHeadPat ? 0.88 : 0
+      const blinkVal = clamp(
+        Math.max(mood.lidFloor ?? 0, patLid, legacySmileLid, autoBlink),
+        0,
+        1
+      )
 
       const idleHeadX = staticMode ? 0 : Math.sin(t * 0.58) * 0.16
       const idleHeadY = staticMode ? 0 : Math.sin(t * 0.88 + 0.6) * 0.11
-      const idleHeadZ = staticMode ? 0 : Math.sin(t * 0.52 - 0.2) * 0.02
-      const moodTiltZ =
+      const idleHeadZ = staticMode ? 0 : Math.sin(t * 0.52 - 0.2) * 0.018
+      const speakPitchY = isSpeaking ? speakOpenWave * 0.085 : 0
+      const reactionTiltZ =
         isHeadPat && !staticMode
           ? Math.sin(t * 4.8) * 0.032
-          : interacting && !staticMode
-            ? Math.sin(t * 5.2) * 0.022
-            : 0
+          : isCheekTouch && !staticMode
+            ? -0.034 + Math.sin(t * 3.6) * 0.012
+            : interacting && !staticMode
+              ? Math.sin(t * 5.2) * 0.022
+              : 0
 
       angleX = staticMode
         ? 0
-        : lerp(angleX, clamp(ptr.x * 0.72 + idleHeadX, -0.95, 0.95), dt * 5.8)
+        : lerp(
+            angleX,
+            clamp((ptr.x + smoothGazeBiasX * 0.55) * 0.72 + idleHeadX, -0.95, 0.95),
+            dt * 5.8
+          )
       angleY = staticMode
         ? 0
-        : lerp(angleY, clamp(ptr.y * 0.62 + idleHeadY, -0.85, 0.85), dt * 5.8)
+        : lerp(
+            angleY,
+            clamp((ptr.y + smoothGazeBiasY * 0.55) * 0.62 + idleHeadY + speakPitchY, -0.85, 0.85),
+            dt * 5.8
+          )
       angleZ = staticMode
         ? 0
-        : lerp(angleZ, clamp(idleHeadZ + ptr.x * 0.032 + moodTiltZ, -0.07, 0.07), dt * 5.4)
+        : lerp(
+            angleZ,
+            clamp(idleHeadZ + smoothMoodTiltZ + ptr.x * 0.032 + reactionTiltZ, -0.085, 0.085),
+            dt * 5.4
+          )
       bodyX = staticMode ? 0 : lerp(bodyX, clamp(angleX * 0.42 + gx * 0.25, -0.85, 0.85), dt * 3.6)
-      eyeX = staticMode ? 0 : lerp(eyeX, clamp(ptr.x * 0.95, -1.0, 1.0), dt * 14.0)
-      eyeY = staticMode ? 0 : lerp(eyeY, clamp(ptr.y * 0.85, -1.0, 1.0), dt * 14.0)
+      eyeX = staticMode
+        ? 0
+        : lerp(eyeX, clamp(ptr.x * 0.95 + smoothGazeBiasX, -1.0, 1.0), dt * 14.0)
+      eyeY = staticMode
+        ? 0
+        : lerp(eyeY, clamp(ptr.y * 0.85 + smoothGazeBiasY, -1.0, 1.0), dt * 14.0)
+
+      // Figure-8 idle weight-shift across hips with subtle opposite shoulder/head counter-balance
+      const hipSwayX = staticMode ? 0 : Math.sin(hipPhase) * 0.0085 + bodyX * 0.005
+      const hipFigure8Y = staticMode ? 0 : Math.sin(hipPhase * 2.0) * 0.0014
 
       const [pivU, pivV] = neckPivot
       const [fcU0, fcV0] = faceCenter
       const [chestU, chestV] = chestPivot
       const cosZ = Math.cos(angleZ)
       const sinZ = Math.sin(angleZ)
-      const interactDip = isHeadPat && !staticMode ? 0.0028 : interacting && !staticMode ? 0.0018 : 0
+      const speakDip = isSpeaking ? speakOpenWave * 0.0012 : 0
+      const interactDip =
+        (isHeadPat && !staticMode ? 0.0028 : interacting && !staticMode ? 0.0016 : 0) + speakDip
 
       let bodyOutDu = 0
       let bodyOutDv = 0
@@ -1192,15 +1655,19 @@ function SoftMeshLive2dCanvas({
         const dxC = u - chestU
         const dyC = v - chestV
         const chestEnv = Math.exp(-((dxC * dxC) / 0.036 + (dyC * dyC) / 0.025))
-        // Coordinated full-body 2.5D gyro parallax (+0.005 / +0.004) + gentle torso pitch coupling
+        // Opposite shoulder counter-balance (-0.35 * hipSwayX) smoothly transitioning to +1.0 * hipSwayX at hips
+        const hipProfile = clamp((v - chestV) / 0.22, -0.35, 1.0)
         let du =
           dxC * breath * bodyBreatheAmp * chestEnv * 0.72 +
           bodyX * 0.007 * (1.0 - Math.max(0, v - 0.45)) +
+          hipSwayX * hipProfile +
           gx * 0.005
         let dv =
           -breath * 0.004 * (1.0 - v * 0.55) -
           chestEnv * breath * 0.0036 +
           bounceY +
+          moodBounceY +
+          hipFigure8Y * Math.max(0, hipProfile) +
           gy * 0.004 +
           (v - chestV) * gy * 0.005
 
@@ -1251,17 +1718,33 @@ function SoftMeshLive2dCanvas({
 
       const viewAspect = canvas.width / Math.max(1, canvas.height)
       const safeViewAspect = Math.max(0.25, viewAspect)
-      // Smooth bust-up peek / circular medallion face-to-bust framing + user micro-tune zoom/offsetY (0 WebGL rebuilds!)
-      const baseFocusY = lerp(lerp(camFocusY, peekFocusY, peekBlend), medallionFocusY, medallionBlend)
+      const zoomFactor = 1 / clamp(emp.framing.zoom + smoothZoomBonus, 0.8, 1.38)
+      let baseFocusY: number
+      let blendedHalfY: number
+      let blendedHalfX: number
+      if (emp.fullPage) {
+        baseFocusY = lerp(fullFocusY, imeFocusY, imeBlend)
+        blendedHalfY = lerp(fullWorldHalfY, imeWorldHalfY, imeBlend) * zoomFactor
+        blendedHalfX = lerp(fullWorldHalfX, imeWorldHalfX, imeBlend) * zoomFactor
+      } else {
+        const nonScenicFocusY = lerp(
+          lerp(camFocusY, peekFocusY, peekBlend),
+          medallionFocusY,
+          medallionBlend
+        )
+        baseFocusY = lerp(nonScenicFocusY, scenicFocusY, scenicBlend)
+        const nonScenicSpan = lerp(lerp(1.0, 0.76, peekBlend), 0.5, medallionBlend)
+        blendedHalfY = lerp(camHalfY * nonScenicSpan, scenicHalfY, scenicBlend) * zoomFactor
+        blendedHalfX = lerp(camHalfX * nonScenicSpan, scenicHalfX, scenicBlend) * zoomFactor
+      }
       const activeFocusY = clamp(baseFocusY + emp.framing.offsetY, 0.1, 0.85)
-      const baseSpan = lerp(lerp(1.0, 0.76, peekBlend), 0.5, medallionBlend)
-      const zoomSpanScale = baseSpan / clamp(emp.framing.zoom, 0.8, 1.35)
-      const effectiveHalfY = Math.max(
-        camHalfY * zoomSpanScale,
-        (camHalfX * zoomSpanScale) / safeViewAspect
-      )
+      const effectiveHalfY = Math.max(blendedHalfY, blendedHalfX / safeViewAspect)
       const scaleY = 1 / Math.max(0.2, effectiveHalfY)
       const scaleX = scaleY / safeViewAspect
+      cameraViewRef.current.focusY = activeFocusY
+      cameraViewRef.current.halfY = effectiveHalfY
+      cameraViewRef.current.scaleX = scaleX
+      cameraViewRef.current.charAspect = charAspect
       const centerWorldY = (0.5 - activeFocusY) * 2.0
 
       gl.clearColor(0, 0, 0, 0)
@@ -1269,39 +1752,55 @@ function SoftMeshLive2dCanvas({
       gl.useProgram(program)
 
       const empathyBlushBonus =
-        isHeadPat
-          ? 0.52
-          : emp.externalMood === 'interact'
-            ? 0.34
-            : emp.externalMood === 'happy'
-              ? 0.28
-              : emp.highSpeed
-                ? 0.14
-                : 0
+        isHeadPat || isCheekTouch
+          ? 0.56
+          : emp.externalMood === 'affectionate'
+            ? 0.46
+            : emp.externalMood === 'interact' || emp.externalMood === 'excited'
+              ? 0.34
+              : emp.externalMood === 'happy'
+                ? 0.28
+                : emp.highSpeed
+                  ? 0.14
+                  : 0
+
+      const openWeight = openMouthLayer?.spec.mouth?.weight ?? 1
+      const roundWeight = roundMouthLayer?.spec.mouth?.weight ?? 1
+      const cel = resolveExclusiveFacialCels({
+        hasSmileLayer,
+        hasClosedLayer,
+        hasHalfLayer,
+        hasOpenMouth: Boolean(openMouthLayer),
+        hasRoundMouth: Boolean(roundMouthLayer),
+        smileVal,
+        blinkVal,
+        isSpeaking,
+        speakOpenWave: speakOpenWave * openWeight,
+        speakRoundWave: speakRoundWave * roundWeight,
+        moodMouthOpen: (mood.mouthOpen ?? 0) * openWeight,
+        moodMouthRound: (mood.mouthRound ?? 0) * roundWeight,
+      })
 
       for (const layer of compiledLayers) {
         const spec = layer.spec
         if (spec.role === 'eye-mask') continue
 
-        let alpha = spec.opacity ?? 1
-        if (spec.role === 'blink-half') {
-          const s0 = spec.blink?.fadeInStart ?? 0.12
-          const s1 = spec.blink?.fadeOutEnd ?? 0.88
-          const mid = (s0 + s1) * 0.5
-          if (blinkVal <= s0 || blinkVal >= s1) {
-            alpha = 0
-          } else {
-            const dist = Math.abs(blinkVal - mid) / Math.max(0.05, (s1 - s0) * 0.5)
-            alpha *= Math.max(0, 1 - dist)
-          }
+        const baseOpacity = spec.opacity ?? 1
+        let alpha = baseOpacity
+        if (spec.role === 'blink-smile') {
+          alpha = cel.eye === 'smile' ? baseOpacity : 0
         } else if (spec.role === 'blink-closed') {
-          const s0 = spec.blink?.fadeInStart ?? 0.55
-          const s1 = spec.blink?.fadeOutEnd ?? 1.0
-          alpha *= clamp((blinkVal - s0) / Math.max(0.05, s1 - s0), 0, 1)
+          alpha = cel.eye === 'closed' ? baseOpacity : 0
+        } else if (spec.role === 'blink-half') {
+          alpha = cel.eye === 'half' ? baseOpacity : 0
+        } else if (spec.role === 'iris') {
+          alpha = cel.eye === 'open' ? baseOpacity : 0
         } else if (spec.role === 'mouth') {
-          const ch = spec.mouth?.channel ?? 'open'
-          const level = ch === 'round' ? (mood.mouthRound ?? 0) : (mood.mouthOpen ?? 0)
-          alpha *= level * (spec.mouth?.weight ?? 1)
+          alpha =
+            (cel.mouth === 'open' && layer === openMouthLayer) ||
+            (cel.mouth === 'round' && layer === roundMouthLayer)
+              ? baseOpacity
+              : 0
         }
         if (alpha <= 0.005) continue
 
@@ -1328,7 +1827,47 @@ function SoftMeshLive2dCanvas({
             rigType === 'hair-front' ||
             rigType === 'float' ||
             rigType === 'ornament' ||
-            (spec.anchor === 'head' && rigType !== 'body' && rigType !== 'flex-appendage'))
+            (spec.anchor === 'head' &&
+              rigType !== 'body' &&
+              rigType !== 'arm' &&
+              rigType !== 'skirt' &&
+              rigType !== 'flex-appendage'))
+
+        // Precompute shoulder pivot & locked torso displacement for `rig: 'arm'` (0px shoulder seam separation)
+        let armShU = 0.5
+        let armShV = 0.36
+        let armRootDu = 0
+        let armRootDv = 0
+        let armCos = 1
+        let armSin = 0
+        if (rigType === 'arm') {
+          const uCenter = (u0 + u1) * 0.5
+          const armDir = sway.dir ?? (uCenter < 0.5 ? -1 : 1)
+          const inferredShoulder: [number, number] = [
+            armDir < 0 ? u1 - 0.04 : u0 + 0.04,
+            v0 + 0.04,
+          ]
+          ;[armShU, armShV] = spec.pivot
+            ? resolveAnchor(rig, spec.pivot, inferredShoulder)
+            : inferredShoulder
+          evalBodyOffset(armShU, armShV)
+          armRootDu = bodyOutDu
+          armRootDv = bodyOutDv
+          const baseArmSway = staticMode
+            ? 0
+            : Math.sin(breathPhase - 0.45) * (sway.amp ?? 0.028) +
+              layer.springX * (sway.springAmp ?? 0.012)
+          const speakGesture = isSpeaking ? speakOpenWave * 0.032 : 0
+          const burstSleeve = staticMode
+            ? 0
+            : Math.sin(t * 7.4) * 0.032 * burstRef.current
+          const armTapWave = staticMode
+            ? 0
+            : Math.sin(t * 11.5) * 0.065 * armTapImpulseRef.current
+          const armAngle = armDir * (baseArmSway + smoothArmLift + speakGesture + burstSleeve + armTapWave)
+          armCos = Math.cos(armAngle)
+          armSin = Math.sin(armAngle)
+        }
 
         const zLocal =
           spec.zDepth ??
@@ -1365,7 +1904,48 @@ function SoftMeshLive2dCanvas({
             evalBodyOffset(u, v)
             u += bodyOutDu
             v += bodyOutDv
+          } else if (rigType === 'arm') {
+            evalBodyOffset(u, v)
+            const seamU = u + bodyOutDu
+            const seamV = v + bodyOutDv
+            const rx = (u - armShU) * charAspect
+            const ry = v - armShV
+            const rrx = rx * armCos - ry * armSin
+            const rry = rx * armSin + ry * armCos
+            const rotU = armShU + rrx / charAspect + armRootDu
+            const rotV = armShV + rry + armRootDv
+            const reach = clamp(Math.hypot(rx, Math.max(0, ry)) / 0.055, 0, 1)
+            const wArm = reach * reach * (3 - 2 * reach)
+            u = lerp(seamU, rotU, wArm)
+            v = lerp(seamV, rotV, wArm)
+          } else if (rigType === 'skirt') {
+            evalBodyOffset(u, v)
+            let skU = u + bodyOutDu
+            let skV = v + bodyOutDv
+            const skirtStart = Math.max(v0 + 0.02, sway.dropStart ?? v0 + 0.06)
+            const skirtSpan = Math.max(0.08, sway.dropSpan ?? v1 - v0)
+            if (!staticMode && v > skirtStart) {
+              const waistUnlock = clamp((v - skirtStart) / 0.08, 0, 1)
+              const drop = clamp((v - skirtStart) / skirtSpan, 0, 1)
+              const skirtHip = hipSwayX * Math.sin(drop * Math.PI * 0.85) * 0.65
+              const pleatWave =
+                Math.sin(t * 1.65 + (u - 0.5) * 9.0 - drop * 3.2) *
+                (sway.waveAmp ?? 0.0055) *
+                drop
+              const clothSpring = layer.springX * (sway.amp ?? 0.0075) * drop * drop
+              skU += (skirtHip + pleatWave + clothSpring) * waistUnlock
+              skV += Math.abs(pleatWave) * 0.14 * waistUnlock
+            }
+            u = skU
+            v = skV
           } else if (isBackHair) {
+            // Scalp-lock back-hair crown & temples 1:1 with front-hair / head rotation, smoothly releasing below chin
+            const backHairZ = spec.zDepth ?? 0.04
+            evalHeadPoint(u, v, backHairZ)
+            const tRelease = clamp((v - (pivV - 0.025)) / 0.12, 0, 1)
+            const headAttach = 1 - tRelease * tRelease * (3 - 2 * tRelease)
+            const freeWeight = 1 - headAttach
+
             const dropStart = sway.dropStart ?? 0.24
             const dropSpan = Math.max(0.1, sway.dropSpan ?? 0.65)
             const drop = clamp((v - dropStart) / dropSpan, 0, 1)
@@ -1379,10 +1959,22 @@ function SoftMeshLive2dCanvas({
               ? 0
               : layer.springX * (sway.amp ?? 0.02) * Math.pow(drop, 1.45)
             const breathOut = (u - 0.5) * breath * 0.011 * drop
+            const burstFan = staticMode
+              ? 0
+              : (u - 0.5) * Math.sin(t * 9.2 - drop * 3.0) * 0.018 * drop * burstRef.current
             const decayU = sway.neckDecayU ?? 0.6
             const decayV = sway.neckDecayV ?? 0.4
-            u = u + neckDu * (1 - drop * decayU) + (wave + hairSway) * w1 + breathOut - gx * 0.008 * drop
-            v = v + neckDv * (1 - drop * decayV) + Math.abs(hairSway) * 0.07 * drop - gy * 0.006 * drop
+            const freeU =
+              u +
+              neckDu * (1 - drop * decayU) +
+              (wave * w1 + hairSway + breathOut + burstFan - gx * 0.008 * drop) * freeWeight
+            const freeV =
+              v +
+              neckDv * (1 - drop * decayV) +
+              (Math.abs(hairSway) * 0.07 * drop - Math.abs(burstFan) * 0.18 - gy * 0.006 * drop) *
+                freeWeight
+            u = lerp(freeU, headOutU, headAttach)
+            v = lerp(freeV, headOutV, headAttach)
           } else if (rigType === 'flex-appendage') {
             const [rootU, rootV] = layer.pivot
             const dir = sway.dir ?? 1
@@ -1390,13 +1982,13 @@ function SoftMeshLive2dCanvas({
             const flex = reach * reach
             const baseFlap = staticMode
               ? 0
-              : Math.sin(t * breathSpeed - 0.5) * (sway.amp ?? 0.044)
+              : Math.sin(breathPhase - 0.5) * (sway.amp ?? 0.044)
             const excite = staticMode
               ? 0
               : Math.sin(t * 10.0) * (sway.burstAmp ?? 0.085) * burstRef.current
             const tipLag = staticMode
               ? 0
-              : Math.sin(t * breathSpeed - 1.25) * (sway.tipLag ?? 0.032)
+              : Math.sin(breathPhase - 1.25) * (sway.tipLag ?? 0.032)
             const ang = ((baseFlap + excite) * reach + tipLag * flex) * dir
             const cA = Math.cos(ang)
             const sA = Math.sin(ang)
@@ -1482,7 +2074,11 @@ function SoftMeshLive2dCanvas({
         }
 
         const supportsBlush =
-          spec.role === 'face-base' || spec.role === 'blink-half' || spec.role === 'blink-closed'
+          spec.role === 'face-base' ||
+          spec.role === 'blink-half' ||
+          spec.role === 'blink-closed' ||
+          spec.role === 'blink-smile' ||
+          spec.role === 'mouth'
         const blushLevel = supportsBlush
           ? clamp(Math.max(mood.blush ?? 0, empathyBlushBonus), 0, 1)
           : 0
@@ -1742,7 +2338,7 @@ function SoftMeshLive2dCanvas({
     syncActiveRef.current?.()
   }, [empathy.isActive])
 
-  // Trigger physics bounce & burst when an external chat impulse arrives (headPat / poke)
+  // Trigger physics bounce & burst when an external chat impulse arrives (headPat / cheekTouch / armTap / poke)
   useEffect(() => {
     if (
       !externalImpulse ||
@@ -1754,15 +2350,41 @@ function SoftMeshLive2dCanvas({
     lastExternalImpulseSeqRef.current = externalImpulse.seq
     boostUntilRef.current = Math.max(boostUntilRef.current, performance.now() + 1800)
     if (externalImpulse.kind === 'headPat') {
-      bounceVelRef.current = -0.075
+      bounceVelRef.current = -0.072
       burstRef.current = 0.55
+    } else if (externalImpulse.kind === 'cheekTouch') {
+      bounceVelRef.current = -0.045
+      burstRef.current = 0.35
+    } else if (externalImpulse.kind === 'armTap') {
+      bounceVelRef.current = -0.055
+      burstRef.current = 0.48
+      armTapImpulseRef.current = 1.0
     } else {
-      bounceVelRef.current = -0.095
+      bounceVelRef.current = -0.092
       burstRef.current = 1.0
     }
     wakeIfHibernatedRef.current?.()
     scheduleRenderRef.current?.()
   }, [externalImpulse])
+
+  // Trigger 60fps multi-syllable lip-sync window via refs (zero extra React re-renders, zero extra textures/buffers)
+  useEffect(() => {
+    if (!speakingPulse) {
+      lastSpeakingSeqRef.current = 0
+      speakingUntilRef.current = 0
+      return
+    }
+    if (speakingPulse.seq <= 0 || speakingPulse.seq === lastSpeakingSeqRef.current) {
+      return
+    }
+    lastSpeakingSeqRef.current = speakingPulse.seq
+    const now = performance.now()
+    speakingStartRef.current = now
+    speakingUntilRef.current = now + Math.max(0, speakingPulse.durationMs)
+    boostUntilRef.current = Math.max(boostUntilRef.current, speakingUntilRef.current)
+    wakeIfHibernatedRef.current?.()
+    scheduleRenderRef.current?.()
+  }, [speakingPulse])
 
   // Swap variant textures on the EXISTING WebGL context (0 extra contexts, 0 lost-context taint)
   useEffect(() => {
@@ -1777,6 +2399,10 @@ function SoftMeshLive2dCanvas({
     empathy.framing.offsetY,
     empathy.compact,
     empathy.chatMode,
+    empathy.fullPage,
+    empathy.imeFocused,
+    empathy.medallionCollapsed,
+    empathy.isWideStage,
     empathy.reducedEffects,
     empathy.vpnState,
     empathy.externalMood,
@@ -1784,29 +2410,34 @@ function SoftMeshLive2dCanvas({
     empathy.reactionUntil,
   ])
 
+  const updatePointerGaze = (el: HTMLDivElement, clientX: number, clientY: number) => {
+    const rect = el.getBoundingClientRect()
+    pointerRef.current.tx = clamp(
+      ((clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2,
+      -1,
+      1
+    )
+    pointerRef.current.ty = clamp(
+      ((clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2,
+      -1,
+      1
+    )
+  }
+
   return (
     <div
       ref={hostRef}
       onPointerMove={(e) => {
         wakeIfHibernatedRef.current?.()
-        boostUntilRef.current = performance.now() + 1800
+        boostUntilRef.current = Math.max(boostUntilRef.current, performance.now() + 1800)
         const tap = tapPointerRef.current
         if (tap && tap.pointerId === e.pointerId && !tap.cancelled) {
-          if (Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY) > 10) {
+          if (Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY) >= 10) {
             tap.cancelled = true
           }
         }
-        const rect = e.currentTarget.getBoundingClientRect()
-        pointerRef.current.tx = clamp(
-          ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2,
-          -1,
-          1
-        )
-        pointerRef.current.ty = clamp(
-          ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2,
-          -1,
-          1
-        )
+        updatePointerGaze(e.currentTarget, e.clientX, e.clientY)
+        scheduleRenderRef.current?.()
       }}
       onPointerLeave={() => {
         pointerRef.current.tx = 0
@@ -1814,53 +2445,78 @@ function SoftMeshLive2dCanvas({
       }}
       onPointerDown={(e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return
-        boostUntilRef.current = performance.now() + 1800
+        wakeIfHibernatedRef.current?.()
+        const now = performance.now()
+        boostUntilRef.current = Math.max(boostUntilRef.current, now + 1800)
         tapPointerRef.current = {
           pointerId: e.pointerId,
           startX: e.clientX,
           startY: e.clientY,
+          startAt: now,
           cancelled: false,
         }
+        updatePointerGaze(e.currentTarget, e.clientX, e.clientY)
+        scheduleRenderRef.current?.()
       }}
       onPointerCancel={(e) => {
         if (tapPointerRef.current?.pointerId === e.pointerId) {
           tapPointerRef.current = null
         }
+        if (e.pointerType !== 'mouse') {
+          pointerRef.current.tx = 0
+          pointerRef.current.ty = 0
+        }
       }}
       onPointerUp={(e) => {
+        if (e.pointerType !== 'mouse') {
+          pointerRef.current.tx = 0
+          pointerRef.current.ty = 0
+        }
         const tap = tapPointerRef.current
         if (!tap || tap.pointerId !== e.pointerId) return
         tapPointerRef.current = null
-        if (tap.cancelled || Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY) > 10) {
+        const dist = Math.hypot(e.clientX - tap.startX, e.clientY - tap.startY)
+        const elapsed = performance.now() - tap.startAt
+        if (tap.cancelled || dist >= 10 || elapsed >= 260) {
           return
         }
-        boostUntilRef.current = performance.now() + 1800
-        if (empathyRef.current.chatMode && typeof window !== 'undefined' && window.innerWidth < 720 && onMedallionTap) {
-          bounceVelRef.current = -0.065
-          burstRef.current = 0.45
-          onMedallionTap()
-          return
-        }
+        boostUntilRef.current = Math.max(boostUntilRef.current, performance.now() + 1800)
         const rect = e.currentTarget.getBoundingClientRect()
-        const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
-        const isHead = normY >= headZoneV[0] && normY <= headZoneV[1]
-        if (isHead) {
-          bounceVelRef.current = -0.075
+        const normX = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
+        const normY = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1)
+        const cam = cameraViewRef.current
+        const charV = clamp(cam.focusY + (normY - 0.5) * cam.halfY, 0, 1)
+        const charU = clamp(
+          0.5 + (normX - 0.5) / Math.max(0.05, cam.charAspect * cam.scaleX),
+          0,
+          1
+        )
+        const zone = classifyTouchZone(charU, charV, rig, fallbackInteraction)
+        if (zone === 'headPat') {
+          bounceVelRef.current = -0.072
           burstRef.current = 0.55
-          onZoneTap('headPat')
+        } else if (zone === 'cheekTouch') {
+          bounceVelRef.current = -0.045
+          burstRef.current = 0.35
+        } else if (zone === 'armTap') {
+          bounceVelRef.current = -0.055
+          burstRef.current = 0.48
+          armTapImpulseRef.current = 1.0
         } else {
-          bounceVelRef.current = -0.095
+          bounceVelRef.current = -0.092
           burstRef.current = 1.0
-          onZoneTap('poke')
         }
+        onZoneTap(zone)
       }}
       className={`${
-        empathy.chatMode
-          ? 'size-[84px] rounded-full min-[720px]:h-72 min-[720px]:w-full min-[720px]:rounded-2xl'
-          : empathy.compact
-            ? 'h-44 w-full rounded-2xl sm:h-52'
-            : 'h-60 w-full rounded-2xl sm:h-72'
-      } cursor-pointer overflow-hidden transition-[height] duration-200`}
+        empathy.fullPage
+          ? 'h-full w-full'
+          : empathy.chatMode
+            ? 'h-[228px] w-full sm:h-[256px] min-[720px]:h-72 min-[720px]:w-full min-[720px]:rounded-2xl'
+            : empathy.compact
+              ? 'h-44 w-full rounded-2xl sm:h-52'
+              : 'h-60 w-full rounded-2xl sm:h-72'
+      } cursor-pointer touch-pan-y select-none overflow-hidden transition-[height] duration-200`}
     />
   )
 }
@@ -1882,11 +2538,20 @@ export function CompanionStage({
   glassLive = false,
   reducedEffects = false,
   chatMode = false,
+  fullPage = false,
+  imeFocused = false,
   companionTitle,
-  activeModelLabel,
   medallionCollapsed = false,
   externalMood = null,
   externalImpulse = null,
+  speakingPulse = null,
+  mobileAvatarControl,
+  mobileStageToggleControl,
+  stageControlRef,
+  onStageUiStateChange,
+  onReactionTrigger,
+  onDialogueTap,
+  onVariantsResolved,
   compact = false,
   embedded = false,
   onOpenStudio,
@@ -1900,6 +2565,47 @@ export function CompanionStage({
   const { t, locale } = useI18n()
   const [rig, setRig] = useState<Live2dRigManifest | null>(null)
   const [variantId, setVariantId] = useState<string | null>(null)
+  const [bgParked, setBgParked] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.hidden
+  )
+  const isActiveRef = useRef(isActive)
+  isActiveRef.current = isActive
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    const onVisChange = () => {
+      if (document.hidden) {
+        setBgParked(true)
+      } else {
+        setBgParked(false)
+      }
+    }
+    const onMemoryTrim = (e: Event) => {
+      const level = (e as CustomEvent<{ level?: number }>).detail?.level ?? 20
+      if (level >= 20 && (document.hidden || !isActiveRef.current)) {
+        setBgParked(true)
+      }
+    }
+    const onResume = () => {
+      if (!document.hidden) {
+        setBgParked(false)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisChange)
+    window.addEventListener('prisme-memory-trim', onMemoryTrim)
+    window.addEventListener('prisme-app-resume', onResume)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisChange)
+      window.removeEventListener('prisme-memory-trim', onMemoryTrim)
+      window.removeEventListener('prisme-app-resume', onResume)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (isActive && typeof document !== 'undefined' && !document.hidden) {
+      setBgParked(false)
+    }
+  }, [isActive])
   const [gyroEnabled, setGyroEnabled] = useState<boolean>(() =>
     loadBoolPref(GYRO_STORAGE_KEY, false)
   )
@@ -1908,34 +2614,44 @@ export function CompanionStage({
   )
   const [framing, setFraming] = useState<CompanionFraming>(() => loadFramingPref())
   const [framingOpen, setFramingOpen] = useState(false)
-  const [medallionOpen, setMedallionOpen] = useState(false)
   const [bubbleCycle, setBubbleCycle] = useState(0)
+  const [dialoguePulse, setDialoguePulse] = useState(false)
+  const [localSpeakingPulse, setLocalSpeakingPulse] = useState<CompanionSpeakingPulse | null>(null)
   const stageRootRef = useRef<HTMLDivElement | null>(null)
+  const dialoguePulseTimerRef = useRef<number | null>(null)
   const lastStageImpulseSeqRef = useRef(externalImpulse?.seq ?? 0)
+  const onVariantsResolvedRef = useRef(onVariantsResolved)
+  onVariantsResolvedRef.current = onVariantsResolved
+  const onStageUiStateChangeRef = useRef(onStageUiStateChange)
+  onStageUiStateChangeRef.current = onStageUiStateChange
+  const onReactionTriggerRef = useRef(onReactionTrigger)
+  onReactionTriggerRef.current = onReactionTrigger
 
   useEffect(() => {
-    if (medallionCollapsed) setMedallionOpen(false)
+    if (medallionCollapsed) setFramingOpen(false)
   }, [medallionCollapsed])
 
   useEffect(() => {
-    if (!medallionOpen) return
-    const onPointerDown = (e: PointerEvent) => {
-      if (stageRootRef.current && !stageRootRef.current.contains(e.target as Node)) {
-        setMedallionOpen(false)
+    return () => {
+      if (dialoguePulseTimerRef.current !== null) {
+        window.clearTimeout(dialoguePulseTimerRef.current)
       }
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMedallionOpen(false)
+  }, [])
+
+  const triggerDialogueHighlight = () => {
+    if (dialoguePulseTimerRef.current !== null) {
+      window.clearTimeout(dialoguePulseTimerRef.current)
     }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [medallionOpen])
+    setDialoguePulse(true)
+    dialoguePulseTimerRef.current = window.setTimeout(() => {
+      dialoguePulseTimerRef.current = null
+      setDialoguePulse(false)
+    }, 900)
+  }
+
   const [reaction, setReaction] = useState<{
-    kind: 'none' | 'headPat' | 'poke'
+    kind: 'none' | CompanionTouchZone
     until: number
     seed: number
   }>({ kind: 'none', until: 0, seed: 0 })
@@ -1954,6 +2670,7 @@ export function CompanionStage({
       until: performance.now() + 2600,
       seed: prev.seed + 1,
     }))
+    triggerDialogueHighlight()
   }, [externalImpulse])
 
   const updateFraming = (next: CompanionFraming) => {
@@ -1972,7 +2689,6 @@ export function CompanionStage({
   useEffect(() => {
     let active = true
     if (!activePack) {
-      nativeRigCache.clear()
       setRig(null)
       setVariantId(null)
       return
@@ -1986,7 +2702,7 @@ export function CompanionStage({
       setRig(activePack.live2dRig ?? null)
       return
     }
-    const rigCacheKey = `${activePack.id}:${activePack.manifest.version || ''}:${activePack.manifest.companion?.live2dManifest || ''}`
+    const rigCacheKey = `${activePack.id}:${activePack.baseUrl || ''}:${activePack.manifest.version || ''}:${activePack.manifest.companion?.live2dManifest || ''}`
     const cachedRig = getCachedNativeRig(rigCacheKey)
     if (cachedRig !== undefined) {
       setRig(cachedRig)
@@ -2002,15 +2718,47 @@ export function CompanionStage({
     }
   }, [activePack])
 
+  // Instantaneous variant sync from floating menu in CompanionChatView (zero prop-drilling regressions)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onVariantChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<CompanionVariantChangeDetail>).detail
+      if (detail?.source === 'stage') return
+      const nextAuto =
+        typeof detail?.auto === 'boolean'
+          ? detail.auto
+          : loadBoolPref(AUTO_THEME_VARIANT_KEY, true)
+      setAutoThemeVariant(nextAuto)
+      if (activePack && (!detail?.packId || detail.packId === activePack.id)) {
+        const nextVar =
+          detail?.variantId ??
+          loadSavedPackVariant(activePack.id) ??
+          activePack.manifest.companion?.defaultVariant ??
+          null
+        setVariantId(nextVar)
+      }
+    }
+    window.addEventListener(COMPANION_VARIANT_CHANGE_EVENT, onVariantChange)
+    return () => window.removeEventListener(COMPANION_VARIANT_CHANGE_EVENT, onVariantChange)
+  }, [activePack])
+
   const variantEntries = useMemo(() => {
     const out: Array<{ id: string; label: string; themeHint?: 'light' | 'dark' | 'any' }> = []
     if (rig?.variants) {
       for (const [id, def] of Object.entries(rig.variants)) {
         out.push({ id, label: def.label || id, themeHint: def.themeHint })
       }
+    } else if (activePack?.manifest.companion?.variants) {
+      for (const def of activePack.manifest.companion.variants) {
+        out.push({ id: def.id, label: def.label || def.id, themeHint: def.themeHint })
+      }
     }
     return out
-  }, [rig])
+  }, [rig, activePack])
+
+  useEffect(() => {
+    onVariantsResolvedRef.current?.(variantEntries)
+  }, [variantEntries])
 
   const hasThemeHintVariants = useMemo(
     () => variantEntries.some((v) => v.themeHint === 'light' || v.themeHint === 'dark'),
@@ -2019,12 +2767,17 @@ export function CompanionStage({
 
   // Derive active outfit immediately so light/dark auto-theme never causes a double texture fetch
   const activeVariantId = useMemo(() => {
+    const validIds = new Set(variantEntries.map((v) => v.id))
     const fallbackVariant =
-      variantId && (!rig?.variants || Object.prototype.hasOwnProperty.call(rig.variants, variantId))
+      variantId && (validIds.size === 0 || validIds.has(variantId))
         ? variantId
         : (activePack?.manifest.companion?.defaultVariant ?? variantEntries[0]?.id ?? null)
-    if (autoThemeVariant && rig && hasThemeHintVariants) {
-      return pickVariantForTheme(rig, isDark) ?? fallbackVariant
+    if (autoThemeVariant && hasThemeHintVariants) {
+      if (rig) {
+        return pickVariantForTheme(rig, isDark) ?? fallbackVariant
+      }
+      const want = isDark ? 'dark' : 'light'
+      return variantEntries.find((v) => v.themeHint === want)?.id ?? fallbackVariant
     }
     return fallbackVariant
   }, [autoThemeVariant, rig, hasThemeHintVariants, isDark, variantId, activePack, variantEntries])
@@ -2070,6 +2823,13 @@ export function CompanionStage({
     } catch {
       // ignore
     }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent<CompanionVariantChangeDetail>(COMPANION_VARIANT_CHANGE_EVENT, {
+          detail: { packId: activePack?.id ?? null, auto: next, variantId, source: 'stage' },
+        })
+      )
+    }
   }
 
   const handleSelectManualVariant = (nextVariantId: string) => {
@@ -2080,6 +2840,18 @@ export function CompanionStage({
       if (activePack) savePackVariant(activePack.id, nextVariantId)
     } catch {
       // ignore
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent<CompanionVariantChangeDetail>(COMPANION_VARIANT_CHANGE_EVENT, {
+          detail: {
+            packId: activePack?.id ?? null,
+            auto: false,
+            variantId: nextVariantId,
+            source: 'stage',
+          },
+        })
+      )
     }
   }
 
@@ -2108,7 +2880,12 @@ export function CompanionStage({
   }, [dialogueKey])
 
   const mergedDialogues = rig?.dialogues ?? activePack?.manifest.companion?.dialogues
-  const fallbackDialogue = t(`companion.dlg.${dialogueKey}` as MessageKey)
+  const fallbackDialogue =
+    dialogueKey === 'cheekTouch'
+      ? t('companion.cue.cheekTouch')
+      : dialogueKey === 'armTap'
+        ? t('companion.cue.armTap')
+        : t(`companion.dlg.${dialogueKey}` as MessageKey)
   const bubbleText = useMemo(() => {
     const primary = pickCompanionDialogue(
       mergedDialogues,
@@ -2131,12 +2908,31 @@ export function CompanionStage({
     return tips[bubbleCycle % tips.length] ?? primary
   }, [mergedDialogues, dialogueKey, locale, fallbackDialogue, reaction.seed, bubbleCycle])
 
+  const [isWideStage, setIsWideStage] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 720px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (!chatMode || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(min-width: 720px)')
+    const sync = () => setIsWideStage(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [chatMode])
+
   const empathy: EmpathySnapshot = {
     vpnState,
     highSpeed,
     slow,
     compact,
     chatMode,
+    fullPage,
+    imeFocused,
+    medallionCollapsed,
+    isWideStage,
     isActive,
     reducedEffects,
     externalMood,
@@ -2165,8 +2961,35 @@ export function CompanionStage({
     if (nextNode && nextNode !== currentDockChoice) onSwitchNode(nextNode)
   }
 
+  const handleZoneTap = (zone: CompanionTouchZone) => {
+    setReaction((prev) => ({
+      kind: zone,
+      until: performance.now() + 2600,
+      seed: prev.seed + 1,
+    }))
+    triggerDialogueHighlight()
+    onReactionTriggerRef.current?.(zone)
+  }
+
+  const handleDialogueTap = () => {
+    setReaction((prev) => (prev.kind === 'none' ? prev : { ...prev, kind: 'none' }))
+    setBubbleCycle((n) => n + 1)
+    triggerDialogueHighlight()
+    if (onDialogueTap) {
+      onDialogueTap()
+    } else {
+      setLocalSpeakingPulse((prev) => ({ seq: (prev?.seq ?? 0) + 1, durationMs: 1400 }))
+    }
+  }
+
+  const effectiveSpeakingPulse = speakingPulse ?? localSpeakingPulse
+
   const moodKey = moodForEmpathy(empathy, performance.now())
+  const variantMeta = activeVariantId
+    ? activePack?.manifest.companion?.variants?.find((v) => v.id === activeVariantId)
+    : undefined
   const moodSpritePath =
+    variantMeta?.fallbackSprite ||
     activePack?.manifest.companion?.moodSprites?.[moodKey] ||
     (moodKey === 'alert'
       ? activePack?.manifest.companion?.moodSprites?.error
@@ -2178,7 +3001,7 @@ export function CompanionStage({
   const fallbackSpriteUrl = resolvePackAssetUrl(activePack, moodSpritePath)
 
   const canRenderWebgl = Boolean(
-    rig && rig.layers.length > 0 && (!(reducedMotion || reducedEffects) || !fallbackSpriteUrl)
+    rig && rig.layers.length > 0 && !reducedEffects && (!reducedMotion || !fallbackSpriteUrl)
   )
   const hasCompanionVisual = Boolean(canRenderWebgl || fallbackSpriteUrl)
 
@@ -2191,40 +3014,174 @@ export function CompanionStage({
           ? 'bg-rose-500'
           : 'bg-neutral-400'
 
-  const resolvedPillTitle =
-    activePack?.manifest.companion?.displayName ||
-    activePack?.name ||
-    (companionTitle && companionTitle !== t('companion.aiTitle')
-      ? companionTitle
-      : t('companion.pillTitle'))
-
-  const [isWideStage, setIsWideStage] = useState<boolean>(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(min-width: 720px)').matches
-      : false
-  )
-
-  useEffect(() => {
-    if (!chatMode || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    const mq = window.matchMedia('(min-width: 720px)')
-    const sync = () => setIsWideStage(mq.matches)
-    sync()
-    mq.addEventListener('change', sync)
-    return () => mq.removeEventListener('change', sync)
-  }, [chatMode])
-
-  useEffect(() => {
-    if (!isActive || isWideStage || !chatMode) {
-      setMedallionOpen(false)
-    }
-  }, [isActive, isWideStage, chatMode])
-
+  const isFramingModified = framing.zoom !== 1 || framing.offsetY !== 0
   const headerGlassLive = Boolean(glassLive && (!chatMode || isWideStage))
+
+  const toggleGyroRef = useRef(toggleGyro)
+  toggleGyroRef.current = toggleGyro
+  const updateFramingRef = useRef(updateFraming)
+  updateFramingRef.current = updateFraming
+
+  useEffect(() => {
+    if (!stageControlRef) return
+    stageControlRef.current = {
+      toggleGyro: () => {
+        void toggleGyroRef.current()
+      },
+      toggleFraming: () => {
+        setFramingOpen((v) => !v)
+      },
+      resetFraming: () => {
+        updateFramingRef.current(DEFAULT_FRAMING)
+      },
+    }
+    return () => {
+      stageControlRef.current = null
+    }
+  }, [stageControlRef])
+
+  useEffect(() => {
+    onStageUiStateChangeRef.current?.({
+      gyroEnabled,
+      framingOpen,
+      canRenderWebgl,
+      isFramingModified,
+    })
+  }, [gyroEnabled, framingOpen, canRenderWebgl, isFramingModified])
+
+  useEffect(() => {
+    if (!isActive) setFramingOpen(false)
+  }, [isActive])
+
+  if (fullPage) {
+    return (
+      <div
+        ref={stageRootRef}
+        data-companion-fullpage-stage=""
+        data-companion-stage-mode="fullpage"
+        className="absolute inset-0 h-full w-full overflow-hidden"
+      >
+        {/* Opaque High-Diffusion Atmospheric Studio Backdrop (prevents portrait wallpaper ghosting behind full-body Live2D) */}
+        <div
+          aria-hidden="true"
+          data-companion-scenic-backdrop=""
+          className="pointer-events-none absolute inset-0"
+          style={{
+            backgroundColor: isDark ? '#0b0e14' : '#f4efe6',
+            backgroundImage: isDark
+              ? `radial-gradient(circle at 50% 34%, color-mix(in srgb, ${accentHex} 20%, rgba(148, 179, 230, 0.14)), transparent 62%), radial-gradient(circle at 22% 16%, rgba(196, 215, 245, 0.08), transparent 48%), radial-gradient(ellipse 58% 14% at 50% 94%, rgba(0, 0, 0, 0.36), transparent 76%), linear-gradient(180deg, #0b0e14 0%, #101622 54%, #141b29 100%)`
+              : `radial-gradient(circle at 50% 32%, color-mix(in srgb, ${accentHex} 18%, rgba(255, 252, 245, 0.86)), transparent 64%), radial-gradient(circle at 24% 16%, rgba(255, 255, 255, 0.74), transparent 50%), radial-gradient(ellipse 56% 12% at 50% 94%, rgba(45, 36, 26, 0.09), transparent 75%), linear-gradient(180deg, #f4efe6 0%, #efe8dc 54%, #ebe2d3 100%)`,
+          }}
+        />
+
+        {/* Full-Viewport Interactive Stage Layer */}
+        <div className="relative z-[1] h-full w-full">
+          {bgParked ? (
+            <div className="h-full w-full" aria-hidden="true" />
+          ) : canRenderWebgl && rig ? (
+            <SoftMeshLive2dCanvas
+              rig={rig}
+              variantId={activeVariantId}
+              empathy={empathy}
+              externalImpulse={externalImpulse}
+              speakingPulse={effectiveSpeakingPulse}
+              fallbackInteraction={activePack?.manifest.companion?.interaction}
+              onZoneTap={handleZoneTap}
+            />
+          ) : fallbackSpriteUrl ? (
+            <img
+              src={fallbackSpriteUrl}
+              data-companion-sprite-tap=""
+              alt={activePack?.manifest.companion?.displayName || 'Companion'}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect()
+                const normX = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
+                const normY = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1)
+                const charV = imeFocused ? clamp(0.04 + normY * 0.62, 0, 1) : normY
+                handleZoneTap(
+                  classifyTouchZone(normX, charV, rig, activePack?.manifest.companion?.interaction)
+                )
+              }}
+              className={`mx-auto h-full w-full cursor-pointer touch-pan-y select-none object-contain pt-[calc(var(--safe-top)+24px)] pb-4 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                imeFocused ? 'origin-[50%_18%] translate-y-[6%] scale-[1.52]' : 'scale-100'
+              }`}
+            />
+          ) : null}
+        </div>
+
+        {/* Floating Full-Page Framing Popover (anchored under top-right toolbar when toggled) */}
+        {framingOpen && canRenderWebgl && (
+          <div
+            data-companion-framing-panel=""
+            data-blur-chrome=""
+            className="pointer-events-auto absolute right-3.5 z-30 flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--prisme-border-strong)] bg-[color-mix(in_srgb,var(--prisme-bg-elevated)_88%,var(--prisme-bg))] px-3 py-2 text-[11px] shadow-[0_18px_40px_-14px_rgba(0,0,0,0.38)] backdrop-blur-md"
+            style={{ top: 'calc(var(--safe-top) + 58px)' }}
+          >
+            <div className="flex items-center gap-1">
+              <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
+              <GlassPillButton
+                size="sm"
+                aria-label={t('a11y.zoomOut')}
+                onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
+                className="!h-8 !min-h-[32px] !w-8 !min-w-[32px] !px-0"
+              >
+                <Minus className="size-3.5" />
+              </GlassPillButton>
+              <span className="w-10 text-center font-mono tabular-nums">
+                {framing.zoom.toFixed(2)}×
+              </span>
+              <GlassPillButton
+                size="sm"
+                aria-label={t('a11y.zoomIn')}
+                onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
+                className="!h-8 !min-h-[32px] !w-8 !min-w-[32px] !px-0"
+              >
+                <Plus className="size-3.5" />
+              </GlassPillButton>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
+              <GlassPillButton
+                size="sm"
+                aria-label={t('a11y.shiftUp')}
+                onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
+                className="!h-8 !min-h-[32px] !w-8 !min-w-[32px] !px-0"
+              >
+                <Minus className="size-3.5" />
+              </GlassPillButton>
+              <span className="w-10 text-center font-mono tabular-nums">
+                {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
+              </span>
+              <GlassPillButton
+                size="sm"
+                aria-label={t('a11y.shiftDown')}
+                onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
+                className="!h-8 !min-h-[32px] !w-8 !min-w-[32px] !px-0"
+              >
+                <Plus className="size-3.5" />
+              </GlassPillButton>
+            </div>
+
+            <GlassPillButton
+              size="sm"
+              data-companion-framing-reset=""
+              icon={<RotateCcw className="size-3" />}
+              onClick={() => updateFraming(DEFAULT_FRAMING)}
+              className="!min-h-[32px] !px-2.5 text-[11px]"
+            >
+              {t('companion.framingReset')}
+            </GlassPillButton>
+          </div>
+        )}
+      </div>
+    )
+  }
 
   const containerClass = embedded
     ? 'flex flex-col gap-2.5'
     : chatMode
-      ? 'flex flex-col items-center gap-0 bg-transparent p-0 min-[720px]:items-stretch min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-panel)] min-[720px]:p-5 min-[720px]:backdrop-blur-[var(--prisme-panel-blur)] min-[720px]:shadow-[0_16px_36px_-18px_rgba(0,0,0,0.35)]'
+      ? 'flex w-full flex-col items-stretch gap-0 bg-transparent p-0 min-[720px]:gap-2.5 min-[720px]:rounded-[26px] min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-panel)] min-[720px]:p-5 min-[720px]:backdrop-blur-[var(--prisme-panel-blur)] min-[720px]:shadow-[0_16px_36px_-18px_rgba(0,0,0,0.35)]'
       : `bento-panel flex flex-col gap-2.5 ${compact ? 'rounded-[22px] p-3.5' : 'rounded-[26px] p-5'}`
 
   const renderOpenAiChatBtn = () =>
@@ -2300,13 +3257,6 @@ export function CompanionStage({
                   t('overview.widget.companion')}
               </h2>
             </div>
-            {!compact && (
-              <p className="mt-0.5 truncate text-xs text-[var(--prisme-ink-muted)]">
-                {activePack
-                  ? `${t('stage.packSub')} · ${activePack.author || t('stage.localArchive')}`
-                  : t('overview.companionSub')}
-              </p>
-            )}
           </div>
         )}
 
@@ -2475,31 +3425,40 @@ export function CompanionStage({
 
       {hasCompanionVisual ? (
         <div
-          className={`relative flex flex-col gap-2 ${
+          className={`relative flex flex-col ${
             chatMode
-              ? 'items-center overflow-visible p-0 min-[720px]:items-stretch min-[720px]:overflow-hidden min-[720px]:rounded-2xl min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-subpanel)] min-[720px]:p-3'
-              : `bento-subpanel overflow-hidden rounded-2xl ${compact ? 'p-2' : 'p-3'}`
+              ? 'w-full gap-1.5 overflow-visible p-0 min-[720px]:gap-2 min-[720px]:overflow-hidden min-[720px]:rounded-2xl min-[720px]:border min-[720px]:border-[var(--prisme-border)] min-[720px]:bg-[var(--prisme-bg-subpanel)] min-[720px]:p-3'
+              : `bento-subpanel gap-2 overflow-hidden rounded-2xl ${compact ? 'p-2' : 'p-3'}`
           }`}
         >
-          {/* Single WebGL / Sprite Visual Stage: <720px circular 84px high-DPI Muse medallion | >=720px full h-72 stage */}
+          {/* Single WebGL / Sprite Visual Stage:
+              - <720px expanded: Scenic upper half-body 2D Live stage (h-[228px] sm:h-[256px]) with bottom dissolve mask
+              - <720px collapsed: Compact 52px mini bar (preserving WebGL backing dimensions without reallocation)
+              - >=720px: Full split-stage card (h-72) */}
           <div
-            data-chat-medallion={chatMode ? 'true' : undefined}
+            data-companion-scenic-stage={chatMode && !isWideStage ? '' : undefined}
+            data-stage-collapsed={
+              chatMode && !isWideStage && medallionCollapsed ? 'true' : undefined
+            }
             data-medallion-collapsed={chatMode && medallionCollapsed ? 'true' : undefined}
             className={
               chatMode
-                ? `pointer-events-auto relative flex flex-col items-center transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] min-[720px]:block min-[720px]:w-full min-[720px]:opacity-100 ${
-                    medallionCollapsed
-                      ? 'pointer-events-none -translate-y-2 scale-75 opacity-0 min-[720px]:translate-y-0 min-[720px]:scale-100'
-                      : 'opacity-100'
-                  }`
+                ? `${
+                    medallionCollapsed ? 'mt-2 h-[52px]' : 'h-[228px] sm:h-[256px]'
+                  } relative w-full overflow-hidden transition-[height,margin-top] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] min-[720px]:mt-0 min-[720px]:h-auto min-[720px]:overflow-visible`
                 : 'contents'
             }
           >
-            {/* Scenic Optical Aura & Lightweight CSS Floating Motes Stage (no backdrop-filter on medallion canvas frame for 3x crispness) */}
+            {/* Stage Artwork Area (.companion-stage-scenic-mask dissolves lower torso smoothly on <720px) */}
             <div
+              data-companion-stage-artwork=""
               className={`relative overflow-hidden ${
                 chatMode
-                  ? 'size-[84px] rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.34)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_44%,transparent)] min-[720px]:h-auto min-[720px]:w-full min-[720px]:rounded-2xl min-[720px]:border-0 min-[720px]:bg-transparent min-[720px]:shadow-none min-[720px]:ring-0'
+                  ? `companion-stage-scenic-mask h-[228px] w-full transition-opacity duration-150 sm:h-[256px] min-[720px]:h-auto min-[720px]:rounded-2xl min-[720px]:[mask-image:none] min-[720px]:[-webkit-mask-image:none] ${
+                      medallionCollapsed
+                        ? 'pointer-events-none opacity-0 min-[720px]:pointer-events-auto min-[720px]:opacity-100'
+                        : 'opacity-100'
+                    }`
                   : 'rounded-2xl'
               }`}
             >
@@ -2509,26 +3468,23 @@ export function CompanionStage({
                 className="pointer-events-none absolute inset-0 rounded-[inherit]"
                 style={{
                   background: isDark
-                    ? `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 22%, transparent), rgba(14, 20, 32, 0.28) 58%, transparent 82%)`
-                    : `radial-gradient(circle at 50% 44%, color-mix(in srgb, ${accentHex} 18%, transparent), rgba(255, 250, 240, 0.34) 58%, transparent 82%)`,
+                    ? `radial-gradient(circle at 50% 42%, color-mix(in srgb, ${accentHex} 22%, transparent), rgba(14, 20, 32, 0.24) 60%, transparent 84%)`
+                    : `radial-gradient(circle at 50% 42%, color-mix(in srgb, ${accentHex} 18%, transparent), rgba(255, 250, 240, 0.32) 60%, transparent 84%)`,
                 }}
               />
 
-              <div className="relative z-[1]">
-                {canRenderWebgl && rig ? (
+              <div className="relative z-[1] h-full w-full">
+                {bgParked ? (
+                  <div className="h-full w-full" aria-hidden="true" />
+                ) : canRenderWebgl && rig ? (
                   <SoftMeshLive2dCanvas
                     rig={rig}
                     variantId={activeVariantId}
                     empathy={empathy}
                     externalImpulse={externalImpulse}
-                    onZoneTap={(zone) =>
-                      setReaction((prev) => ({
-                        kind: zone,
-                        until: performance.now() + 2600,
-                        seed: prev.seed + 1,
-                      }))
-                    }
-                    onMedallionTap={chatMode ? () => setMedallionOpen((v) => !v) : undefined}
+                    speakingPulse={effectiveSpeakingPulse}
+                    fallbackInteraction={activePack?.manifest.companion?.interaction}
+                    onZoneTap={handleZoneTap}
                   />
                 ) : fallbackSpriteUrl ? (
                   <img
@@ -2536,24 +3492,37 @@ export function CompanionStage({
                     data-companion-sprite-tap=""
                     alt={activePack?.manifest.companion?.displayName || 'Companion'}
                     onClick={(e) => {
-                      if (chatMode && typeof window !== 'undefined' && window.innerWidth < 720) {
-                        setMedallionOpen((v) => !v)
-                        return
-                      }
                       const rect = e.currentTarget.getBoundingClientRect()
-                      const normY = (e.clientY - rect.top) / Math.max(1, rect.height)
-                      const headZone = rig?.interaction?.headZoneV ?? [0, 0.38]
-                      const zone =
-                        normY >= headZone[0] && normY <= headZone[1] ? 'headPat' : 'poke'
-                      setReaction((prev) => ({
-                        kind: zone,
-                        until: performance.now() + 2600,
-                        seed: prev.seed + 1,
-                      }))
+                      const rawNormY = clamp(
+                        (e.clientY - rect.top) / Math.max(1, rect.height),
+                        0,
+                        1
+                      )
+                      const charV =
+                        chatMode && !isWideStage ? 0.049 + rawNormY * 0.532 : rawNormY
+                      const headZone =
+                        rig?.interaction?.headZoneV ??
+                        activePack?.manifest.companion?.interaction?.headZoneV ?? [0, 0.38]
+                      const normX = clamp(
+                        (e.clientX - rect.left) / Math.max(1, rect.width),
+                        0,
+                        1
+                      )
+                      const zone = chatMode && !isWideStage
+                        ? classifyTouchZone(
+                            normX,
+                            charV,
+                            rig,
+                            activePack?.manifest.companion?.interaction
+                          )
+                        : charV >= headZone[0] && charV <= headZone[1]
+                          ? 'headPat'
+                          : 'poke'
+                      handleZoneTap(zone)
                     }}
                     className={`${
                       chatMode
-                        ? 'size-[84px] cursor-pointer rounded-full object-cover transition-transform duration-150 active:scale-[0.98] min-[720px]:h-60 min-[720px]:w-full min-[720px]:rounded-xl min-[720px]:object-contain'
+                        ? 'mx-auto -mt-[9.4%] h-[188%] w-full cursor-pointer touch-pan-y select-none object-contain object-top transition-transform duration-150 active:scale-[0.99] min-[720px]:mt-0 min-[720px]:h-60 min-[720px]:rounded-xl'
                         : compact
                           ? 'h-44 w-full cursor-pointer rounded-xl object-contain transition-transform duration-150 active:scale-[0.98]'
                           : 'h-60 w-full cursor-pointer rounded-xl object-contain transition-transform duration-150 active:scale-[0.98]'
@@ -2563,189 +3532,196 @@ export function CompanionStage({
               </div>
             </div>
 
-            {/* Overlapping Floating Name Pill on <720px Circular Medallion */}
-            {chatMode && (
-              <button
-                type="button"
-                data-chat-medallion-trigger=""
-                aria-expanded={medallionOpen}
-                aria-label={t('companion.medallionToggle')}
-                onClick={() => setMedallionOpen((v) => !v)}
-                className="bento-panel relative -mt-2.5 z-10 inline-flex max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] transition-transform active:scale-[0.97] min-[720px]:hidden"
+            {/* <720px Floating Stage Controls on Expanded Scenic Stage (outside scenic mask so pills remain 100% opaque) */}
+            {chatMode && !isWideStage && !medallionCollapsed && (
+              <div
+                data-companion-stage-controls=""
+                className="pointer-events-none absolute inset-x-3.5 bottom-1.5 z-20 flex items-center justify-between gap-1.5 min-[720px]:hidden"
               >
-                <span data-glass-skip="" className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
-                <span className="truncate">{resolvedPillTitle}</span>
-              </button>
+                <div className="pointer-events-auto min-w-0">{mobileAvatarControl}</div>
+
+                <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label={t('companion.framing')}
+                    className="crystal-capsule inline-flex items-center rounded-full p-0.5"
+                  >
+                    <button
+                      type="button"
+                      data-companion-gyro={gyroEnabled ? 'on' : 'off'}
+                      aria-pressed={gyroEnabled}
+                      aria-label={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                      title={gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
+                      onClick={() => void toggleGyro()}
+                      className="lg-press relative inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-[transform,background-color,color] duration-150 after:absolute after:-inset-1.5 hover:bg-black/[0.04] active:scale-[0.96] dark:hover:bg-white/[0.08]"
+                      style={
+                        gyroEnabled
+                          ? {
+                              backgroundColor: 'var(--prisme-accent-soft)',
+                              color: 'var(--prisme-accent-ink)',
+                              fontWeight: 600,
+                            }
+                          : { color: 'var(--prisme-ink-muted)' }
+                      }
+                    >
+                      <Smartphone className="size-3.5 shrink-0" />
+                    </button>
+
+                    {canRenderWebgl && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="mx-0.5 h-3.5 w-px shrink-0 bg-current opacity-20"
+                        />
+                        <button
+                          type="button"
+                          data-companion-framing-toggle={framingOpen ? 'open' : 'closed'}
+                          aria-expanded={framingOpen}
+                          aria-label={t('companion.framing')}
+                          title={t('companion.framing')}
+                          onClick={() => setFramingOpen((v) => !v)}
+                          className="lg-press relative inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-[transform,background-color,color] duration-150 after:absolute after:-inset-1.5 hover:bg-black/[0.04] active:scale-[0.96] dark:hover:bg-white/[0.08]"
+                          style={
+                            framingOpen
+                              ? {
+                                  backgroundColor: 'var(--prisme-accent-soft)',
+                                  color: 'var(--prisme-accent-ink)',
+                                  fontWeight: 600,
+                                }
+                              : { color: 'var(--prisme-ink-muted)' }
+                          }
+                        >
+                          <SlidersHorizontal className="size-3.5 shrink-0" />
+                        </button>
+                      </>
+                    )}
+
+                    {canRenderWebgl && isFramingModified && !framingOpen && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className="mx-0.5 h-3.5 w-px shrink-0 bg-current opacity-20"
+                        />
+                        <button
+                          type="button"
+                          data-companion-framing-reset=""
+                          aria-label={t('companion.framingReset')}
+                          title={t('companion.framingReset')}
+                          onClick={() => updateFraming(DEFAULT_FRAMING)}
+                          className="lg-press relative inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-[var(--prisme-ink-muted)] transition-[transform,background-color,color] duration-150 after:absolute after:-inset-1.5 hover:bg-black/[0.04] hover:text-[var(--prisme-ink)] active:scale-[0.96] dark:hover:bg-white/[0.08]"
+                        >
+                          <RotateCcw className="size-3.5 shrink-0" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {mobileStageToggleControl}
+                </div>
+              </div>
+            )}
+
+            {/* <720px Compact 52px Mini Bar (auto-collapsed on composer focus or manually toggled) */}
+            {chatMode && !isWideStage && medallionCollapsed && (
+              <div
+                data-companion-compact-bar=""
+                className="pointer-events-auto absolute inset-0 z-20 flex h-[52px] w-full items-center justify-center gap-1.5 pr-[112px] pl-[66px] min-[720px]:hidden"
+              >
+                {mobileAvatarControl}
+                {mobileStageToggleControl}
+              </div>
             )}
           </div>
 
-          {/* <720px Frosted Companion Control Popover (high-contrast specular glass over scrolling thread) */}
-          {chatMode && medallionOpen && !medallionCollapsed && (
-            <div
-              data-chat-medallion-popover=""
-              data-blur-chrome=""
-              className="pointer-events-auto mt-2 flex w-[min(324px,calc(100vw-24px))] flex-col gap-2.5 rounded-[24px] border border-[var(--prisme-border-strong)] bg-[rgba(252,248,241,0.96)] p-3.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.65)] backdrop-blur-md dark:bg-[rgba(14,19,29,0.96)] dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] min-[720px]:hidden"
-            >
-              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
-                {activeModelLabel && (
-                  <span
-                    className="rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-semibold"
-                    style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                  >
-                    {activeModelLabel}
-                  </span>
-                )}
-                {activeNodeName && (
-                  <span className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 py-0.5">
-                    <Radio className="size-3 shrink-0" style={{ color: accentHex }} />
-                    <span className="max-w-[150px] truncate font-medium text-[var(--prisme-ink)]">
-                      {activeNodeName}
-                    </span>
-                    {typeof activeDelayMs === 'number' && activeDelayMs > 0 && (
-                      <span className="font-mono tabular-nums">· {activeDelayMs}ms</span>
-                    )}
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setBubbleCycle((n) => n + 1)}
-                className="w-full cursor-pointer rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-2.5 py-1.5 text-left text-[11px] leading-snug text-[var(--prisme-ink)] transition-opacity hover:opacity-85 active:opacity-70 dark:bg-white/[0.04]"
-              >
-                {bubbleText}
-              </button>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <GlassPillButton
-                  size="sm"
-                  tone={gyroEnabled ? 'accent' : 'default'}
-                  accentHex={accentHex}
-                  data-companion-gyro-mini={gyroEnabled ? 'on' : 'off'}
-                  aria-pressed={gyroEnabled}
-                  icon={<Smartphone className="size-3.5 shrink-0" />}
-                  onClick={() => void toggleGyro()}
-                  className="text-[11px]"
-                >
-                  {gyroEnabled ? t('companion.gyroOn') : t('companion.gyroOff')}
-                </GlassPillButton>
-
-                {canRenderWebgl && (
-                  <GlassPillButton
-                    size="sm"
-                    tone={framingOpen ? 'accent' : 'default'}
-                    accentHex={accentHex}
-                    data-companion-framing-mini={framingOpen ? 'open' : 'closed'}
-                    aria-expanded={framingOpen}
-                    icon={<SlidersHorizontal className="size-3.5 shrink-0" />}
-                    onClick={() => setFramingOpen((v) => !v)}
-                    className="text-[11px]"
-                  >
-                    {t('companion.framing')}
-                  </GlassPillButton>
-                )}
-
-                <GlassPillButton
-                  size="sm"
-                  icon={<Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />}
-                  onClick={onQuickProbe}
-                  className="text-[11px]"
-                >
-                  {t('companion.quickProbe')}
-                </GlassPillButton>
-
-                {dialogueKey === 'disconnected' && (
-                  <GlassPillButton
-                    size="sm"
-                    tone="accent"
-                    accentHex={accentHex}
-                    icon={<Power className="size-3.5 shrink-0" />}
-                    onClick={() => void onToggleVpn()}
-                    className="text-[11px]"
-                  >
-                    {t('companion.quickReconnect')}
-                  </GlassPillButton>
-                )}
-              </div>
-
+          {/* <720px Inline Framing Tuner & Clickable Status Dialogue Chip (Expanded Only) */}
+          {chatMode && !isWideStage && !medallionCollapsed && (
+            <div className="flex flex-col gap-1.5 px-3.5 min-[720px]:hidden">
               {framingOpen && canRenderWebgl && (
                 <div
                   data-companion-framing-panel=""
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-black/[0.03] px-3 py-2 text-[11px] dark:bg-white/[0.04]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-3 py-1.5 text-[11px] backdrop-blur-md"
                 >
                   <div className="flex items-center gap-1">
-                    <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingZoom')}</span>
+                    <span className="text-[var(--prisme-ink-muted)]">
+                      {t('companion.framingZoom')}
+                    </span>
                     <GlassPillButton
                       size="sm"
                       aria-label={t('a11y.zoomOut')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom - 0.05 })}
-                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
+                      className="!h-9 !min-h-[36px] !w-9 !min-w-[36px] !px-0"
                     >
                       <Minus className="size-3.5" />
                     </GlassPillButton>
-                    <span className="w-10 text-center font-mono tabular-nums">{framing.zoom.toFixed(2)}×</span>
+                    <span className="w-10 text-center font-mono tabular-nums">
+                      {framing.zoom.toFixed(2)}×
+                    </span>
                     <GlassPillButton
                       size="sm"
                       aria-label={t('a11y.zoomIn')}
                       onClick={() => updateFraming({ ...framing, zoom: framing.zoom + 0.05 })}
-                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
+                      className="!h-9 !min-h-[36px] !w-9 !min-w-[36px] !px-0"
                     >
                       <Plus className="size-3.5" />
                     </GlassPillButton>
                   </div>
                   <div className="flex items-center gap-1">
-                    <span className="text-[var(--prisme-ink-muted)]">{t('companion.framingY')}</span>
+                    <span className="text-[var(--prisme-ink-muted)]">
+                      {t('companion.framingY')}
+                    </span>
                     <GlassPillButton
                       size="sm"
                       aria-label={t('a11y.shiftUp')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY - 0.02 })}
-                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
+                      className="!h-9 !min-h-[36px] !w-9 !min-w-[36px] !px-0"
                     >
                       <Minus className="size-3.5" />
                     </GlassPillButton>
                     <span className="w-10 text-center font-mono tabular-nums">
-                      {framing.offsetY >= 0 ? `+${framing.offsetY.toFixed(2)}` : framing.offsetY.toFixed(2)}
+                      {framing.offsetY >= 0
+                        ? `+${framing.offsetY.toFixed(2)}`
+                        : framing.offsetY.toFixed(2)}
                     </span>
                     <GlassPillButton
                       size="sm"
                       aria-label={t('a11y.shiftDown')}
                       onClick={() => updateFraming({ ...framing, offsetY: framing.offsetY + 0.02 })}
-                      className="!min-h-[40px] !min-w-[40px] !h-10 !w-10 !px-0"
+                      className="!h-9 !min-h-[36px] !w-9 !min-w-[36px] !px-0"
                     >
                       <Plus className="size-3.5" />
                     </GlassPillButton>
                   </div>
                   <GlassPillButton
                     size="sm"
+                    data-companion-framing-reset=""
                     icon={<RotateCcw className="size-3.5" />}
                     onClick={() => updateFraming(DEFAULT_FRAMING)}
-                    className="!min-h-[40px] !min-w-[40px] !px-3 text-[11px]"
+                    className="!min-h-[36px] !px-2.5 text-[11px]"
                   >
                     {t('companion.framingReset')}
                   </GlassPillButton>
                 </div>
               )}
 
-              {variantEntries.length > 1 && (
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--prisme-border)] pt-2">
-                  {variantEntries.map((v) => {
-                    const active = (activeVariantId ?? variantEntries[0].id) === v.id
-                    return (
-                      <GlassPillButton
-                        key={v.id}
-                        size="sm"
-                        tone={active ? 'accent' : 'default'}
-                        accentHex={accentHex}
-                        aria-pressed={active}
-                        onClick={() => handleSelectManualVariant(v.id)}
-                        className="!min-h-[36px] !px-3 text-[11px]"
-                      >
-                        {v.label}
-                      </GlassPillButton>
-                    )
-                  })}
-                </div>
-              )}
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  data-companion-dialogue-chip={dialogueKey}
+                  data-companion-bubble-btn=""
+                  onClick={handleDialogueTap}
+                  className={`crystal-capsule lg-press inline-flex min-h-[36px] max-w-full cursor-pointer items-center gap-2 rounded-full px-3.5 py-1 text-left text-[11.5px] leading-snug text-[var(--prisme-ink)] transition-[transform,box-shadow] duration-200 active:scale-[0.98] ${
+                    dialoguePulse
+                      ? 'ring-1 ring-[color-mix(in_srgb,var(--prisme-accent)_55%,transparent)]'
+                      : ''
+                  }`}
+                >
+                  <span
+                    data-glass-skip=""
+                    className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`}
+                  />
+                  <span className="line-clamp-1">{bubbleText}</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -2816,12 +3792,16 @@ export function CompanionStage({
             {/* Non-occluding empathy speech bubble + smart switch recommendation */}
             <div
               data-companion-bubble={dialogueKey}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px]"
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--prisme-border)] bg-[var(--prisme-bg-elevated)] px-3 py-2 text-[11px] transition-shadow duration-200 ${
+                dialoguePulse
+                  ? 'ring-1 ring-[color-mix(in_srgb,var(--prisme-accent)_50%,transparent)]'
+                  : ''
+              }`}
             >
               <button
                 type="button"
                 data-companion-bubble-btn=""
-                onClick={() => setBubbleCycle((n) => n + 1)}
+                onClick={handleDialogueTap}
                 className="min-w-[160px] flex-1 cursor-pointer text-left leading-snug text-[var(--prisme-ink)] transition-opacity hover:opacity-85 active:opacity-70"
               >
                 {bubbleText}
@@ -2959,86 +3939,14 @@ export function CompanionStage({
         </div>
       ) : (
         chatMode ? (
-          <div className="flex flex-col items-center min-[720px]:block min-[720px]:w-full">
-            {/* <720px Neutral Circular Optical Medallion */}
-            <div
-              data-chat-medallion="true"
-              data-medallion-collapsed={medallionCollapsed ? 'true' : undefined}
-              className={`pointer-events-auto relative flex flex-col items-center transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] min-[720px]:hidden ${
-                medallionCollapsed
-                  ? 'pointer-events-none -translate-y-2 scale-75 opacity-0'
-                  : 'opacity-100'
-              }`}
-            >
-              <button
-                type="button"
-                data-chat-medallion-trigger=""
-                aria-expanded={medallionOpen}
-                aria-label={t('companion.medallionToggle')}
-                onClick={() => setMedallionOpen((v) => !v)}
-                className="grid size-[84px] cursor-pointer place-items-center rounded-full border border-[var(--prisme-border-strong)] shadow-[0_12px_30px_-10px_rgba(0,0,0,0.28)] ring-2 ring-[color-mix(in_srgb,var(--prisme-accent)_38%,transparent)] transition-transform active:scale-[0.97]"
-                style={{
-                  background: `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${accentHex} 26%, transparent), var(--prisme-bg-elevated) 72%)`,
-                  color: accentHex,
-                }}
-              >
-                <Sparkles className="size-7" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setMedallionOpen((v) => !v)}
-                className="relative -mt-2.5 z-10 inline-flex max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] bg-[var(--prisme-bg-elevated)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] shadow-sm backdrop-blur-xl"
-              >
-                <span data-glass-skip="" className={`size-1.5 shrink-0 rounded-full ${vpnDotClass}`} />
-                <span className="truncate">{resolvedPillTitle}</span>
-              </button>
-            </div>
-
-            {medallionOpen && !medallionCollapsed && (
+          <div className="flex w-full flex-col min-[720px]:block">
+            {/* <720px Compact 52px Top Bar while rig loads or when pack lacks visual */}
+            {!isWideStage && (
               <div
-                data-chat-medallion-popover=""
-                data-blur-chrome=""
-                className="pointer-events-auto mt-2 flex w-[min(324px,calc(100vw-24px))] flex-col gap-2.5 rounded-[24px] border border-[var(--prisme-border-strong)] bg-[rgba(252,248,241,0.96)] p-3.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.65)] backdrop-blur-md dark:bg-[rgba(14,19,29,0.96)] dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] min-[720px]:hidden"
+                data-companion-compact-bar=""
+                className="mt-2 flex h-[52px] w-full items-center justify-center gap-1.5 pr-[112px] pl-[66px] min-[720px]:hidden"
               >
-                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--prisme-ink-muted)]">
-                  {activeModelLabel && (
-                    <span
-                      className="rounded-full border border-[var(--prisme-border)] px-2 py-0.5 font-mono font-semibold"
-                      style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                    >
-                      {activeModelLabel}
-                    </span>
-                  )}
-                  {activeNodeName && (
-                    <span className="inline-flex min-w-0 items-center gap-1 rounded-full border border-[var(--prisme-border)] px-2 py-0.5">
-                      <Radio className="size-3 shrink-0" style={{ color: accentHex }} />
-                      <span className="max-w-[150px] truncate font-medium text-[var(--prisme-ink)]">
-                        {activeNodeName}
-                      </span>
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] leading-relaxed text-[var(--prisme-ink-muted)]">
-                  {t('stage.neutralDesc')}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={onQuickProbe}
-                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] px-3 text-xs font-medium text-[var(--prisme-ink)]"
-                  >
-                    <Radar className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span>{t('companion.quickProbe')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenStudio}
-                    className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--prisme-border-strong)] px-3 text-xs font-medium text-[var(--prisme-ink)]"
-                  >
-                    <Sparkles className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span>{t('stage.openStudio')}</span>
-                  </button>
-                </div>
+                {mobileAvatarControl}
               </div>
             )}
 

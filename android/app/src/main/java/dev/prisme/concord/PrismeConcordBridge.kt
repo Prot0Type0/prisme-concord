@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -14,6 +15,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.util.LruCache
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +69,7 @@ class PrismeConcordBridge(
     private val cachedVpnSettingsJson = AtomicReference<String?>(null)
     private val cachedProfilesJson = AtomicReference<String?>(null)
     private val cachedBypassPackagesJson = AtomicReference<String?>(null)
+    private val appLabelCache = LruCache<String, String>(128)
 
     @Volatile
     private var destroyed = false
@@ -76,6 +79,9 @@ class PrismeConcordBridge(
 
     @Volatile
     var safeBottomDp: Int = 0
+
+    @Volatile
+    var safeImeBottomDp: Int = 0
 
     /**
      * Epoch-guarded coordinator for page-reload safe IPC reconnect notifications and pending
@@ -383,13 +389,14 @@ class PrismeConcordBridge(
     }
 
     fun pushCurrentStateAndInsets() {
-        pushInsetsToJs(safeTopDp, safeBottomDp)
+        pushInsetsToJs(safeTopDp, safeBottomDp, safeImeBottomDp)
         onVpnStateFromVpn(ipcClient.cachedVpnState.get())
     }
 
-    fun pushInsetsToJs(topDp: Int, bottomDp: Int) {
+    fun pushInsetsToJs(topDp: Int, bottomDp: Int, imeBottomDp: Int = safeImeBottomDp) {
         safeTopDp = topDp
         safeBottomDp = bottomDp
+        safeImeBottomDp = imeBottomDp
         val js = """
             (function(){
               var r = document.documentElement;
@@ -402,6 +409,27 @@ class PrismeConcordBridge(
                 if (r.style.getPropertyValue('--safe-bottom') !== botVal) {
                   r.style.setProperty('--safe-bottom', botVal);
                 }
+              }
+              var b = document.body;
+              var imeChanged = false;
+              if (b && b.style) {
+                var imeVal = '${imeBottomDp}px';
+                if (b.style.getPropertyValue('--ime-bottom') !== imeVal) {
+                  b.style.setProperty('--ime-bottom', imeVal);
+                  imeChanged = true;
+                }
+              }
+              if (imeChanged) {
+                var notifyGlass = function() {
+                  var hosts = document.querySelectorAll('[data-companion-chat-page] [data-glass-host]');
+                  for (var i = 0; i < hosts.length; i++) {
+                    hosts[i].dispatchEvent(new Event('glass-measure'));
+                  }
+                };
+                if (typeof requestAnimationFrame === 'function') {
+                  requestAnimationFrame(notifyGlass);
+                }
+                window.setTimeout(notifyGlass, 180);
               }
               if (typeof window.__prismeInsets === 'function') {
                 window.__prismeInsets($topDp, $bottomDp);
@@ -418,8 +446,13 @@ class PrismeConcordBridge(
         evaluateJsSafe(js)
     }
 
+    fun clearAppLabelCache() {
+        appLabelCache.evictAll()
+    }
+
     fun destroy() {
         destroyed = true
+        appLabelCache.evictAll()
         bridgeScope.cancel()
     }
 
@@ -781,6 +814,56 @@ class PrismeConcordBridge(
                     JSONObject().put("error", t.message ?: "Failed to list installed apps"),
                 )
             }
+        }
+    }
+
+    @JavascriptInterface
+    fun resolveAppLabels(packagesJson: String): String {
+        if (destroyed || packagesJson.isBlank()) {
+            return JSONObject().put("labels", JSONObject()).toString()
+        }
+        return try {
+            val arr = JSONArray(packagesJson)
+            val unique = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                if (unique.size >= MAX_APP_LABEL_LOOKUP) break
+                if (arr.isNull(i)) continue
+                val pkg = arr.optString(i, "").trim()
+                if (
+                    pkg.isNotEmpty() &&
+                    pkg.length <= MAX_PACKAGE_NAME_LEN &&
+                    SAFE_PACKAGE_REGEX.matches(pkg)
+                ) {
+                    unique.add(pkg)
+                }
+            }
+            val labels = JSONObject()
+            if (unique.isNotEmpty()) {
+                val pm = context.packageManager
+                for (pkg in unique) {
+                    val cached = appLabelCache.get(pkg)
+                    val label = if (cached != null) {
+                        cached
+                    } else {
+                        val resolved = try {
+                            val info = pm.getApplicationInfo(pkg, 0)
+                            pm.getApplicationLabel(info).toString().trim()
+                        } catch (_: PackageManager.NameNotFoundException) {
+                            ""
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        appLabelCache.put(pkg, resolved)
+                        resolved
+                    }
+                    if (label.isNotEmpty()) {
+                        labels.put(pkg, label)
+                    }
+                }
+            }
+            JSONObject().put("labels", labels).toString()
+        } catch (_: Throwable) {
+            JSONObject().put("labels", JSONObject()).toString()
         }
     }
 
@@ -1384,6 +1467,9 @@ class PrismeConcordBridge(
         private const val MAX_PREFS_EXPORT_CHARS = 2 * 1024 * 1024
         private const val MAX_CLIPBOARD_BYTES = 16 * 1024
         private const val CLIPBOARD_READ_TIMEOUT_MS = 500L
+        private const val MAX_APP_LABEL_LOOKUP = 64
+        private const val MAX_PACKAGE_NAME_LEN = 255
+        private val SAFE_PACKAGE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 
         internal fun truncateUtf8(text: String, maxBytes: Int): String {
             if (text.isEmpty() || maxBytes <= 0) return ""

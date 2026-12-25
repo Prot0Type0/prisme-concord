@@ -223,6 +223,31 @@ const VALID_NAV_TABS: ReadonlySet<string> = new Set<NavTab>([
   'settings',
 ])
 
+const SAFE_PACKAGE_NAME_RE = /^[a-zA-Z0-9._-]+$/
+
+const DEMO_APP_LABELS: Readonly<Record<string, string>> = {
+  'org.mozilla.firefox': 'Firefox',
+  'com.android.chrome': 'Chrome',
+  'com.termux': 'Termux',
+  'com.github.android': 'GitHub',
+  'com.google.android.youtube': 'YouTube',
+  'com.spotify.music': 'Spotify',
+  'org.telegram.messenger': 'Telegram',
+  'com.whatsapp': 'WhatsApp',
+  'com.Slack': 'Slack',
+  'com.slack': 'Slack',
+  'com.android.vending': 'Play Store',
+  'com.android.settings': 'Settings',
+  'com.google.android.gms': 'Google Play Services',
+  'com.discord': 'Discord',
+  'com.openai.chatgpt': 'ChatGPT',
+  'tv.danmaku.bili': 'Bilibili',
+  'com.netflix.mediaclient': 'Netflix',
+  'com.anthropic.claude': 'Claude',
+  'com.google.android.apps.bard': 'Gemini',
+  'com.zhiliaoapp.musically': 'TikTok',
+}
+
 function isNonStandardIpv4Literal(host: string): boolean {
   if (!host || host.includes(':')) return false
   const parts = host.split('.')
@@ -1862,7 +1887,7 @@ export class ConcordRpcClient {
       try {
         const parsed = JSON.parse(bridge.getAppMeta()) as Partial<AppMetaInfo>
         return {
-          versionName: parsed.versionName || '0.6.1',
+          versionName: parsed.versionName || '0.7.0',
           versionCode: typeof parsed.versionCode === 'number' ? parsed.versionCode : 19,
           githubRepo: parsed.githubRepo || '',
           githubUrl: parsed.githubUrl || '',
@@ -1874,7 +1899,7 @@ export class ConcordRpcClient {
       }
     }
     return {
-      versionName: '0.6.1',
+      versionName: '0.7.0',
       versionCode: 19,
       githubRepo: 'Prot0Type0/prisme-concord',
       githubUrl: 'https://github.com/Prot0Type0/prisme-concord',
@@ -2710,11 +2735,17 @@ export class ConcordRpcClient {
   async pickProfileFile(): Promise<ProfileRecord | null> {
     const bridge = window.PrismeConcordBridge
     if (bridge?.pickProfileFile) {
-      const res = await this.callBridgeAsync<{ profile?: ProfileRecord } | null>((reqId) => {
-        bridge.pickProfileFile!(reqId)
-      }, 120_000)
-      if (res?.profile) this.lastProfiles = null
-      return res?.profile ?? null
+      try {
+        const res = await this.callBridgeAsync<{ profile?: ProfileRecord; cancelled?: boolean } | null>((reqId) => {
+          bridge.pickProfileFile!(reqId)
+        }, 120_000)
+        if (res?.cancelled || !res?.profile) return null
+        this.lastProfiles = null
+        return res.profile
+      } catch (err) {
+        if (err instanceof Error && /cancel/i.test(err.message)) return null
+        throw err
+      }
     }
     return null
   }
@@ -2779,6 +2810,55 @@ export class ConcordRpcClient {
       return Array.isArray(res) ? res : (res.apps ?? [])
     }
     return this.demo.listInstalledApps()
+  }
+
+  resolveAppLabels(packages: string[]): Promise<Record<string, string>> {
+    if (!Array.isArray(packages) || packages.length === 0) {
+      return Promise.resolve({})
+    }
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const raw of packages) {
+      if (typeof raw !== 'string') continue
+      const pkg = raw.trim()
+      if (!pkg || pkg.length > 255 || !SAFE_PACKAGE_NAME_RE.test(pkg) || seen.has(pkg)) continue
+      seen.add(pkg)
+      unique.push(pkg)
+      if (unique.length >= 64) break
+    }
+    if (unique.length === 0) {
+      return Promise.resolve({})
+    }
+    const bridge = typeof window !== 'undefined' ? window.PrismeConcordBridge : undefined
+    if (bridge?.resolveAppLabels) {
+      try {
+        const parsed = JSON.parse(bridge.resolveAppLabels(JSON.stringify(unique.slice(0, 64)))) as {
+          labels?: Record<string, unknown>
+        }
+        const out: Record<string, string> = {}
+        if (parsed?.labels && typeof parsed.labels === 'object') {
+          for (const [k, v] of Object.entries(parsed.labels)) {
+            if (typeof v === 'string' && v.trim()) {
+              out[k] = v.trim()
+            }
+          }
+        }
+        return Promise.resolve(out)
+      } catch {
+        return Promise.resolve({})
+      }
+    }
+    if (this.isNative) {
+      return Promise.resolve({})
+    }
+    const out: Record<string, string> = {}
+    for (const pkg of unique) {
+      const label = DEMO_APP_LABELS[pkg]
+      if (label) {
+        out[pkg] = label
+      }
+    }
+    return Promise.resolve(out)
   }
 
   getBypassPackages(): string[] {
@@ -2852,11 +2932,16 @@ export class ConcordRpcClient {
   async pickNativePackZip(): Promise<InstalledPack | null> {
     const bridge = window.PrismeConcordBridge
     if (!bridge?.pickPackZip) return null
-    const res = await this.callBridgeAsync<{ pack?: Omit<InstalledPack, 'source'> }>((reqId) => {
-      bridge.pickPackZip!(reqId)
-    }, 120_000)
-    if (!res?.pack) return null
-    return { ...res.pack, source: 'native' }
+    try {
+      const res = await this.callBridgeAsync<{ pack?: Omit<InstalledPack, 'source'>; cancelled?: boolean }>((reqId) => {
+        bridge.pickPackZip!(reqId)
+      }, 120_000)
+      if (res?.cancelled || !res?.pack) return null
+      return { ...res.pack, source: 'native' }
+    } catch (err) {
+      if (err instanceof Error && /cancel/i.test(err.message)) return null
+      throw err
+    }
   }
 
   setNativeActivePack(packId: string): { ok: boolean; error?: string } {

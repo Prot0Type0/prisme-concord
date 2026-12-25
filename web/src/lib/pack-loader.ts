@@ -126,6 +126,8 @@ export function sanitizeDialogues(
     'disconnected',
     'probePass',
     'headPat',
+    'cheekTouch',
+    'armTap',
     'poke',
     'night',
   ]
@@ -169,6 +171,25 @@ function sanitizeInteraction(
     const lo = Math.max(0, Math.min(1, raw.headZoneV[0]))
     const hi = Math.max(lo + 0.05, Math.min(1, raw.headZoneV[1]))
     out.headZoneV = [lo, hi]
+  }
+  if (
+    Array.isArray(raw.faceZoneV) &&
+    raw.faceZoneV.length === 2 &&
+    Number.isFinite(raw.faceZoneV[0]) &&
+    Number.isFinite(raw.faceZoneV[1]) &&
+    raw.faceZoneV[0] >= 0 &&
+    raw.faceZoneV[1] <= 1 &&
+    raw.faceZoneV[0] < raw.faceZoneV[1]
+  ) {
+    out.faceZoneV = [raw.faceZoneV[0], raw.faceZoneV[1]]
+  }
+  if (
+    typeof raw.armZoneU === 'number' &&
+    Number.isFinite(raw.armZoneU) &&
+    raw.armZoneU > 0 &&
+    raw.armZoneU <= 0.5
+  ) {
+    out.armZoneU = raw.armZoneU
   }
   if (typeof raw.gyroScale === 'number' && Number.isFinite(raw.gyroScale)) {
     out.gyroScale = Math.max(0, Math.min(2.5, raw.gyroScale))
@@ -484,6 +505,10 @@ export function parsePackZipBytes(
     throw err
   }
 
+  if (manifest.companion?.interaction) {
+    manifest.companion.interaction = sanitizeInteraction(manifest.companion.interaction)
+  }
+
   return {
     id: manifest.id,
     name: manifest.name,
@@ -524,6 +549,25 @@ export function revokePackAssets(pack: InstalledPack): void {
   }
 }
 
+const DEFAULT_PRESET_BASE_URL = './presets/prisme-hime'
+
+function sanitizePresetBaseUrl(rawBase?: string | null): string | null {
+  const candidate = (rawBase || DEFAULT_PRESET_BASE_URL).trim().replace(/\/+$/, '')
+  if (!candidate || candidate.includes('\\') || candidate.includes('\0') || candidate.includes(':')) {
+    return null
+  }
+  if (candidate.startsWith('//')) return null
+  if (candidate.startsWith('./')) {
+    const inner = sanitizeZipRelativePath(candidate.slice(2))
+    return inner ? `./${inner}` : null
+  }
+  if (candidate.startsWith('/')) {
+    const inner = sanitizeZipRelativePath(candidate.slice(1))
+    return inner ? `/${inner}` : null
+  }
+  return sanitizeZipRelativePath(candidate)
+}
+
 export function resolvePackAssetUrl(pack: InstalledPack | null, relPath?: string | null): string | null {
   if (!pack || !relPath) return null
   const trimmed = relPath.trim()
@@ -534,8 +578,20 @@ export function resolvePackAssetUrl(pack: InstalledPack | null, relPath?: string
     }
     return null
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.includes(':')) {
     return null
+  }
+  if (pack.source === 'preset') {
+    if (trimmed.includes('\\') || trimmed.includes('\0')) return null
+    const base = sanitizePresetBaseUrl(pack.baseUrl)
+    if (!base) return null
+    if (trimmed.startsWith(`${base}/`)) {
+      const suffix = sanitizeZipRelativePath(trimmed.slice(base.length + 1).replace(/^(\.\/)+/, ''))
+      return suffix ? `${base}/${suffix}` : null
+    }
+    const normalizedRel = trimmed.replace(/^(\.\/)+/, '')
+    const safe = sanitizeZipRelativePath(normalizedRel)
+    return safe ? `${base}/${safe}` : null
   }
   const base = (pack.baseUrl || `/packs/${encodeURIComponent(pack.id)}/`).replace(/\/+$/, '')
   if (trimmed.startsWith('/packs/')) {
@@ -583,7 +639,9 @@ export function selectWallpaperForViewport(
 }
 
 export async function loadNativePackLive2dRig(pack: InstalledPack): Promise<Live2dRigManifest | null> {
-  if (pack.source === 'browser') return pack.live2dRig ?? null
+  if (pack.source !== 'native' && pack.source !== 'preset') {
+    return pack.live2dRig ?? null
+  }
   const manifestPath = pack.manifest.companion?.live2dManifest
   if (!manifestPath) return null
   const manifestUrl = resolvePackAssetUrl(pack, manifestPath)
@@ -592,7 +650,11 @@ export async function loadNativePackLive2dRig(pack: InstalledPack): Promise<Live
     const res = await fetch(manifestUrl)
     if (!res.ok) return null
     const rigRaw = (await res.json()) as Live2dRigManifest
-    const rigDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
+    const cleanManifestPath =
+      sanitizeZipRelativePath(manifestPath.trim().replace(/^(\.\/)+/, '')) ?? manifestPath
+    const rigDir = cleanManifestPath.includes('/')
+      ? cleanManifestPath.slice(0, cleanManifestPath.lastIndexOf('/'))
+      : ''
     return resolveRigWithResolver(rigRaw, rigDir, (rel) => resolvePackAssetUrl(pack, rel))
   } catch {
     return null

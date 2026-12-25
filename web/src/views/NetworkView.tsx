@@ -1,12 +1,15 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   AlertCircle,
+  AppWindow,
   ArrowDownUp,
   ArrowLeft,
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   Download,
+  Eraser,
   FileCode2,
   Globe,
   KeyRound,
@@ -35,15 +38,17 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import { GlassSelect } from '@/components/liquid-glass/glass-select'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { TailscalePanel } from '@/components/TailscalePanel'
 import { concordRpc } from '@/lib/concord-rpc'
-import { formatBytes } from '@/lib/format'
+import { formatBytes, formatDuration } from '@/lib/format'
 import { GLASS_TAB_HIGHLIGHT, MODAL_OPTICS } from '@/lib/glass-optics'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import type { LocalLabSubTab } from '@/lib/local-companion'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import type {
   ComposeOp,
@@ -51,8 +56,10 @@ import type {
   ComposeReport,
   ConnectionInfo,
   CoreStats,
+  DnsQueryAnswer,
   DnsQueryResult,
   DnsWatchEntry,
+  FindProcessMode,
   LogEntry,
   LogLevel,
   MitmCertificateInfo,
@@ -66,7 +73,7 @@ import type {
   VpnState,
 } from '@/lib/types'
 
-type LabSubTab = 'connections' | 'rules' | 'logs' | 'modules' | 'compose' | 'tailscale'
+type LabSubTab = LocalLabSubTab
 
 interface NetworkViewProps {
   isActive?: boolean
@@ -107,10 +114,34 @@ interface NetworkViewProps {
 }
 
 type ConnSortMode = 'newest' | 'traffic'
+type FlowsViewMode = 'list' | 'processes'
+type DnsFilterMode = 'all' | 'cached' | 'upstream' | 'error'
+
+interface DnsQuerySnapshot {
+  domain: string
+  qtype: string
+  result: DnsQueryResult
+  elapsedMs: number
+  cached?: boolean
+}
+
+interface ProcessGroupSummary {
+  key: string
+  pkg: string | null
+  rawProcess: string | null
+  uid: number | null
+  label: string
+  count: number
+  totalDownload: number
+  totalUpload: number
+  ids: number[]
+  primaryChain: string
+}
 
 const LAB_SUBTAB_STORAGE_KEY = 'prisme-lab-subtab-v1'
 const VALID_LAB_SUBTABS: ReadonlySet<string> = new Set<LabSubTab>([
   'connections',
+  'dns',
   'rules',
   'logs',
   'modules',
@@ -118,8 +149,180 @@ const VALID_LAB_SUBTABS: ReadonlySet<string> = new Set<LabSubTab>([
   'tailscale',
 ])
 const RULES_PAGE_SIZE = 60
+const DNS_MAX_EVENTS = 100
+const APP_LABEL_BATCH_LIMIT = 64
+const SAFE_PACKAGE_NAME_RE = /^[a-zA-Z0-9._-]+$/
+const IPV4_LITERAL_RE = /^\d+(?:\.\d+)+$/
 const EMPTY_CONNECTIONS: ConnectionInfo[] = []
 const EMPTY_RULES: RuleEntry[] = []
+
+const DNS_QTYPES: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'A', label: 'A (IPv4)' },
+  { value: 'AAAA', label: 'AAAA (IPv6)' },
+  { value: 'CNAME', label: 'CNAME' },
+  { value: 'HTTPS', label: 'HTTPS' },
+  { value: 'TXT', label: 'TXT' },
+  { value: 'MX', label: 'MX' },
+]
+
+const DNS_RCODE_NAMES: Readonly<Record<number, string>> = {
+  0: 'NOERROR',
+  1: 'FORMERR',
+  2: 'SERVFAIL',
+  3: 'NXDOMAIN',
+  4: 'NOTIMP',
+  5: 'REFUSED',
+}
+
+const DNS_RTYPE_NAMES: Readonly<Record<number, string>> = {
+  1: 'A',
+  2: 'NS',
+  5: 'CNAME',
+  6: 'SOA',
+  12: 'PTR',
+  15: 'MX',
+  16: 'TXT',
+  28: 'AAAA',
+  33: 'SRV',
+  64: 'SVCB',
+  65: 'HTTPS',
+}
+
+function isAndroidPackageName(raw?: string | null): raw is string {
+  if (!raw) return false
+  const pkg = raw.trim()
+  if (!pkg || pkg.length > 255 || !pkg.includes('.')) return false
+  if (IPV4_LITERAL_RE.test(pkg) || !/[a-zA-Z]/.test(pkg)) return false
+  return SAFE_PACKAGE_NAME_RE.test(pkg)
+}
+
+function formatDnsRcode(rcode: number | string | undefined): string {
+  if (typeof rcode === 'number') {
+    return DNS_RCODE_NAMES[rcode] ?? `RCODE ${rcode}`
+  }
+  const clean = rcode?.trim()
+  if (!clean) return 'NOERROR'
+  if (/^\d+$/.test(clean)) {
+    const n = Number(clean)
+    return DNS_RCODE_NAMES[n] ?? `RCODE ${n}`
+  }
+  return clean.toUpperCase()
+}
+
+function formatDnsRtype(rtype: number): string {
+  return DNS_RTYPE_NAMES[rtype] ?? `TYPE${rtype}`
+}
+
+function isDnsEntryError(entry: DnsWatchEntry): boolean {
+  if (entry.error && entry.error.trim().length > 0) return true
+  const code = entry.rcode?.trim().toUpperCase()
+  return Boolean(code && code !== 'NOERROR' && code !== '0')
+}
+
+function isDomainLikeAnswer(value: string): boolean {
+  const clean = value.trim().replace(/\.$/, '')
+  if (!clean || clean.includes(' ') || clean.includes(':')) return false
+  if (IPV4_LITERAL_RE.test(clean)) return false
+  return clean.includes('.') && /[a-zA-Z]/.test(clean)
+}
+
+function formatConnDuration(startMs: number, nowMs: number): string {
+  if (!Number.isFinite(startMs) || startMs <= 0) return '—'
+  const start = startMs < 1e11 ? startMs * 1000 : startMs
+  return formatDuration(Math.max(0, (nowMs - start) / 1000))
+}
+
+function AppIcon({
+  pkg,
+  size = 28,
+  className = '',
+}: {
+  pkg: string | null | undefined
+  size?: number
+  className?: string
+}) {
+  const [failedPkg, setFailedPkg] = useState<string | null>(null)
+  const validPkg = isAndroidPackageName(pkg) ? pkg.trim() : null
+  const iconGlyphClass = size >= 32 ? 'size-4.5' : 'size-3.5'
+
+  if (!concordRpc.isNative || !validPkg || failedPkg === validPkg) {
+    return (
+      <span
+        aria-hidden="true"
+        style={{ width: size, height: size }}
+        className={`grid shrink-0 place-items-center rounded-lg border border-[var(--prisme-border)] bg-black/[0.04] text-[var(--prisme-ink-muted)] dark:bg-white/[0.07] ${className}`}
+      >
+        <AppWindow className={iconGlyphClass} />
+      </span>
+    )
+  }
+
+  return (
+    <img
+      src={`/app-icon/${encodeURIComponent(validPkg)}`}
+      width={size}
+      height={size}
+      loading="lazy"
+      decoding="async"
+      alt=""
+      onError={() => setFailedPkg(validPkg)}
+      className={`shrink-0 rounded-lg object-cover ${className}`}
+    />
+  )
+}
+
+function DnsRecordSection({
+  title,
+  records,
+  onSelectDomain,
+}: {
+  title: string
+  records: DnsQueryAnswer[]
+  onSelectDomain: (domain: string) => void
+}) {
+  if (records.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-[var(--prisme-border)] pt-2">
+      <div className="flex items-center justify-between text-[10px] font-semibold tracking-wide text-[var(--prisme-ink-muted)] uppercase">
+        <span>{title}</span>
+        <span className="font-mono tabular-nums">{records.length}</span>
+      </div>
+      {records.map((rec, idx) => {
+        const cleanData = rec.data.trim().replace(/\.$/, '')
+        const clickable = isDomainLikeAnswer(rec.data)
+        return (
+          <div
+            key={`${rec.name}-${rec.rtype}-${rec.data}-${idx}`}
+            className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 font-mono text-[11px]"
+          >
+            <span className="min-w-0 truncate text-[var(--prisme-ink-muted)]">
+              <span className="mr-1.5 rounded bg-black/[0.06] px-1 py-0.5 text-[10px] font-semibold text-[var(--prisme-ink)] dark:bg-white/[0.1]">
+                {formatDnsRtype(rec.rtype)}
+              </span>
+              {rec.name}
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5">
+              {clickable ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectDomain(cleanData)}
+                  className="max-w-[200px] cursor-pointer truncate font-semibold text-[var(--prisme-accent-ink)] hover:underline"
+                >
+                  {rec.data}
+                </button>
+              ) : (
+                <strong className="max-w-[200px] truncate">{rec.data}</strong>
+              )}
+              <span className="shrink-0 text-[10px] tabular-nums text-[var(--prisme-ink-subtle)]">
+                TTL {rec.ttl}s
+              </span>
+            </span>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
 
 function loadInitialLabSubTab(): LabSubTab {
   try {
@@ -208,6 +411,16 @@ const COMPOSE_OPS: ComposeOp[] = ['replace', 'merge', 'delete', 'fill', 'prepend
 /** Strips internal RPC identifiers such as "(mitm.readModule)" from user-facing titles. */
 function stripRpcSuffix(label: string): string {
   return label.replace(/\s*[(（][a-z]+\.[A-Za-z]+[)）]\s*$/, '').trim()
+}
+
+/** Strips trailing "& DNS" suffix from the combined logs label now that DNS has its own tab. */
+function stripLogsDnsSuffix(label: string): string {
+  return label.replace(/\s*(?:[&＆・]\s*|与\s*)DNS\s*$/i, '').trim()
+}
+
+/** Strips leading "Concord config.compose · " debug prefix from the compose subtitle. */
+function stripComposeRpcPrefix(label: string): string {
+  return label.replace(/^Concord\s+config\.compose\s*[·・]\s*/i, '').trim()
 }
 
 /** Splits "1. foo  2. bar  3. baz" into ["foo", "bar", "baz"] for an ordered list. */
@@ -347,10 +560,31 @@ export const NetworkView = memo(function NetworkView({
   // Connections state
   const [liveConnections, setLiveConnections] = useState<ConnectionInfo[] | null>(null)
   const [flowsPaused, setFlowsPaused] = useState(false)
+  const [flowsViewMode, setFlowsViewMode] = useState<FlowsViewMode>('list')
   const [connSort, setConnSort] = useState<ConnSortMode>('newest')
   const [selectedConnection, setSelectedConnection] = useState<ConnectionInfo | null>(null)
   const [connQuery, setConnQuery] = useState('')
   const [connProto, setConnProto] = useState<string>('all')
+  const [appLabels, setAppLabels] = useState<Record<string, string>>({})
+  const [findProcessMode, setFindProcessMode] = useState<FindProcessMode | null>(null)
+  const [enablingFindProcess, setEnablingFindProcess] = useState(false)
+  const [closingGroupKey, setClosingGroupKey] = useState<string | null>(null)
+  const [copiedPkg, setCopiedPkg] = useState(false)
+  const [detailNowMs, setDetailNowMs] = useState<number>(() => Date.now())
+  const requestedPkgsRef = useRef<Set<string>>(new Set())
+  const copiedPkgTimerRef = useRef<number | null>(null)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      if (copiedPkgTimerRef.current !== null) {
+        window.clearTimeout(copiedPkgTimerRef.current)
+        copiedPkgTimerRef.current = null
+      }
+    }
+  }, [])
 
   // Lazy paginated rules state (releases V8 heap when leaving tab or switching sub-tab)
   const [lazyRules, setLazyRules] = useState<RuleEntry[] | null>(null)
@@ -403,6 +637,81 @@ export const NetworkView = memo(function NetworkView({
     if (!selectedConnection) return null
     return connections.find((c) => c.id === selectedConnection.id) ?? selectedConnection
   }, [selectedConnection, connections])
+
+  // Inspect `findProcessMode` on entering Connections (and when settings/VPN state changes)
+  // so users can enable persistent process attribution in 1 tap.
+  useEffect(() => {
+    if (controlsSuspended || subTab !== 'connections') return
+    let cancelled = false
+    void concordRpc
+      .getGeneralState()
+      .then((gen) => {
+        if (!cancelled && isMountedRef.current) {
+          setFindProcessMode(gen.findProcessMode)
+        }
+      })
+      .catch(() => {
+        if (!cancelled && isMountedRef.current) {
+          setFindProcessMode(vpnSettings.findProcessMode)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [controlsSuspended, subTab, vpnSettings.findProcessMode, vpnState])
+
+  // Batch-resolve unseen Android package labels for live connections (capped at 64 per call).
+  useEffect(() => {
+    if (controlsSuspended || subTab !== 'connections' || connections.length === 0) return
+    const unseen: string[] = []
+    for (const conn of connections) {
+      if (!isAndroidPackageName(conn.process)) continue
+      const pkg = conn.process.trim()
+      if (requestedPkgsRef.current.has(pkg)) continue
+      requestedPkgsRef.current.add(pkg)
+      unseen.push(pkg)
+      if (unseen.length >= APP_LABEL_BATCH_LIMIT) break
+    }
+    if (unseen.length === 0) return
+    void concordRpc
+      .resolveAppLabels(unseen)
+      .then((resolved) => {
+        if (!isMountedRef.current) return
+        const entries = Object.entries(resolved).filter(
+          ([, label]) => typeof label === 'string' && label.trim().length > 0
+        )
+        if (entries.length === 0) return
+        setAppLabels((prev) => {
+          let changed = false
+          const next = { ...prev }
+          for (const [pkg, label] of entries) {
+            if (next[pkg] !== label) {
+              next[pkg] = label
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      })
+      .catch(() => {})
+  }, [controlsSuspended, subTab, connections])
+
+  // Tick connection duration only while the flow detail dialog is open and visible.
+  useEffect(() => {
+    if (controlsSuspended || !detailConnection) {
+      setCopiedPkg(false)
+      if (copiedPkgTimerRef.current !== null) {
+        window.clearTimeout(copiedPkgTimerRef.current)
+        copiedPkgTimerRef.current = null
+      }
+      return
+    }
+    setDetailNowMs(Date.now())
+    const timer = window.setInterval(() => {
+      setDetailNowMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [controlsSuspended, detailConnection?.id])
 
   const propRulesOrNull = rulesProp.length > 0 ? rulesProp : null
 
@@ -474,14 +783,24 @@ export const NetworkView = memo(function NetworkView({
   const [newValue, setNewValue] = useState('"fake-ip"')
   const [patchError, setPatchError] = useState<string | null>(null)
 
-  // Logs & DNS state
+  // Logs state (isolated from DNS)
   const [logLevel, setLogLevel] = useState<LogLevel>('info')
   const [logsPaused, setLogsPaused] = useState(false)
   const [logs, setLogs] = useState<LogEntry[]>([])
+
+  // Dedicated DNS Inspector state
   const [dnsEntries, setDnsEntries] = useState<DnsWatchEntry[]>([])
+  const [dnsPaused, setDnsPaused] = useState(false)
+  const [dnsQuery, setDnsQuery] = useState('')
+  const [dnsFilter, setDnsFilter] = useState<DnsFilterMode>('all')
   const [dnsDomain, setDnsDomain] = useState('example.com')
   const [dnsQtype, setDnsQtype] = useState('A')
-  const [dnsResult, setDnsResult] = useState<DnsQueryResult | null>(null)
+  const [dnsResult, setDnsResult] = useState<DnsQuerySnapshot | null>(null)
+  const [dnsQueryLoading, setDnsQueryLoading] = useState(false)
+  const [dnsMaintBusy, setDnsMaintBusy] = useState<'cache' | 'fakeip' | null>(null)
+  const dnsQuerySeqRef = useRef(0)
+  const onRefreshStatsRef = useRef(onRefreshStats)
+  onRefreshStatsRef.current = onRefreshStats
 
   const captureSeqRef = useRef(0)
   const [captureRefreshSeq, setCaptureRefreshSeq] = useState(0)
@@ -524,18 +843,68 @@ export const NetworkView = memo(function NetworkView({
     }
   }, [controlsSuspended, subTab, captureFilter, captureRefreshSeq])
 
-  // Subscribe to log.watch & dns.watch ONLY while visible and Logs & DNS tab is active (saves :vpn RAM!)
+  // Clear buffered DNS events and stale query state whenever leaving the DNS sub-tab or backgrounding.
+  useEffect(() => {
+    if (controlsSuspended || subTab !== 'dns') {
+      setDnsEntries([])
+      setDnsPaused(false)
+      setDnsResult(null)
+      dnsQuerySeqRef.current += 1
+      setDnsQueryLoading(false)
+      return
+    }
+    onRefreshStatsRef.current()
+  }, [controlsSuspended, subTab])
+
+  // Subscribe to DNS watch ONLY while visible on the DNS sub-tab and unpaused.
+  // Supports both sync and Promise-returning unsubscribe functions safely.
+  useEffect(() => {
+    if (controlsSuspended || subTab !== 'dns' || dnsPaused) return
+    let disposed = false
+    let unwatchFn: (() => void) | null = null
+
+    const handleBatch = (batch: DnsWatchEntry[]) => {
+      if (disposed || batch.length === 0) return
+      setDnsEntries((prev) => [...[...batch].reverse(), ...prev].slice(0, DNS_MAX_EVENTS))
+    }
+
+    const maybeUnsub: unknown = concordRpc.subscribeDns(handleBatch)
+    if (typeof maybeUnsub === 'function') {
+      unwatchFn = maybeUnsub as () => void
+    } else if (
+      maybeUnsub &&
+      typeof (maybeUnsub as PromiseLike<unknown>).then === 'function'
+    ) {
+      void (maybeUnsub as Promise<unknown>).then(
+        (resolved) => {
+          if (typeof resolved === 'function') {
+            if (disposed) {
+              ;(resolved as () => void)()
+            } else {
+              unwatchFn = resolved as () => void
+            }
+          }
+        },
+        () => {}
+      )
+    }
+
+    return () => {
+      disposed = true
+      const fn = unwatchFn
+      unwatchFn = null
+      fn?.()
+    }
+  }, [controlsSuspended, subTab, dnsPaused])
+
+  // Subscribe to log.watch ONLY while visible and Logs sub-tab is active.
   useEffect(() => {
     if (controlsSuspended || subTab !== 'logs' || logsPaused) return
     const unsubLogs = concordRpc.subscribeLogs(logLevel, (batch) => {
       setLogs((prev) => [...[...batch].reverse(), ...prev].slice(0, 120))
     })
-    const unsubDns = concordRpc.subscribeDns((batch) => {
-      setDnsEntries((prev) => [...[...batch].reverse(), ...prev].slice(0, 60))
-    })
     return () => {
       unsubLogs()
-      unsubDns()
     }
   }, [controlsSuspended, subTab, logLevel, logsPaused])
 
@@ -544,10 +913,17 @@ export const NetworkView = memo(function NetworkView({
     const filtered = connections.filter((c) => {
       if (connProto !== 'all' && c.network !== connProto) return false
       if (!q) return true
+      const pkg = isAndroidPackageName(c.process) ? c.process.trim() : null
+      const resolvedLabel = pkg ? appLabels[pkg] : undefined
+      const uidMatch = q.startsWith('uid:')
+        ? c.uid != null && `uid:${c.uid}` === q
+        : c.uid != null && String(c.uid) === q
       return (
         (c.host?.toLowerCase().includes(q) ?? false) ||
         (c.sniffHost?.toLowerCase().includes(q) ?? false) ||
         (c.process?.toLowerCase().includes(q) ?? false) ||
+        (resolvedLabel?.toLowerCase().includes(q) ?? false) ||
+        uidMatch ||
         c.chains.some((ch) => ch.toLowerCase().includes(q)) ||
         c.rule.toLowerCase().includes(q)
       )
@@ -556,7 +932,110 @@ export const NetworkView = memo(function NetworkView({
       return [...filtered].sort((a, b) => b.upload + b.download - (a.upload + a.download))
     }
     return [...filtered].sort((a, b) => b.start - a.start)
-  }, [connections, connQuery, connProto, connSort])
+  }, [connections, connQuery, connProto, connSort, appLabels])
+
+  const processGroups = useMemo<ProcessGroupSummary[]>(() => {
+    const map = new Map<
+      string,
+      {
+        key: string
+        pkg: string | null
+        rawProcess: string | null
+        uid: number | null
+        label: string
+        count: number
+        totalDownload: number
+        totalUpload: number
+        ids: number[]
+        chainCounts: Map<string, number>
+      }
+    >()
+
+    for (const c of filteredConnections) {
+      const rawProcess = c.process?.trim() || null
+      const key = rawProcess || (c.uid != null ? `uid:${c.uid}` : 'system')
+      const pkg = isAndroidPackageName(rawProcess) ? rawProcess : null
+      let group = map.get(key)
+      if (!group) {
+        const label =
+          (pkg && appLabels[pkg]) ||
+          rawProcess ||
+          (c.uid != null ? `UID ${c.uid}` : 'System')
+        group = {
+          key,
+          pkg,
+          rawProcess,
+          uid: c.uid ?? null,
+          label,
+          count: 0,
+          totalDownload: 0,
+          totalUpload: 0,
+          ids: [],
+          chainCounts: new Map(),
+        }
+        map.set(key, group)
+      } else if (group.uid == null && c.uid != null) {
+        group.uid = c.uid
+      }
+      group.count += 1
+      group.totalDownload += c.download
+      group.totalUpload += c.upload
+      group.ids.push(c.id)
+      const chainLabel = c.chains[0] || c.chains[c.chains.length - 1] || '—'
+      group.chainCounts.set(chainLabel, (group.chainCounts.get(chainLabel) ?? 0) + 1)
+    }
+
+    const out: ProcessGroupSummary[] = []
+    for (const g of map.values()) {
+      let primaryChain = '—'
+      let maxCount = -1
+      for (const [chain, cnt] of g.chainCounts) {
+        if (cnt > maxCount) {
+          maxCount = cnt
+          primaryChain = chain
+        }
+      }
+      out.push({
+        key: g.key,
+        pkg: g.pkg,
+        rawProcess: g.rawProcess,
+        uid: g.uid,
+        label: g.label,
+        count: g.count,
+        totalDownload: g.totalDownload,
+        totalUpload: g.totalUpload,
+        ids: g.ids,
+        primaryChain,
+      })
+    }
+
+    return out.sort((a, b) => {
+      const diff = b.totalDownload + b.totalUpload - (a.totalDownload + a.totalUpload)
+      if (diff !== 0) return diff
+      if (b.count !== a.count) return b.count - a.count
+      return a.label.localeCompare(b.label)
+    })
+  }, [filteredConnections, appLabels])
+
+  const filteredDnsEntries = useMemo(() => {
+    const q = dnsQuery.trim().toLowerCase()
+    return dnsEntries.filter((entry) => {
+      if (dnsFilter === 'cached' && !entry.cached) return false
+      if (dnsFilter === 'upstream' && entry.cached) return false
+      if (dnsFilter === 'error' && !isDnsEntryError(entry)) return false
+      if (!q) return true
+      return (
+        entry.domain.toLowerCase().includes(q) ||
+        (entry.upstream?.toLowerCase().includes(q) ?? false) ||
+        (entry.rcode?.toLowerCase().includes(q) ?? false) ||
+        (entry.error?.toLowerCase().includes(q) ?? false) ||
+        entry.answers.some((ans) => ans.toLowerCase().includes(q))
+      )
+    })
+  }, [dnsEntries, dnsQuery, dnsFilter])
+
+  const dnsCacheEntries = stats?.dns?.cacheEntries ?? stats?.dns?.mainCache?.used ?? 0
+  const dnsHijackedQueries = stats?.tun?.dnsHijacked ?? 0
 
   const ruleTypes = useMemo(() => {
     const set = new Set(activeRules.map((r) => r.type))
@@ -604,6 +1083,52 @@ export const NetworkView = memo(function NetworkView({
     setSelectedConnection(null)
   }
 
+  const handleCloseProcessConnections = async (groupKey: string, ids: number[]) => {
+    if (ids.length === 0 || closingGroupKey !== null) return
+    setClosingGroupKey(groupKey)
+    try {
+      await concordRpc.closeConnections(ids, false)
+      const closedSet = new Set(ids)
+      if (isMountedRef.current) {
+        setLiveConnections((prev) => (prev ? prev.filter((c) => !closedSet.has(c.id)) : prev))
+        setSelectedConnection((prev) => (prev && closedSet.has(prev.id) ? null : prev))
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        notifyError(t('errors.connectionCloseFailed'), {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setClosingGroupKey(null)
+      }
+    }
+  }
+
+  const handleEnableFindProcess = async () => {
+    if (enablingFindProcess) return
+    setEnablingFindProcess(true)
+    try {
+      const result = await onUpdateVpnSettings({ findProcessMode: 'always' })
+      if (result === false) return
+      const fresh = await concordRpc.getGeneralState().catch(() => null)
+      if (isMountedRef.current) {
+        setFindProcessMode(fresh?.findProcessMode ?? 'always')
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        notifyError(t('errors.settingsUpdateFailed'), {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setEnablingFindProcess(false)
+      }
+    }
+  }
+
   const handleCopyFlowHost = async (conn: ConnectionInfo) => {
     const hostText = conn.host || conn.sniffHost || conn.destinationIp || ''
     if (!hostText) return
@@ -612,6 +1137,111 @@ export const NetworkView = memo(function NetworkView({
       notifySuccess(t('network.hostCopied'))
     } else {
       notifyError(t('errors.clipboardUnavailable'))
+    }
+  }
+
+  const handleCopyFlowPackage = async (pkg: string) => {
+    if (!pkg) return
+    const ok = await copyTextToClipboard(pkg)
+    if (!isMountedRef.current) return
+    if (ok) {
+      setCopiedPkg(true)
+      if (copiedPkgTimerRef.current !== null) {
+        window.clearTimeout(copiedPkgTimerRef.current)
+      }
+      copiedPkgTimerRef.current = window.setTimeout(() => {
+        copiedPkgTimerRef.current = null
+        if (isMountedRef.current) setCopiedPkg(false)
+      }, 1600)
+      notifySuccess(t('flows.pkgCopied'))
+    } else {
+      notifyError(t('errors.clipboardUnavailable'))
+    }
+  }
+
+  const executeDnsQuery = async (rawDomain: string, qtype: string) => {
+    const domain = rawDomain.trim()
+    if (!domain || controlsSuspended) return
+    const seq = ++dnsQuerySeqRef.current
+    setDnsQueryLoading(true)
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    try {
+      const res = await concordRpc.dnsQuery(domain, qtype)
+      if (!isMountedRef.current || seq !== dnsQuerySeqRef.current) return
+      const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      const cachedFlag =
+        'cached' in res && typeof (res as { cached?: unknown }).cached === 'boolean'
+          ? Boolean((res as { cached?: boolean }).cached)
+          : undefined
+      setDnsResult({
+        domain,
+        qtype,
+        result: res,
+        elapsedMs: Math.max(0, Math.round(endedAt - startedAt)),
+        cached: cachedFlag,
+      })
+    } catch (err) {
+      if (!isMountedRef.current || seq !== dnsQuerySeqRef.current) return
+      notifyError(t('errors.dnsQueryFailed'), {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      if (isMountedRef.current && seq === dnsQuerySeqRef.current) {
+        setDnsQueryLoading(false)
+      }
+    }
+  }
+
+  const handleQueryDnsFromFlow = (conn: ConnectionInfo) => {
+    const target = (conn.host || conn.sniffHost || '').trim()
+    if (!target) return
+    setSelectedConnection(null)
+    handleSelectSubTab('dns')
+    setDnsDomain(target)
+    void executeDnsQuery(target, dnsQtype)
+  }
+
+  const handleClearDnsCache = async () => {
+    if (dnsMaintBusy !== null) return
+    setDnsMaintBusy('cache')
+    try {
+      await concordRpc.dnsClearCache()
+      if (isMountedRef.current) {
+        notifySuccess(t('toast.dnsCleared'))
+        onRefreshStatsRef.current()
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        notifyError(t('errors.dnsClearFailed'), {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDnsMaintBusy(null)
+      }
+    }
+  }
+
+  const handleFlushFakeIp = async () => {
+    if (dnsMaintBusy !== null) return
+    setDnsMaintBusy('fakeip')
+    try {
+      await concordRpc.dnsFlushFakeIp()
+      if (isMountedRef.current) {
+        notifySuccess(t('toast.fakeIpFlushed'))
+        onRefreshStatsRef.current()
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        notifyError(t('errors.fakeIpFlushFailed'), {
+          description: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDnsMaintBusy(null)
+      }
     }
   }
 
@@ -660,6 +1290,8 @@ export const NetworkView = memo(function NetworkView({
     setCustomPatches((prev) => [...prev, { op: newOp, path: cleanPath, value: parsed }])
   }
 
+  const logsTabLabel = stripLogsDnsSuffix(t('lab.tab.logs'))
+
   const subTabItems: Array<{ id: LabSubTab; label: string }> = [
     {
       id: 'connections',
@@ -667,6 +1299,13 @@ export const NetworkView = memo(function NetworkView({
         flowsBadgeCount > 0
           ? `${t('lab.tab.flows')} (${flowsBadgeCount})`
           : t('lab.tab.flows'),
+    },
+    {
+      id: 'dns',
+      label:
+        dnsEntries.length > 0
+          ? `${t('lab.tab.dns')} (${dnsEntries.length})`
+          : t('lab.tab.dns'),
     },
     {
       id: 'rules',
@@ -677,12 +1316,19 @@ export const NetworkView = memo(function NetworkView({
     },
     {
       id: 'logs',
-      label: logs.length > 0 ? `${t('lab.tab.logs')} (${logs.length})` : t('lab.tab.logs'),
+      label: logs.length > 0 ? `${logsTabLabel} (${logs.length})` : logsTabLabel,
     },
     { id: 'modules', label: t('lab.tab.modules') },
     { id: 'compose', label: t('lab.tab.compose') },
     { id: 'tailscale', label: t('lab.tab.tailscale') },
   ]
+
+  const detailPkg = detailConnection && isAndroidPackageName(detailConnection.process)
+    ? detailConnection.process.trim()
+    : null
+  const detailRawProcess = detailConnection?.process?.trim() || null
+  const detailAppLabel = detailPkg ? appLabels[detailPkg] : undefined
+  const detailDnsTarget = (detailConnection?.host || detailConnection?.sniffHost || '').trim()
 
   const mitmInstallSteps = useMemo(
     () => splitNumberedSteps(t('network.mitmInstallSteps')),
@@ -782,23 +1428,81 @@ export const NetworkView = memo(function NetworkView({
             </div>
 
             <div className="w-full min-[720px]:w-44">
-              <GlassPopoverSelect
-                label={t('flows.transport')}
-                className="w-full"
-                glassLive={staticGlassLive}
-                value={connProto}
-                onValueChange={(v) => setConnProto(v ?? 'all')}
-                options={[
-                  { value: 'all', label: t('flows.protoAll') },
-                  { value: 'tcp', label: t('flows.protoTcp') },
-                  { value: 'udp', label: t('flows.protoUdp') },
-                ]}
-              />
+              {staticGlassLive ? (
+                <GlassSelect
+                  label={t('flows.transport')}
+                  className="!w-full"
+                  value={connProto}
+                  onValueChange={(v) => setConnProto(v ?? 'all')}
+                  options={[
+                    { value: 'all', label: t('flows.protoAll') },
+                    { value: 'tcp', label: t('flows.protoTcp') },
+                    { value: 'udp', label: t('flows.protoUdp') },
+                  ]}
+                />
+              ) : (
+                <GlassPopoverSelect
+                  label={t('flows.transport')}
+                  className="w-full"
+                  glassLive={false}
+                  value={connProto}
+                  onValueChange={(v) => setConnProto(v ?? 'all')}
+                  options={[
+                    { value: 'all', label: t('flows.protoAll') },
+                    { value: 'tcp', label: t('flows.protoTcp') },
+                    { value: 'udp', label: t('flows.protoUdp') },
+                  ]}
+                />
+              )}
             </div>
           </div>
 
+          {findProcessMode === 'off' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <GlassPillButton
+                size="sm"
+                data-enable-find-process=""
+                tone="warning"
+                disabled={enablingFindProcess}
+                icon={
+                  enablingFindProcess ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Cpu className="size-3.5" />
+                  )
+                }
+                onClick={() => void handleEnableFindProcess()}
+              >
+                {t('flows.enableProcessHint')}
+              </GlassPillButton>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
+              <div role="group" aria-label={t('flows.viewFlows')} className="inline-flex items-center gap-1.5">
+                <GlassPillButton
+                  size="sm"
+                  data-flows-view-mode="list"
+                  aria-pressed={flowsViewMode === 'list'}
+                  tone={flowsViewMode === 'list' ? 'accent' : 'default'}
+                  accentHex={accentHex}
+                  onClick={() => setFlowsViewMode('list')}
+                >
+                  {t('flows.viewFlows')}
+                </GlassPillButton>
+                <GlassPillButton
+                  size="sm"
+                  data-flows-view-mode="processes"
+                  aria-pressed={flowsViewMode === 'processes'}
+                  tone={flowsViewMode === 'processes' ? 'accent' : 'default'}
+                  accentHex={accentHex}
+                  onClick={() => setFlowsViewMode('processes')}
+                >
+                  {t('flows.viewProcesses')}
+                </GlassPillButton>
+              </div>
+
               <GlassPillButton
                 size="sm"
                 data-flows-pause-toggle=""
@@ -811,18 +1515,20 @@ export const NetworkView = memo(function NetworkView({
                 {flowsPaused ? t('network.resumeFlows') : t('network.pauseFlows')}
               </GlassPillButton>
 
-              <GlassPillButton
-                size="sm"
-                data-flows-sort-toggle=""
-                tone={connSort === 'traffic' ? 'accent' : 'default'}
-                accentHex={accentHex}
-                icon={<ArrowDownUp className="size-3.5" />}
-                onClick={() =>
-                  setConnSort((prev) => (prev === 'newest' ? 'traffic' : 'newest'))
-                }
-              >
-                {connSort === 'traffic' ? t('network.sortTraffic') : t('network.sortNewest')}
-              </GlassPillButton>
+              {flowsViewMode === 'list' && (
+                <GlassPillButton
+                  size="sm"
+                  data-flows-sort-toggle=""
+                  tone={connSort === 'traffic' ? 'accent' : 'default'}
+                  accentHex={accentHex}
+                  icon={<ArrowDownUp className="size-3.5" />}
+                  onClick={() =>
+                    setConnSort((prev) => (prev === 'newest' ? 'traffic' : 'newest'))
+                  }
+                >
+                  {connSort === 'traffic' ? t('network.sortTraffic') : t('network.sortNewest')}
+                </GlassPillButton>
+              )}
             </div>
 
             {glassLive ? (
@@ -853,7 +1559,94 @@ export const NetworkView = memo(function NetworkView({
             )}
           </div>
 
-          {filteredConnections.length === 0 ? (
+          {flowsViewMode === 'processes' ? (
+            processGroups.length === 0 ? (
+              <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
+                {t('flows.empty')}
+              </div>
+            ) : (
+              <div
+                data-flows-process-grid=""
+                className="grid grid-cols-1 gap-2.5 min-[720px]:grid-cols-2"
+              >
+                {processGroups.map((group) => {
+                  const showRawSub = Boolean(group.rawProcess && group.rawProcess !== group.label)
+                  const isClosing = closingGroupKey === group.key
+                  return (
+                    <div
+                      key={group.key}
+                      data-process-group={group.key}
+                      className="bento-subpanel flex flex-col gap-3 rounded-[var(--r-tile)] p-3.5 transition-colors hover:border-[var(--prisme-border-strong)]"
+                    >
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <AppIcon pkg={group.pkg} size={28} />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold">{group.label}</p>
+                            {(showRawSub || group.uid != null) && (
+                              <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                                {showRawSub ? group.rawProcess : ''}
+                                {showRawSub && group.uid != null ? ' · ' : ''}
+                                {group.uid != null ? `UID ${group.uid}` : ''}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <span
+                          className="shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums"
+                          style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                        >
+                          {group.count} {t('flows.processCountUnit')}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2 text-[11px]">
+                        <span className="max-w-[55%] truncate rounded-md bg-black/[0.05] px-1.5 py-0.5 font-medium text-[var(--prisme-ink)] dark:bg-white/[0.08]">
+                          {group.primaryChain}
+                        </span>
+                        <span className="shrink-0 font-mono tabular-nums text-[var(--prisme-ink-muted)]">
+                          ↓ {formatBytes(group.totalDownload)} · ↑ {formatBytes(group.totalUpload)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <GlassPillButton
+                          size="sm"
+                          data-inspect-process={group.key}
+                          className="!min-h-[38px]"
+                          icon={<ListFilter className="size-3.5" />}
+                          onClick={() => {
+                            setConnQuery(
+                              group.rawProcess || (group.uid != null ? `uid:${group.uid}` : '')
+                            )
+                            setFlowsViewMode('list')
+                          }}
+                        >
+                          {t('flows.inspectProcess')}
+                        </GlassPillButton>
+                        <GlassPillButton
+                          size="sm"
+                          data-close-process={group.key}
+                          className="!min-h-[38px] text-rose-600 dark:text-rose-300"
+                          disabled={isClosing || closingGroupKey !== null}
+                          icon={
+                            isClosing ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <X className="size-3.5" />
+                            )
+                          }
+                          onClick={() => void handleCloseProcessConnections(group.key, group.ids)}
+                        >
+                          {t('flows.closeProcess')}
+                        </GlassPillButton>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )
+          ) : filteredConnections.length === 0 ? (
             <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
               {t('flows.empty')}
             </div>
@@ -861,6 +1654,9 @@ export const NetworkView = memo(function NetworkView({
             <div className="grid grid-cols-1 gap-2.5 min-[720px]:grid-cols-2">
               {filteredConnections.map((conn) => {
                 const displayHost = conn.host || conn.sniffHost || conn.destinationIp || 'Unknown'
+                const pkg = isAndroidPackageName(conn.process) ? conn.process.trim() : null
+                const appLabel = pkg ? appLabels[pkg] : undefined
+                const procLabel = appLabel || conn.process || conn.inboundType
                 return (
                   <div
                     key={conn.id}
@@ -875,22 +1671,25 @@ export const NetworkView = memo(function NetworkView({
                         onClick={() => setSelectedConnection(conn)}
                         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-2 text-left transition-transform duration-150 active:scale-[0.99]"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
-                              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
-                            >
-                              {conn.network}
-                            </span>
-                            <p className="truncate text-sm font-semibold">
-                              {displayHost}:{conn.destinationPort}
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <AppIcon pkg={pkg} size={28} />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                                style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                              >
+                                {conn.network}
+                              </span>
+                              <p className="truncate text-sm font-semibold">
+                                {displayHost}:{conn.destinationPort}
+                              </p>
+                            </div>
+                            <p className="mt-1 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                              {procLabel} · {conn.rule}
+                              {conn.rulePayload ? `(${conn.rulePayload})` : ''}
                             </p>
                           </div>
-                          <p className="mt-1 truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
-                            {conn.process || conn.inboundType} · {conn.rule}
-                            {conn.rulePayload ? `(${conn.rulePayload})` : ''}
-                          </p>
                         </div>
 
                         <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[var(--prisme-border)] pt-2 text-[11px]">
@@ -919,6 +1718,373 @@ export const NetworkView = memo(function NetworkView({
             </div>
           )}
         </section>
+      )}
+
+      {/* 1b. Dedicated Live DNS Inspector & Query Tool */}
+      {subTab === 'dns' && (
+        <div className="flex flex-col gap-4">
+          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="bento-subpanel inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs">
+                  <span className="text-[var(--prisme-ink-muted)]">{t('dns.cacheLabel')}</span>
+                  <span
+                    data-dns-cache-count=""
+                    className="font-mono font-semibold tabular-nums"
+                    style={{ color: accentHex }}
+                  >
+                    {dnsCacheEntries}
+                  </span>
+                </div>
+                <div className="bento-subpanel inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs">
+                  <span className="text-[var(--prisme-ink-muted)]">{t('dns.hijackedLabel')}</span>
+                  <span
+                    data-dns-hijacked-count=""
+                    className="font-mono font-semibold tabular-nums text-[var(--prisme-ink)]"
+                  >
+                    {dnsHijackedQueries}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassPillButton
+                  size="sm"
+                  data-dns-pause-toggle=""
+                  aria-pressed={dnsPaused}
+                  tone={dnsPaused ? 'accent' : 'default'}
+                  accentHex={accentHex}
+                  icon={dnsPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                  onClick={() => setDnsPaused((p) => !p)}
+                >
+                  {dnsPaused ? t('logs.resume') : t('logs.pause')}
+                </GlassPillButton>
+                <GlassPillButton
+                  size="sm"
+                  data-dns-clear-list=""
+                  disabled={dnsEntries.length === 0}
+                  onClick={() => setDnsEntries([])}
+                >
+                  {t('logs.clear')}
+                </GlassPillButton>
+                <GlassPillButton
+                  size="sm"
+                  data-dns-clear-cache=""
+                  disabled={dnsMaintBusy !== null || controlsSuspended}
+                  icon={
+                    dnsMaintBusy === 'cache' ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Eraser className="size-3.5" />
+                    )
+                  }
+                  onClick={() => void handleClearDnsCache()}
+                >
+                  {t('settings.vpn.clearDns')}
+                </GlassPillButton>
+                <GlassPillButton
+                  size="sm"
+                  data-dns-flush-fakeip=""
+                  disabled={dnsMaintBusy !== null || controlsSuspended}
+                  icon={
+                    dnsMaintBusy === 'fakeip' ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="size-3.5" />
+                    )
+                  }
+                  onClick={() => void handleFlushFakeIp()}
+                >
+                  {t('settings.vpn.flushFakeIp')}
+                </GlassPillButton>
+              </div>
+            </div>
+          </section>
+
+          <div className="grid grid-cols-1 gap-4 min-[920px]:grid-cols-[minmax(0,1.25fr)_minmax(0,0.9fr)]">
+            <section className="bento-panel flex flex-col gap-3.5 rounded-[var(--r-panel)] p-5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+                  <Globe className="size-4 shrink-0" style={{ color: accentHex }} />
+                  <span>{stripRpcSuffix(t('dns.streamTitle'))}</span>
+                </h2>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--prisme-ink-muted)]">
+                  {filteredDnsEntries.length} / {dnsEntries.length}
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-2.5">
+                <GlassField
+                  size="md"
+                  className="w-full"
+                  placeholder={t('dns.searchPlaceholder')}
+                  start={<Search className="size-3.5 opacity-60" />}
+                  value={dnsQuery}
+                  onValueChange={setDnsQuery}
+                  clearable
+                />
+
+                <div
+                  role="group"
+                  aria-label={t('dns.filterAll')}
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {(
+                    [
+                      { id: 'all' as DnsFilterMode, label: t('dns.filterAll') },
+                      { id: 'cached' as DnsFilterMode, label: t('dns.filterCached') },
+                      { id: 'upstream' as DnsFilterMode, label: t('dns.filterUpstream') },
+                      { id: 'error' as DnsFilterMode, label: t('dns.filterError') },
+                    ] as const
+                  ).map((pill) => {
+                    const active = dnsFilter === pill.id
+                    return (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        data-dns-filter={pill.id}
+                        aria-pressed={active}
+                        onClick={() => setDnsFilter(pill.id)}
+                        className="prisme-chip !min-h-[36px] !px-3 text-xs"
+                      >
+                        {pill.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div
+                data-dns-feed=""
+                className="flex max-h-[520px] flex-col gap-2 overflow-y-auto pr-0.5"
+              >
+                {filteredDnsEntries.length === 0 ? (
+                  <div className="bento-subpanel rounded-[var(--r-tile)] p-8 text-center text-sm text-[var(--prisme-ink-muted)]">
+                    {t('dns.streamEmpty')}
+                  </div>
+                ) : (
+                  filteredDnsEntries.map((entry, idx) => {
+                    const hasError = isDnsEntryError(entry)
+                    const rcodeLabel = formatDnsRcode(entry.rcode)
+                    return (
+                      <div
+                        key={`${entry.id ?? entry.time}-${idx}`}
+                        data-dns-entry=""
+                        className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setDnsDomain(entry.domain)}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left hover:opacity-80"
+                          >
+                            <span
+                              className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                              style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                            >
+                              {entry.type}
+                            </span>
+                            <span className="truncate font-mono font-semibold text-[var(--prisme-ink)]">
+                              {entry.domain}
+                            </span>
+                          </button>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                hasError
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {rcodeLabel}
+                            </span>
+                            {entry.cached ? (
+                              <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                                {t('dns.cachedBadge')}
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[10px] tabular-nums text-[var(--prisme-ink-muted)]">
+                                {entry.delay} ms
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {(entry.upstream || entry.error || entry.answers.length > 0) && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {entry.answers.map((ans, ansIdx) => {
+                              const cleanAns = ans.trim().replace(/\.$/, '')
+                              const clickable = isDomainLikeAnswer(ans)
+                              return clickable ? (
+                                <button
+                                  key={`${ans}-${ansIdx}`}
+                                  type="button"
+                                  onClick={() => setDnsDomain(cleanAns)}
+                                  className="max-w-full cursor-pointer truncate rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-[var(--prisme-accent-ink)] hover:underline dark:bg-white/[0.08]"
+                                >
+                                  {ans}
+                                </button>
+                              ) : (
+                                <span
+                                  key={`${ans}-${ansIdx}`}
+                                  className="max-w-full truncate rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-[var(--prisme-ink)] dark:bg-white/[0.08]"
+                                >
+                                  {ans}
+                                </span>
+                              )
+                            })}
+                            {entry.upstream && (
+                              <span className="truncate font-mono text-[10px] text-[var(--prisme-ink-subtle)]">
+                                {entry.upstream}
+                              </span>
+                            )}
+                            {entry.error && (
+                              <span className="truncate font-mono text-[10px] text-rose-600 dark:text-rose-300">
+                                {entry.error}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </section>
+
+            <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
+              <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+                <Search className="size-4 shrink-0" style={{ color: accentHex }} />
+                <span>{stripRpcSuffix(t('dns.queryTitle'))}</span>
+              </h2>
+
+              <form
+                data-dns-query-form=""
+                className="flex flex-col gap-3"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void executeDnsQuery(dnsDomain, dnsQtype)
+                }}
+              >
+                <GlassField
+                  size="lg"
+                  className="w-full"
+                  placeholder={t('dns.domainPlaceholder')}
+                  value={dnsDomain}
+                  onValueChange={setDnsDomain}
+                  clearable
+                />
+
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="w-36">
+                    {staticGlassLive ? (
+                      <GlassSelect
+                        label={t('dns.recordType')}
+                        className="!w-full"
+                        value={dnsQtype}
+                        onValueChange={(v) => {
+                          if (v) setDnsQtype(v)
+                        }}
+                        options={[...DNS_QTYPES]}
+                      />
+                    ) : (
+                      <GlassPopoverSelect
+                        label={t('dns.recordType')}
+                        className="w-full"
+                        glassLive={false}
+                        value={dnsQtype}
+                        onValueChange={(v) => {
+                          if (v) setDnsQtype(v)
+                        }}
+                        options={[...DNS_QTYPES]}
+                      />
+                    )}
+                  </div>
+
+                  <GlassPillButton
+                    type="submit"
+                    size="lg"
+                    tone="accent"
+                    accentHex={accentHex}
+                    disabled={!dnsDomain.trim() || controlsSuspended || dnsQueryLoading}
+                    icon={
+                      dnsQueryLoading ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <Globe className="size-4" />
+                      )
+                    }
+                  >
+                    {t('dns.resolve')}
+                  </GlassPillButton>
+                </div>
+              </form>
+
+              {dnsResult && (
+                <div
+                  data-dns-query-result=""
+                  className="bento-subpanel flex flex-col gap-2 rounded-[var(--r-tile)] p-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+                        style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
+                      >
+                        {dnsResult.qtype}
+                      </span>
+                      <span className="truncate font-mono font-semibold">{dnsResult.domain}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-semibold uppercase ${
+                          dnsResult.result.rcode === 0
+                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {formatDnsRcode(dnsResult.result.rcode)}
+                      </span>
+                      {dnsResult.cached && (
+                        <span className="rounded bg-sky-500/12 px-1.5 py-0.5 font-semibold text-sky-700 dark:text-sky-300">
+                          {t('dns.cachedBadge')}
+                        </span>
+                      )}
+                      <span className="tabular-nums text-[var(--prisme-ink-muted)]">
+                        {dnsResult.elapsedMs} ms
+                      </span>
+                    </div>
+                  </div>
+
+                  {dnsResult.result.answers.length === 0 ? (
+                    <p className="border-t border-[var(--prisme-border)] pt-2 font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                      0 {t('dns.answersUnit')}
+                    </p>
+                  ) : (
+                    <DnsRecordSection
+                      title={`${dnsResult.result.answers.length} ${t('dns.answersUnit')}`}
+                      records={dnsResult.result.answers}
+                      onSelectDomain={setDnsDomain}
+                    />
+                  )}
+
+                  <DnsRecordSection
+                    title={t('dns.authorities')}
+                    records={dnsResult.result.authorities}
+                    onSelectDomain={setDnsDomain}
+                  />
+
+                  <DnsRecordSection
+                    title={t('dns.additionals')}
+                    records={dnsResult.result.additionals}
+                    onSelectDomain={setDnsDomain}
+                  />
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
       )}
 
       {/* 2. Routing Rules (`rule.list`, lazily loaded & paginated) */}
@@ -1399,7 +2565,7 @@ export const NetworkView = memo(function NetworkView({
                 {t('compose.title')}
               </h2>
               <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                {t('compose.sub')}
+                {stripComposeRpcPrefix(t('compose.sub'))}
               </p>
             </div>
 
@@ -1583,234 +2749,104 @@ export const NetworkView = memo(function NetworkView({
         </div>
       )}
 
-      {/* 5. Live Core Logs (`log.watch`) & DNS Lab (`dns.query` + `dns.watch`) */}
+      {/* 5. Live Core Logs */}
       {subTab === 'logs' && (
-        <div className="grid grid-cols-1 gap-4 min-[720px]:grid-cols-2">
-          <section className="bento-panel flex flex-col gap-3.5 rounded-[var(--r-panel)] p-5">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold tracking-tight">{t('logs.title')}</h2>
-                <p className="text-xs text-[var(--prisme-ink-muted)]">{t('logs.sub')}</p>
-              </div>
-              <div className="flex items-center gap-2">
-                <GlassPillButton
-                  size="sm"
-                  icon={logsPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-                  onClick={() => setLogsPaused((p) => !p)}
-                >
-                  {logsPaused ? t('logs.resume') : t('logs.pause')}
-                </GlassPillButton>
-                <GlassPillButton size="sm" onClick={() => setLogs([])}>
-                  {t('logs.clear')}
-                </GlassPillButton>
-              </div>
+        <section className="bento-panel flex flex-col gap-3.5 rounded-[var(--r-panel)] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold tracking-tight">{t('logs.title')}</h2>
+            <div className="flex items-center gap-2">
+              <GlassPillButton
+                size="sm"
+                icon={logsPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                onClick={() => setLogsPaused((p) => !p)}
+              >
+                {logsPaused ? t('logs.resume') : t('logs.pause')}
+              </GlassPillButton>
+              <GlassPillButton size="sm" onClick={() => setLogs([])}>
+                {t('logs.clear')}
+              </GlassPillButton>
             </div>
+          </div>
 
-            <div className="w-fit max-w-full">
-              {staticGlassLive ? (
-                <GlassTabs<LogLevel>
-                  aria-label={t('logs.levelLabel')}
-                  size="sm"
-                  highlightClassName={GLASS_TAB_HIGHLIGHT}
-                  value={logLevel}
-                  onValueChange={(v) => {
-                    if (v) setLogLevel(v)
-                  }}
-                  options={[
-                    { value: 'debug', label: 'Debug' },
-                    { value: 'info', label: 'Info' },
-                    { value: 'warning', label: 'Warn' },
-                    { value: 'error', label: 'Error' },
-                  ]}
-                />
-              ) : (
-                <div
-                  role="radiogroup"
-                  aria-label={t('logs.levelLabel')}
-                  className="relative isolate inline-flex items-center gap-1 rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
-                >
-                  {(
-                    [
-                      { value: 'debug' as LogLevel, label: 'Debug' },
-                      { value: 'info' as LogLevel, label: 'Info' },
-                      { value: 'warning' as LogLevel, label: 'Warn' },
-                      { value: 'error' as LogLevel, label: 'Error' },
-                    ] as const
-                  ).map((opt) => {
-                    const selected = logLevel === opt.value
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        onClick={() => setLogLevel(opt.value)}
-                        className={`relative inline-flex h-7 cursor-pointer items-center justify-center rounded-full px-3 text-xs font-semibold whitespace-nowrap transition-[transform,color,background-color,box-shadow] duration-200 select-none active:scale-[0.97] ${
-                          selected
-                            ? `${GLASS_TAB_HIGHLIGHT} text-neutral-900 dark:text-white`
-                            : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="bento-subpanel flex h-80 flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px]">
-              {logs.length === 0 ? (
-                <p className="py-10 text-center text-[var(--prisme-ink-muted)]">{t('logs.empty')}</p>
-              ) : (
-                logs.map((entry, idx) => (
-                  <div key={`${entry.time}-${idx}`} className="leading-relaxed break-words">
-                    <span className="mr-1.5 opacity-55">
-                      {new Date(entry.time).toLocaleTimeString()}
-                    </span>
-                    <span
-                      className={`mr-1.5 rounded px-1 py-0.5 text-[10px] uppercase ${
-                        entry.level === 'error'
-                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                          : entry.level === 'warning'
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            : 'bg-black/[0.06] dark:bg-white/[0.1]'
+          <div className="w-fit max-w-full">
+            {staticGlassLive ? (
+              <GlassTabs<LogLevel>
+                aria-label={t('logs.levelLabel')}
+                size="sm"
+                highlightClassName={GLASS_TAB_HIGHLIGHT}
+                value={logLevel}
+                onValueChange={(v) => {
+                  if (v) setLogLevel(v)
+                }}
+                options={[
+                  { value: 'debug', label: 'Debug' },
+                  { value: 'info', label: 'Info' },
+                  { value: 'warning', label: 'Warn' },
+                  { value: 'error', label: 'Error' },
+                ]}
+              />
+            ) : (
+              <div
+                role="radiogroup"
+                aria-label={t('logs.levelLabel')}
+                className="relative isolate inline-flex items-center gap-1 rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
+              >
+                {(
+                  [
+                    { value: 'debug' as LogLevel, label: 'Debug' },
+                    { value: 'info' as LogLevel, label: 'Info' },
+                    { value: 'warning' as LogLevel, label: 'Warn' },
+                    { value: 'error' as LogLevel, label: 'Error' },
+                  ] as const
+                ).map((opt) => {
+                  const selected = logLevel === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => setLogLevel(opt.value)}
+                      className={`relative inline-flex h-7 cursor-pointer items-center justify-center rounded-full px-3 text-xs font-semibold whitespace-nowrap transition-[transform,color,background-color,box-shadow] duration-200 select-none active:scale-[0.97] ${
+                        selected
+                          ? `${GLASS_TAB_HIGHLIGHT} text-neutral-900 dark:text-white`
+                          : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white'
                       }`}
                     >
-                      {entry.level}
-                    </span>
-                    <span>{entry.text}</span>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-
-          <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
-                <Globe className="size-4" style={{ color: accentHex }} />
-                {t('dns.queryTitle')}
-              </h2>
-            </div>
-
-            <div className="flex flex-col gap-3">
-              <GlassField
-                size="lg"
-                className="w-full"
-                placeholder={t('dns.domainPlaceholder')}
-                value={dnsDomain}
-                onValueChange={setDnsDomain}
-                clearable
-              />
-
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="w-36">
-                  <GlassPopoverSelect
-                    label={t('dns.recordType')}
-                    className="w-full"
-                    glassLive={staticGlassLive}
-                    value={dnsQtype}
-                    onValueChange={(v) => {
-                      if (v) setDnsQtype(v)
-                    }}
-                    options={[
-                      { value: 'A', label: 'A (IPv4)' },
-                      { value: 'AAAA', label: 'AAAA (IPv6)' },
-                      { value: 'CNAME', label: 'CNAME' },
-                      { value: 'HTTPS', label: 'HTTPS' },
-                      { value: 'TXT', label: 'TXT' },
-                    ]}
-                  />
-                </div>
-
-                {glassLive ? (
-                  <GlassActionButton
-                    size="lg"
-                    material="tinted"
-                    resetAfter={1400}
-                    disabled={!dnsDomain.trim() || controlsSuspended}
-                    pendingLabel="…"
-                    successLabel="OK"
-                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                    onAction={async () => {
-                      const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
-                      setDnsResult(res)
-                    }}
-                    onActionError={(err) => {
-                      notifyError(t('errors.dnsQueryFailed'), {
-                        description: err instanceof Error ? err.message : String(err),
-                      })
-                    }}
-                  >
-                    {t('dns.resolve')}
-                  </GlassActionButton>
-                ) : (
-                  <LiteLabActionButton
-                    size="lg"
-                    resetAfter={1400}
-                    disabled={!dnsDomain.trim() || controlsSuspended}
-                    pendingLabel="…"
-                    successLabel="OK"
-                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                    onAction={async () => {
-                      const res = await concordRpc.dnsQuery(dnsDomain.trim(), dnsQtype)
-                      setDnsResult(res)
-                    }}
-                    onActionError={(err) => {
-                      notifyError(t('errors.dnsQueryFailed'), {
-                        description: err instanceof Error ? err.message : String(err),
-                      })
-                    }}
-                  >
-                    {t('dns.resolve')}
-                  </LiteLabActionButton>
-                )}
-              </div>
-            </div>
-
-            {dnsResult && (
-              <div className="bento-subpanel flex flex-col gap-1.5 rounded-[var(--r-tile)] p-3 font-mono text-xs">
-                <div className="flex justify-between text-[11px] text-[var(--prisme-ink-muted)]">
-                  <span>RCODE: {dnsResult.rcode}</span>
-                  <span>
-                    {dnsResult.answers.length} {t('dns.answersUnit')}
-                  </span>
-                </div>
-                {dnsResult.answers.map((ans, idx) => (
-                  <p key={`${ans.data}-${idx}`} className="truncate">
-                    {ans.name} → <strong>{ans.data}</strong> (TTL {ans.ttl}s)
-                  </p>
-                ))}
+                      {opt.label}
+                    </button>
+                  )
+                })}
               </div>
             )}
+          </div>
 
-            <div className="flex flex-col gap-2 border-t border-[var(--prisme-border)] pt-3">
-              <h3 className="text-xs font-semibold text-[var(--prisme-ink-muted)]">
-                {t('dns.streamTitle')}
-              </h3>
-              <div className="bento-subpanel flex max-h-48 flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px]">
-                {dnsEntries.length === 0 ? (
-                  <p className="py-4 text-center text-[var(--prisme-ink-muted)]">
-                    {t('dns.streamEmpty')}
-                  </p>
-                ) : (
-                  dnsEntries.map((d, idx) => (
-                    <div key={`${d.id ?? d.time}-${idx}`} className="flex items-center justify-between gap-2">
-                      <span className="truncate">
-                        <span className="mr-1.5 opacity-60">{d.type}</span>
-                        {d.domain}
-                      </span>
-                      <span className="shrink-0 text-[10px] text-[var(--prisme-ink-muted)]">
-                        {d.answers[0] || d.rcode || '—'} · {d.delay}ms
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </section>
-        </div>
+          <div className="bento-subpanel flex h-[420px] flex-col gap-1.5 overflow-y-auto rounded-[var(--r-tile)] p-3 font-mono text-[11px] min-[720px]:h-[480px]">
+            {logs.length === 0 ? (
+              <p className="py-10 text-center text-[var(--prisme-ink-muted)]">{t('logs.empty')}</p>
+            ) : (
+              logs.map((entry, idx) => (
+                <div key={`${entry.time}-${idx}`} className="leading-relaxed break-words">
+                  <span className="mr-1.5 opacity-55">
+                    {new Date(entry.time).toLocaleTimeString()}
+                  </span>
+                  <span
+                    className={`mr-1.5 rounded px-1 py-0.5 text-[10px] uppercase ${
+                      entry.level === 'error'
+                        ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                        : entry.level === 'warning'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-black/[0.06] dark:bg-white/[0.1]'
+                    }`}
+                  >
+                    {entry.level}
+                  </span>
+                  <span>{entry.text}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
       )}
 
       {/* Connection Detail Sheet (`<GlassDialog>` with MODAL_OPTICS) */}
@@ -1833,14 +2869,52 @@ export const NetworkView = memo(function NetworkView({
               </GlassDialogDescription>
 
               <div className="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5 text-xs">
-                <div className="bento-subpanel flex items-center justify-between gap-2 rounded-[var(--r-tile)] px-3 py-2.5">
-                  <div className="min-w-0">
+                <div className="bento-subpanel flex items-center justify-between gap-2.5 rounded-[var(--r-tile)] px-3 py-2.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <AppIcon pkg={detailPkg} size={36} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">
+                        {detailAppLabel || detailRawProcess || detailConnection.inboundType}
+                      </p>
+                      {(detailRawProcess || detailConnection.uid != null) && (
+                        <p className="truncate font-mono text-[11px] text-[var(--prisme-ink-muted)]">
+                          {detailRawProcess || ''}
+                          {detailRawProcess && detailConnection.uid != null ? ' · ' : ''}
+                          {detailConnection.uid != null ? `UID ${detailConnection.uid}` : ''}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  {detailRawProcess && (
+                    <GlassPillButton
+                      size="sm"
+                      data-copy-flow-pkg=""
+                      className="!min-h-[36px] shrink-0 !px-2.5"
+                      icon={
+                        copiedPkg ? (
+                          <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="size-3.5" />
+                        )
+                      }
+                      onClick={() => void handleCopyFlowPackage(detailRawProcess)}
+                    >
+                      {copiedPkg ? t('flows.pkgCopied') : t('flows.copyPackage')}
+                    </GlassPillButton>
+                  )}
+                </div>
+
+                <div className="bento-subpanel flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-tile)] px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span
                         className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
                         style={{ backgroundColor: 'var(--prisme-accent-soft)', color: accentHex }}
                       >
                         {detailConnection.network}
+                      </span>
+                      <span className="rounded bg-black/[0.05] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--prisme-ink-muted)] dark:bg-white/[0.08]">
+                        {detailConnection.inboundType}
                       </span>
                       <span className="truncate font-mono font-semibold">
                         {detailConnection.host ||
@@ -1856,15 +2930,30 @@ export const NetworkView = memo(function NetworkView({
                         </p>
                       )}
                   </div>
-                  <GlassPillButton
-                    size="sm"
-                    data-flow-detail-copy-host=""
-                    className="!min-h-[36px] shrink-0 !px-2.5"
-                    icon={<Copy className="size-3.5" />}
-                    onClick={() => void handleCopyFlowHost(detailConnection)}
-                  >
-                    {t('network.copyHost')}
-                  </GlassPillButton>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {detailDnsTarget && (
+                      <GlassPillButton
+                        size="sm"
+                        data-flow-query-dns=""
+                        tone="accent"
+                        accentHex={accentHex}
+                        className="!min-h-[36px] !px-2.5"
+                        icon={<Globe className="size-3.5" />}
+                        onClick={() => handleQueryDnsFromFlow(detailConnection)}
+                      >
+                        {t('flows.queryDns')}
+                      </GlassPillButton>
+                    )}
+                    <GlassPillButton
+                      size="sm"
+                      data-flow-detail-copy-host=""
+                      className="!min-h-[36px] !px-2.5"
+                      icon={<Copy className="size-3.5" />}
+                      onClick={() => void handleCopyFlowHost(detailConnection)}
+                    >
+                      {t('network.copyHost')}
+                    </GlassPillButton>
+                  </div>
                 </div>
 
                 <dl className="bento-subpanel grid grid-cols-1 gap-2 rounded-[var(--r-tile)] p-3">
@@ -1921,6 +3010,16 @@ export const NetworkView = memo(function NetworkView({
                     </dt>
                     <dd className="min-w-0 text-right font-mono">
                       {detailConnection.dnsMode || '—'}
+                    </dd>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 border-t border-[var(--prisme-border)] pt-2">
+                    <dt className="flex shrink-0 items-center gap-1 text-[var(--prisme-ink-muted)]">
+                      <Clock className="size-3.5 opacity-70" />
+                      <span>{t('flows.duration')}</span>
+                    </dt>
+                    <dd className="min-w-0 text-right font-mono tabular-nums">
+                      {formatConnDuration(detailConnection.start, detailNowMs)}
                     </dd>
                   </div>
 

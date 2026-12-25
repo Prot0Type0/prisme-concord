@@ -20,8 +20,8 @@ const GRACE = 80
 /** Axis distance fraction (plus minimum px floor) at which the lens commits to landing without bouncing back to `traveling`. */
 export const LAND_HYSTERESIS_RATIO = 0.12
 export const LAND_HYSTERESIS_MIN_PX = 8
-/** Fast critically-damped landing detent for position/size once the lens enters its target zone. */
-export const LAND_SLIDE_SPRING = { omega: 34, zeta: 1 } as const
+/** Smooth critically-damped landing detent for position/size synced with page settle. */
+export const LAND_SLIDE_SPRING = { omega: 22, zeta: 1 } as const
 /** Crisp critically-damped return for landing `press` / `bud` so `frost: 0 -> 1` completes in ~100–130ms with zero undershoot. */
 export const PRESS_CLOSE_SPRING = { omega: 38, zeta: 1 } as const
 
@@ -818,12 +818,16 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       const y = e.clientY - rect.top
       if (!moved && Math.abs(vertical ? y - downY : x - downX) < 4) return
       moved = true
+      hasLanded = false
       if (vertical) dragY = y
       else dragX = x
       // Dragged before it was held long enough: the glass appears now.
       if (holdTimer) {
         clearTimeout(holdTimer)
         appear()
+      } else if (!active && root.hasAttribute('data-instant-dock')) {
+        // Instant-dock fallback if the parent did not already activate the lens on pointerdown.
+        start()
       }
       engine.wake()
     }
@@ -846,7 +850,18 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
             near.el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }))
             near.el.click()
           }
-        } else apart = false // Dragged back over the selected option, the glass settles on it like any dragged lens.
+        } else {
+          apart = false // Dragged back over the selected option, the glass settles on it like any dragged lens.
+          if (root.hasAttribute('data-instant-dock') && startedOn && near?.el === startedOn) {
+            const suppressDragBackClick = (ev: Event) => {
+              ev.stopPropagation()
+            }
+            startedOn.addEventListener('click', suppressDragBackClick, { capture: true, once: true })
+            window.setTimeout(() => {
+              startedOn.removeEventListener('click', suppressDragBackClick, { capture: true })
+            }, 0)
+          }
+        }
       }
       // Let go where it appeared: the click that follows chooses the option. A press that is
       // cancelled, or one no click follows, chooses nothing.
@@ -896,10 +911,15 @@ export function GlassLens({ value, orientation, disabled = false, reflection = f
       downY = e.clientY - rect.top
       // The glass opens where the press lands. On the selected option the lens opens in place,
       // at once. On another, a quick click sends the lens travelling as ever; held (HOLD) or
-      // dragged, the press has glass appear under it.
+      // dragged, the press has glass appear under it. Instant-dock containers skip HOLD/apart
+      // so the parent's pointerdown value switch slides cleanly at 0ms while keeping drag armed.
+      const instantDock = root.hasAttribute('data-instant-dock')
       const other = !active && !option.querySelector('[data-glass-highlight]') && !option.matches(':disabled, [aria-disabled="true"], [data-disabled]')
-      if (other) holdTimer = window.setTimeout(appear, HOLD)
-      else start()
+      if (other) {
+        if (!instantDock) holdTimer = window.setTimeout(appear, HOLD)
+      } else {
+        start()
+      }
       addEventListener('pointermove', onMove)
       addEventListener('pointerup', onUp)
       addEventListener('pointercancel', onUp)

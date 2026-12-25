@@ -14,20 +14,23 @@ import {
   type ErrorInfo,
   type ReactNode,
 } from 'react'
+import { flushSync } from 'react-dom'
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   FolderKanban,
   Gauge,
   Languages,
+  Loader2,
   Moon,
   Radar,
   Radio,
+  RefreshCw,
   Settings,
   Sparkles,
   Sun,
 } from 'lucide-react'
-import { setGlassTempo } from '@/components/liquid-glass/engine'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import {
   GlassButtonGroup,
@@ -42,6 +45,13 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+} from '@/components/liquid-glass/glass-dropdown-menu'
 import { GlassLens } from '@/components/liquid-glass/glass-lens'
 import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
 import { GlassPopoverMenu } from '@/components/GlassPopoverSelect'
@@ -55,6 +65,7 @@ import {
   sanitizeVpnSettingsPatch,
   type DelayHistoryCarrier,
 } from '@/lib/concord-rpc'
+import { formatBytes, formatSubscriptionExpiry } from '@/lib/format'
 import { MODAL_OPTICS } from '@/lib/glass-optics'
 import {
   DEFAULT_HOME_LAYOUT,
@@ -72,6 +83,12 @@ import {
 import type { LocalCompanionContext, LocalLabSubTab } from '@/lib/local-companion'
 import { notifyError, notifyInfo, notifySettingsSaved, notifySuccess } from '@/lib/notify'
 import { packHasCompanionVisual, parseBrowserPackZip, revokePackAssets } from '@/lib/pack-loader'
+import {
+  BUILTIN_PRESET_PACK,
+  PRESET_HIME_PACK_ID,
+  loadPresetAvatarEnabled,
+  savePresetAvatarEnabled,
+} from '@/lib/preset-packs'
 import {
   parseOutboundIpSummary,
   resolveActiveDelayMs,
@@ -210,6 +227,29 @@ function prefersReducedMotion(): boolean {
   )
 }
 
+function formatProfileQuickMeta(
+  profile: ProfileRecord,
+  locale: 'en' | 'zh-CN' | 'ja'
+): string | null {
+  const parts: string[] = []
+  if (
+    typeof profile.subscriptionTotal === 'number' &&
+    Number.isFinite(profile.subscriptionTotal) &&
+    profile.subscriptionTotal > 0
+  ) {
+    const used = Math.max(
+      0,
+      (profile.subscriptionUpload ?? 0) + (profile.subscriptionDownload ?? 0)
+    )
+    parts.push(`${formatBytes(used)} / ${formatBytes(profile.subscriptionTotal)}`)
+  }
+  const expiry = formatSubscriptionExpiry(profile.subscriptionExpire, locale)
+  if (expiry) {
+    parts.push(expiry.label)
+  }
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
 interface TabErrorBoundaryProps {
   resetKey: string
   retryLabel: string
@@ -269,11 +309,26 @@ export function App() {
   const [tabSettled, setTabSettled] = useState(true)
   const tabSettleTimerRef = useRef<number | null>(null)
   const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0)
-  const [pageAnimating, setPageAnimating] = useState(false)
+  const [tabTransitionClass, setTabTransitionClass] = useState<string | null>(null)
+  const [leavingTab, setLeavingTab] = useState<{
+    id: NavTab
+    exitClass: string
+    scrollDeltaY: number
+  } | null>(null)
+  const leavingTabRef = useRef<{
+    id: NavTab
+    exitClass: string
+    scrollDeltaY: number
+  } | null>(null)
+  const leavingTimerRef = useRef<number | null>(null)
+  const pointerSwitchedTabRef = useRef<NavTab | null>(null)
+  const networkReturnTabRef = useRef<NavTab>('overview')
   const [overviewEditing, setOverviewEditing] = useState(false)
   const [appHidden, setAppHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false
   )
+  const appHiddenRef = useRef(appHidden)
+  appHiddenRef.current = appHidden
   const [isWideNav, setIsWideNav] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(min-width: 720px)').matches
@@ -313,13 +368,16 @@ export function App() {
   )
   const langTriggerRef = useRef<HTMLButtonElement | null>(null)
   const langListId = useId()
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const profileTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const profileListId = useId()
   const [prefs, setPrefs] = useState<OpticalPreferences>(() => loadOpticalPrefs())
+  const prevLabEnabledRef = useRef<boolean | undefined>(prefs.labEnabled)
   const [isDark, setIsDark] = useState<boolean>(false)
   const [accentHex, setAccentHex] = useState<string>('#A67C46')
 
-  // Boot-time Liquid Glass quick tempo, spring easing var, .lg-press coordinate tracking, visibility/trim & breakpoint sync
+  // Boot-time spring easing var, .lg-press coordinate tracking, visibility/trim & breakpoint sync
   useEffect(() => {
-    setGlassTempo('quick')
     applyMotionSpringVar()
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Element | null
@@ -331,6 +389,9 @@ export function App() {
       hit.style.setProperty('--py', `${Math.round(e.clientY - r.top)}px`)
     }
     const onVisChange = () => setAppHidden(document.hidden)
+    const onRestoreVisible = () => {
+      if (!document.hidden) setAppHidden(false)
+    }
     const mq =
       typeof window !== 'undefined' && typeof window.matchMedia === 'function'
         ? window.matchMedia('(min-width: 720px)')
@@ -339,22 +400,67 @@ export function App() {
       if (mq) setIsWideNav(mq.matches)
     }
     if (mq) setIsWideNav(mq.matches)
+    let trimming = false
     window.__prismeMemoryTrim = (level: number) => {
-      window.dispatchEvent(new CustomEvent('prisme-memory-trim', { detail: { level } }))
+      if (trimming) return
+      trimming = true
+      try {
+        if (level >= 20 && !appHiddenRef.current) {
+          appHiddenRef.current = true
+          flushSync(() => setAppHidden(true))
+        }
+        window.dispatchEvent(new CustomEvent('prisme-memory-trim', { detail: { level } }))
+      } finally {
+        trimming = false
+      }
+    }
+    ;(window as Window & { __prismeAppResume?: () => void }).__prismeAppResume = () => {
+      appHiddenRef.current = false
+      setAppHidden(false)
+      window.dispatchEvent(new Event('prisme-app-resume'))
     }
     document.addEventListener('pointerdown', onPointerDown, { passive: true })
     document.addEventListener('visibilitychange', onVisChange)
+    window.addEventListener('pageshow', onRestoreVisible)
+    window.addEventListener('focus', onRestoreVisible)
     mq?.addEventListener('change', onMqChange)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('visibilitychange', onVisChange)
+      window.removeEventListener('pageshow', onRestoreVisible)
+      window.removeEventListener('focus', onRestoreVisible)
       mq?.removeEventListener('change', onMqChange)
       if (tabSettleTimerRef.current !== null) {
         window.clearTimeout(tabSettleTimerRef.current)
         tabSettleTimerRef.current = null
       }
+      if (leavingTimerRef.current !== null) {
+        window.clearTimeout(leavingTimerRef.current)
+        leavingTimerRef.current = null
+      }
       delete window.__prismeMemoryTrim
+      delete (window as Window & { __prismeAppResume?: () => void }).__prismeAppResume
     }
+  }, [])
+
+  // Idle preload of secondary dock view chunks for instant 0ms first visit (NetworkView remains strictly on-demand)
+  useEffect(() => {
+    const preload = () => {
+      void import('@/views/ProxiesView')
+      void import('@/views/ProfilesBypassView')
+      void import('@/views/CompanionChatView')
+      void import('@/views/SettingsView')
+    }
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(preload, { timeout: 650 })
+      return () => w.cancelIdleCallback?.(idleId)
+    }
+    const timer = window.setTimeout(preload, 650)
+    return () => window.clearTimeout(timer)
   }, [])
 
   const [vpn, setVpn] = useState<VpnStatus>(() => concordRpc.getVpnState())
@@ -414,6 +520,14 @@ export function App() {
 
   const [profiles, setProfiles] = useState<ProfileRecord[]>([])
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null)
+  const [switchingProfileId, setSwitchingProfileId] = useState<string | null>(null)
+  const [refreshingProfileId, setRefreshingProfileId] = useState<string | null>(null)
+  const switchingProfileIdRef = useRef<string | null>(null)
+  const refreshingProfileIdRef = useRef<string | null>(null)
+  switchingProfileIdRef.current = switchingProfileId
+  refreshingProfileIdRef.current = refreshingProfileId
+  const profileSwitchSeqRef = useRef(0)
+  const profileRefreshSeqRef = useRef(0)
   const [apps, setApps] = useState<InstalledAppInfo[]>([])
   const [appsLoading, setAppsLoading] = useState<boolean>(false)
   const appsLoadedRef = useRef(false)
@@ -429,6 +543,9 @@ export function App() {
 
   const [packs, setPacks] = useState<InstalledPack[]>([])
   const [activePackId, setActivePackId] = useState<string | null>(null)
+  const [presetAvatarEnabled, setPresetAvatarEnabled] = useState<boolean>(() =>
+    loadPresetAvatarEnabled()
+  )
   const [homeLayout, setHomeLayout] = useState<HomeWidgetConfig[]>(() => loadHomeLayout())
 
   const homeLayoutRef = useRef<HomeWidgetConfig[]>(homeLayout)
@@ -582,6 +699,19 @@ export function App() {
     return () => window.removeEventListener('prisme-memory-trim', onMemoryTrim)
   }, [])
 
+  const clearLeavingTab = useCallback((panelId?: NavTab) => {
+    setLeavingTab((prev) => {
+      if (!prev) return null
+      if (panelId && prev.id !== panelId) return prev
+      leavingTabRef.current = null
+      if (leavingTimerRef.current !== null) {
+        window.clearTimeout(leavingTimerRef.current)
+        leavingTimerRef.current = null
+      }
+      return null
+    })
+  }, [])
+
   const navigateToTab = useCallback(
     (
       requestedTab: NavTab,
@@ -589,6 +719,7 @@ export function App() {
         preserveReturn?: boolean
         preserveCompanionReturn?: boolean
         labSubTab?: LocalLabSubTab
+        allowOnDemandNetwork?: boolean
       }
     ) => {
       const currentTab = activeTabRef.current
@@ -597,7 +728,7 @@ export function App() {
         return
       }
       if (nextTab === 'network') {
-        if (!prefsRef.current.labEnabled) {
+        if (!prefsRef.current.labEnabled && !options?.allowOnDemandNetwork) {
           if (options?.labSubTab) {
             pendingLabSubTabRef.current = options.labSubTab
             labSubTabSeqRef.current += 1
@@ -631,9 +762,15 @@ export function App() {
         return
       }
 
+      const oldScrollY = typeof window !== 'undefined' ? window.scrollY : 0
       if (typeof window !== 'undefined') {
-        tabScrollRef.current[currentTab] = window.scrollY
+        tabScrollRef.current[currentTab] = oldScrollY
       }
+      const targetScrollY =
+        nextTab === 'companion' || nextTab === 'network'
+          ? 0
+          : (tabScrollRef.current[nextTab] ?? 0)
+      const scrollDeltaY = targetScrollY - oldScrollY
 
       if (!options?.preserveReturn) {
         returnTabRef.current = null
@@ -647,16 +784,29 @@ export function App() {
         }
       }
 
+      const useFade = (prefsRef.current.tabTransition ?? 'slide') === 'fade'
       let dir: -1 | 0 | 1
-      if (nextTab === 'network') {
-        dir = 1
-      } else if (currentTab === 'network') {
-        dir = -1
+      let enterClass: string
+      let exitClass: string
+      if (nextTab === 'network' || currentTab === 'network') {
+        dir = nextTab === 'network' ? 1 : -1
+        enterClass = 'prisme-page-enter-fade'
+        exitClass = 'prisme-page-exit-fade'
       } else {
         const items = navItemsRef.current
         const oldIdx = items.findIndex((item) => item.id === currentTab)
         const newIdx = items.findIndex((item) => item.id === nextTab)
         dir = oldIdx >= 0 && newIdx >= 0 && newIdx !== oldIdx ? (newIdx > oldIdx ? 1 : -1) : 0
+        if (useFade || dir === 0) {
+          enterClass = 'prisme-page-enter-fade'
+          exitClass = 'prisme-page-exit-fade'
+        } else if (dir > 0) {
+          enterClass = 'prisme-page-enter-right'
+          exitClass = 'prisme-page-exit-left'
+        } else {
+          enterClass = 'prisme-page-enter-left'
+          exitClass = 'prisme-page-exit-right'
+        }
       }
 
       if (
@@ -677,25 +827,58 @@ export function App() {
         window.clearTimeout(tabSettleTimerRef.current)
         tabSettleTimerRef.current = null
       }
-      if (!prefsRef.current.reducedEffects && !prefersReducedMotion()) {
+      if (leavingTimerRef.current !== null) {
+        window.clearTimeout(leavingTimerRef.current)
+        leavingTimerRef.current = null
+      }
+
+      const reducedMotion = prefersReducedMotion()
+      const skipDualExit = prefsRef.current.reducedEffects || reducedMotion
+
+      if (leavingTabRef.current?.id === nextTab) {
+        leavingTabRef.current = null
+        setLeavingTab(null)
+      }
+
+      if (skipDualExit) {
+        leavingTabRef.current = null
+        setLeavingTab(null)
+        setTabSettled(true)
+        if (reducedMotion) {
+          setTabTransitionClass(null)
+        } else {
+          setTabTransitionClass(enterClass)
+          tabSettleTimerRef.current = window.setTimeout(() => {
+            tabSettleTimerRef.current = null
+            setTabTransitionClass(null)
+          }, 460)
+        }
+      } else {
         if (typeof window !== 'undefined') {
           ;(window as unknown as { __prismeTabTransitionUntil?: number }).__prismeTabTransitionUntil =
-            Date.now() + 300
+            Date.now() + 480
         }
+        const nextLeaving = { id: currentTab, exitClass, scrollDeltaY }
+        leavingTabRef.current = nextLeaving
+        setLeavingTab(nextLeaving)
+        leavingTimerRef.current = window.setTimeout(() => {
+          leavingTimerRef.current = null
+          clearLeavingTab(currentTab)
+        }, 460)
         setTabSettled(false)
+        setTabTransitionClass(enterClass)
         tabSettleTimerRef.current = window.setTimeout(() => {
           tabSettleTimerRef.current = null
           setTabSettled(true)
-        }, 280)
-      } else {
-        setTabSettled(true)
+          setTabTransitionClass(null)
+        }, 460)
       }
+
       setNavDirection(dir)
-      setPageAnimating(dir !== 0 && !prefersReducedMotion())
       activeTabRef.current = nextTab
       setActiveTab(nextTab)
     },
-    []
+    [clearLeavingTab]
   )
 
   // Synchronous pre-paint scroll restoration prevents 1-frame scroll jumps & spurious Live2D scroll pauses
@@ -713,17 +896,11 @@ export function App() {
     window.scrollTo({ top: targetY, behavior: 'auto' })
   }, [activeTab])
 
-  // Safety fallback to guarantee page-enter animation class is cleared even if animationend does not fire
+  // Cancel any in-flight tab transition classes if user switches Slide/Fade or Lite Mode mid-animation
   useEffect(() => {
-    if (!pageAnimating) return
-    const timer = window.setTimeout(() => setPageAnimating(false), 340)
-    return () => window.clearTimeout(timer)
-  }, [pageAnimating, activeTab])
-
-  // Cancel any in-flight tab-enter class if user switches Slide/Fade mid-animation
-  useEffect(() => {
-    setPageAnimating(false)
-  }, [prefs.tabTransition])
+    setTabTransitionClass(null)
+    clearLeavingTab()
+  }, [prefs.tabTransition, prefs.reducedEffects, clearLeavingTab])
 
   const openSettingsCategory = useCallback(
     (category: SettingsCategory) => {
@@ -738,59 +915,87 @@ export function App() {
     [navigateToTab]
   )
 
+  const handleBackFromNetwork = useCallback(() => {
+    const candidate = networkReturnTabRef.current
+    const target: NavTab =
+      candidate && candidate !== 'network' && (candidate !== 'companion' || vpnSettingsRef.current.aiEnabled)
+        ? candidate
+        : 'overview'
+    navigateToTab(target)
+  }, [navigateToTab])
+
   const handleCompanionBack = useCallback(() => {
-    let target: NavTab =
+    const target: NavTab =
       companionReturnTabRef.current && companionReturnTabRef.current !== 'companion'
         ? companionReturnTabRef.current
         : 'overview'
-    if (target === 'network' && !prefsRef.current.labEnabled) {
-      target = 'settings'
-    }
     companionReturnTabRef.current = 'overview'
-    navigateToTab(target)
+    navigateToTab(
+      target,
+      target === 'network' ? { allowOnDemandNetwork: true } : undefined
+    )
   }, [navigateToTab])
 
   // If user disables AI Companion while on the dedicated Companion tab, fall back cleanly to Overview
   useEffect(() => {
     if (!vpnSettings.aiEnabled) {
       setVisitedTabs((prev) => (prev.companion ? { ...prev, companion: false } : prev))
+      if (leavingTabRef.current?.id === 'companion') {
+        clearLeavingTab('companion')
+      }
       if (activeTab === 'companion') {
         if (tabSettleTimerRef.current !== null) {
           window.clearTimeout(tabSettleTimerRef.current)
           tabSettleTimerRef.current = null
         }
+        clearLeavingTab()
         setTabSettled(true)
         setNavDirection(-1)
-        setPageAnimating(false)
+        setTabTransitionClass(null)
         activeTabRef.current = 'overview'
         setActiveTab('overview')
       }
     }
-  }, [vpnSettings.aiEnabled, activeTab])
+  }, [vpnSettings.aiEnabled, activeTab, clearLeavingTab])
 
-  // If Concord Lab is turned off while inside NetworkView (e.g. via prefs JSON import), exit back to Settings immediately
+  // If Concord Lab transitions from enabled -> disabled while inside NetworkView (e.g. via prefs JSON import), exit back to Settings
   useEffect(() => {
-    if (!prefs.labEnabled && activeTab === 'network') {
+    const wasEnabled = prevLabEnabledRef.current
+    prevLabEnabledRef.current = prefs.labEnabled
+    if (wasEnabled && !prefs.labEnabled && activeTab === 'network') {
       navigateToTab('settings')
     }
   }, [prefs.labEnabled, activeTab, navigateToTab])
 
-  const activePack = useMemo(
+  const handleSetPresetAvatarEnabled = useCallback((enabled: boolean) => {
+    setPresetAvatarEnabled(enabled)
+    savePresetAvatarEnabled(enabled)
+  }, [])
+
+  const customActivePack = useMemo(
     () => packs.find((p) => p.id === activePackId) ?? null,
     [packs, activePackId]
   )
 
-  const hasActivePackVisual = useMemo(
-    () => packHasCompanionVisual(activePack),
-    [activePack]
+  const effectiveActivePack = useMemo(
+    () => customActivePack ?? (presetAvatarEnabled ? BUILTIN_PRESET_PACK : null),
+    [customActivePack, presetAvatarEnabled]
   )
 
-  // Theme & accent sync (touches documentElement ONLY when themeMode/accent changes -> 0 invalidateAll storms on slider drags)
+  const hasActivePackVisual = useMemo(
+    () => packHasCompanionVisual(effectiveActivePack),
+    [effectiveActivePack]
+  )
+
+  // Theme & accent sync (touches documentElement ONLY when themeMode/accent changes -> 0 invalidateAll storms on slider drags).
+  // Built-in preset pack never overrides the user's chosen accent color.
   useEffect(() => {
+    const accentOverride =
+      effectiveActivePack?.source === 'preset' ? undefined : effectiveActivePack?.accentHex
     const sync = () => {
       const applied = applyThemeToDocument(
         { themeMode: prefs.themeMode, accentId: prefs.accentId },
-        activePack?.accentHex
+        accentOverride
       )
       setIsDark(applied.isDark)
       setAccentHex(applied.accentHex)
@@ -800,7 +1005,7 @@ export function App() {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', sync)
     return () => mq.removeEventListener('change', sync)
-  }, [prefs.themeMode, prefs.accentId, activePack?.accentHex])
+  }, [prefs.themeMode, prefs.accentId, effectiveActivePack?.source, effectiveActivePack?.accentHex])
 
   // Optical surface vars & Lite Mode write strictly to document.body (outside engine.ts documentElement style observer)
   useEffect(() => {
@@ -1179,7 +1384,7 @@ export function App() {
       }
 
       if (activeTabRef.current === 'network') {
-        navigateToTab('settings')
+        handleBackFromNetwork()
         return true
       }
 
@@ -1193,8 +1398,8 @@ export function App() {
         returnTabRef.current = null
         if (backTarget === 'companion' && !vpnSettingsRef.current.aiEnabled) {
           navigateToTab('overview')
-        } else if (backTarget === 'network' && !prefsRef.current.labEnabled) {
-          navigateToTab('settings')
+        } else if (backTarget === 'network') {
+          navigateToTab('network', { allowOnDemandNetwork: true, preserveCompanionReturn: true })
         } else {
           navigateToTab(backTarget, { preserveCompanionReturn: true })
         }
@@ -1208,7 +1413,7 @@ export function App() {
 
       return false
     })
-  }, [handleCompanionBack, navigateToTab])
+  }, [handleBackFromNetwork, handleCompanionBack, navigateToTab])
 
   useEffect(() => {
     concordRpc.getBridgeInfo()
@@ -1348,8 +1553,7 @@ export function App() {
   // Overview (stats + optional telemetry processMem), Network Lab (stats), or Settings > Core (processMem).
   // Keeps Settings > General / VPN / Appearance completely free of periodic 6s re-renders during scroll.
   useEffect(() => {
-    const shouldPollCoreStats =
-      activeTab === 'overview' || (activeTab === 'network' && prefs.labEnabled)
+    const shouldPollCoreStats = activeTab === 'overview' || activeTab === 'network'
     const shouldPollProcessMem =
       (activeTab === 'settings' && settingsCategory === 'core') ||
       (activeTab === 'overview' && telemetryVisible)
@@ -1377,7 +1581,7 @@ export function App() {
       window.clearTimeout(kickoff)
       window.clearInterval(timer)
     }
-  }, [activeTab, settingsCategory, prefs.labEnabled, telemetryVisible, applyProcessMem])
+  }, [activeTab, settingsCategory, telemetryVisible, applyProcessMem])
 
   // Capture last 15 log lines ONLY while Companion chat tab is open and foregrounded (0 overhead when closed/hidden/OFF)
   useEffect(() => {
@@ -2102,50 +2306,72 @@ export function App() {
   }, [reloadProfiles, refreshCoreSnapshot])
 
   const handleSelectProfile = useCallback(
-    (id: string) => {
-      const res = concordRpc.selectProfile(id)
-      if (!res.ok) {
-        notifyError(tRef.current('errors.profileActivateFailed'), { description: res.error })
-        return
+    async (id: string) => {
+      if (id === activeProfileIdRef.current) return
+      const seq = ++profileSwitchSeqRef.current
+      setSwitchingProfileId(id)
+      try {
+        const res = concordRpc.selectProfile(id)
+        if (seq !== profileSwitchSeqRef.current) return
+        if (!res.ok) {
+          notifyError(tRef.current('errors.profileActivateFailed'), { description: res.error })
+          return
+        }
+        reloadProfiles()
+        if (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED') {
+          await refreshCoreSnapshot()
+        }
+        if (seq !== profileSwitchSeqRef.current) return
+        notifySuccess(tRef.current('profiles.active'))
+      } finally {
+        if (seq === profileSwitchSeqRef.current) {
+          setSwitchingProfileId(null)
+        }
       }
-      reloadProfiles()
-      if (!concordRpc.isNative || vpnRef.current.state !== 'CONNECTED') {
-        void refreshCoreSnapshot()
-      }
-      notifySuccess(tRef.current('profiles.active'))
     },
     [reloadProfiles, refreshCoreSnapshot]
   )
 
   const handleRefreshProfile = useCallback(
     async (id: string) => {
-      const res = await concordRpc.refreshProfile(id)
-      if (!res.ok) {
-        notifyError(tRef.current('errors.profileRefreshFailed'), { description: res.error })
-        return
-      }
-      reloadProfiles()
-      if (id === activeProfileIdRef.current) {
-        activeProfileEpochRef.current += 1
-        autoProbeGenRef.current += 1
-        if (autoProbeResetTimerRef.current !== null) {
-          window.clearTimeout(autoProbeResetTimerRef.current)
-          autoProbeResetTimerRef.current = null
+      const refreshSeq = ++profileRefreshSeqRef.current
+      const switchSeqAtStart = profileSwitchSeqRef.current
+      setRefreshingProfileId(id)
+      try {
+        const res = await concordRpc.refreshProfile(id)
+        if (refreshSeq !== profileRefreshSeqRef.current) return
+        if (!res.ok) {
+          notifyError(tRef.current('errors.profileRefreshFailed'), { description: res.error })
+          return
         }
-        autoProbedRef.current = false
-        autoProbeInFlightRef.current = false
-        autoProbeCompletedRef.current = false
-        cancelActiveDelayTests()
-        delayTimesRef.current = {}
-        setDelays({})
-        resetProbeState()
-        if (concordRpc.isNative && vpnRef.current.state === 'CONNECTED') {
-          setProxyGroups({ order: [], groups: [], nodes: [] })
+        reloadProfiles()
+        if (id === activeProfileIdRef.current && switchSeqAtStart === profileSwitchSeqRef.current) {
+          activeProfileEpochRef.current += 1
+          autoProbeGenRef.current += 1
+          if (autoProbeResetTimerRef.current !== null) {
+            window.clearTimeout(autoProbeResetTimerRef.current)
+            autoProbeResetTimerRef.current = null
+          }
+          autoProbedRef.current = false
+          autoProbeInFlightRef.current = false
+          autoProbeCompletedRef.current = false
+          cancelActiveDelayTests()
+          delayTimesRef.current = {}
+          setDelays({})
+          resetProbeState()
+          if (concordRpc.isNative && vpnRef.current.state === 'CONNECTED') {
+            setProxyGroups({ order: [], groups: [], nodes: [] })
+          }
+          setAutoProbeTick((n) => n + 1)
+          await refreshCoreSnapshot()
         }
-        setAutoProbeTick((n) => n + 1)
-        void refreshCoreSnapshot()
+        if (refreshSeq !== profileRefreshSeqRef.current) return
+        notifySuccess(tRef.current('toast.profileUpdated'))
+      } finally {
+        if (refreshSeq === profileRefreshSeqRef.current) {
+          setRefreshingProfileId(null)
+        }
       }
-      notifySuccess(tRef.current('toast.profileUpdated'))
     },
     [reloadProfiles, cancelActiveDelayTests, resetProbeState, refreshCoreSnapshot]
   )
@@ -2157,6 +2383,16 @@ export function App() {
       if (!res.ok) {
         notifyError(tRef.current('errors.profileDeleteFailed'), { description: res.error })
         return
+      }
+      if (switchingProfileIdRef.current === id) {
+        profileSwitchSeqRef.current += 1
+        switchingProfileIdRef.current = null
+        setSwitchingProfileId(null)
+      }
+      if (refreshingProfileIdRef.current === id) {
+        profileRefreshSeqRef.current += 1
+        refreshingProfileIdRef.current = null
+        setRefreshingProfileId(null)
       }
       const listed = reloadProfiles()
       if (listed.profiles.length === 0) {
@@ -2349,7 +2585,7 @@ export function App() {
     stats,
     processMem,
     recentLogs: aiRecentLogs,
-    activePack,
+    activePack: effectiveActivePack,
     hasActivePackVisual,
   })
   aiSnapshotDepsRef.current = {
@@ -2382,7 +2618,7 @@ export function App() {
     stats,
     processMem,
     recentLogs: aiRecentLogs,
-    activePack,
+    activePack: effectiveActivePack,
     hasActivePackVisual,
   }
 
@@ -2774,6 +3010,20 @@ export function App() {
     notifyInfo(packId ? tRef.current('toast.packActivated') : tRef.current('toast.packRestored'))
   }, [])
 
+  const handleSelectPack = useCallback(
+    (packId: string | null) => {
+      if (packId === PRESET_HIME_PACK_ID) {
+        handleSetPresetAvatarEnabled(true)
+        if (activePackIdRef.current !== null) {
+          handleActivatePack(null)
+        }
+        return
+      }
+      handleActivatePack(packId)
+    },
+    [handleActivatePack, handleSetPresetAvatarEnabled]
+  )
+
   const handleDeletePack = useCallback((packId: string) => {
     if (concordRpc.isNative) {
       const res = concordRpc.deleteNativePack(packId)
@@ -2813,12 +3063,24 @@ export function App() {
     openSettingsCategory('general')
   }, [openSettingsCategory])
 
-  const handleOpenLab = useCallback(() => {
-    navigateToTab('network')
-  }, [navigateToTab])
+  const handleOpenNetworkInspector = useCallback(
+    (subTab: LocalLabSubTab) => {
+      const current = activeTabRef.current
+      if (current !== 'network') {
+        networkReturnTabRef.current = current
+      }
+      navigateToTab('network', {
+        labSubTab: subTab,
+        allowOnDemandNetwork: true,
+        preserveCompanionReturn: true,
+      })
+    },
+    [navigateToTab]
+  )
 
-  const handleBackToSettings = useCallback(() => {
-    navigateToTab('settings')
+  const handleOpenLab = useCallback(() => {
+    networkReturnTabRef.current = 'settings'
+    navigateToTab('network')
   }, [navigateToTab])
 
   const handleProbeServicesAction = useCallback(async () => {
@@ -2859,9 +3121,13 @@ export function App() {
         openSettingsCategory(settingsCategory)
         return
       }
+      if (tab === 'network' && labSubTab) {
+        handleOpenNetworkInspector(labSubTab)
+        return
+      }
       navigateToTab(tab, labSubTab ? { labSubTab } : undefined)
     },
-    [navigateToTab, openSettingsCategory]
+    [navigateToTab, openSettingsCategory, handleOpenNetworkInspector]
   )
 
   const handleResetAppearance = useCallback(() => {
@@ -2937,12 +3203,59 @@ export function App() {
     void concordRpc.getProcessMemoryInfoAsync().then(applyProcessMem).catch(() => {})
   }, [applyProcessMem])
 
-  const handleTabAnimationEnd = useCallback((e: React.AnimationEvent<HTMLDivElement>) => {
-    if (
-      e.target === e.currentTarget &&
-      (e.animationName === 'prisme-tab-shift' || e.animationName === 'prisme-tab-fade-in')
-    ) {
-      setPageAnimating(false)
+  const handlePanelAnimationEnd = useCallback(
+    (e: React.AnimationEvent<HTMLDivElement>, panelId: NavTab) => {
+      if (e.target !== e.currentTarget) return
+      if (leavingTabRef.current?.id === panelId) {
+        clearLeavingTab(panelId)
+        return
+      }
+      if (
+        e.animationName === 'prisme-tab-shift' ||
+        e.animationName === 'prisme-tab-fade-in'
+      ) {
+        setTabTransitionClass(null)
+      }
+    },
+    [clearLeavingTab]
+  )
+
+  const handleDockTabPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, tabId: NavTab) => {
+      if (e.button !== 0 || e.isPrimary === false) return
+      if (tabId !== activeTabRef.current) {
+        pointerSwitchedTabRef.current = tabId
+        navigateToTab(tabId)
+      } else {
+        pointerSwitchedTabRef.current = null
+      }
+    },
+    [navigateToTab]
+  )
+
+  const handleDockTabPointerCancel = useCallback(() => {
+    pointerSwitchedTabRef.current = null
+  }, [])
+
+  const handleDockTabClick = useCallback(
+    (tabId: NavTab) => {
+      if (pointerSwitchedTabRef.current === tabId) {
+        pointerSwitchedTabRef.current = null
+        return
+      }
+      pointerSwitchedTabRef.current = null
+      navigateToTab(tabId)
+    },
+    [navigateToTab]
+  )
+
+  useEffect(() => {
+    const clearStalePointerSwitch = () => {
+      pointerSwitchedTabRef.current = null
+    }
+    window.addEventListener('keydown', clearStalePointerSwitch, true)
+    return () => {
+      window.removeEventListener('keydown', clearStalePointerSwitch, true)
     }
   }, [])
 
@@ -2957,6 +3270,29 @@ export function App() {
   )
   const activeLangLabel =
     langOptions.find((opt) => opt.value === langPref)?.label ?? t('lang.autoShort')
+
+  const activeProfile = useMemo(
+    () => profiles.find((p) => p.id === activeProfileId) ?? null,
+    [profiles, activeProfileId]
+  )
+  const showHeaderProfileSwitcher = activeTab !== 'overview' && profiles.length >= 2
+  const isHeaderProfileBusy = Boolean(
+    switchingProfileId || (activeProfileId && refreshingProfileId === activeProfileId)
+  )
+  const liteProfileMenuOptions = useMemo(() => {
+    const opts = profiles.map((prof) => {
+      const meta = formatProfileQuickMeta(prof, locale)
+      return {
+        value: prof.id,
+        label: meta ? `${prof.name} · ${meta}` : prof.name,
+      }
+    })
+    if (activeProfile?.sourceUrl) {
+      opts.push({ value: '__refresh__', label: t('overview.profileUpdateCurrent') })
+    }
+    opts.push({ value: '__manage__', label: t('overview.profileManageAll') })
+    return opts
+  }, [profiles, locale, activeProfile?.sourceUrl, t])
 
   const handleLangTriggerKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -2984,29 +3320,64 @@ export function App() {
   useEffect(() => {
     if (isCompanionChatActive || appHidden) {
       setLangMenuOpen(false)
+      setProfileMenuOpen(false)
     }
   }, [isCompanionChatActive, appHidden])
   useEffect(() => {
     setLangMenuOpen(false)
+    setProfileMenuOpen(false)
   }, [prefs.reducedEffects])
+  useEffect(() => {
+    if (!showHeaderProfileSwitcher) {
+      setProfileMenuOpen(false)
+    }
+  }, [showHeaderProfileSwitcher])
 
   // Red line: NEVER hide mobile bottom dock or side rail while Companion view is active
   const showMobileBottomNav = true
-  const navOwner: NavTab = activeTab === 'network' ? 'settings' : activeTab
+  const networkOwnerCandidate =
+    networkReturnTabRef.current &&
+    networkReturnTabRef.current !== 'network' &&
+    navItems.some((item) => item.id === networkReturnTabRef.current)
+      ? networkReturnTabRef.current
+      : 'settings'
+  const navOwner: NavTab = activeTab === 'network' ? networkOwnerCandidate : activeTab
   const activeNavIdx = Math.max(
     0,
     navItems.findIndex((item) => item.id === navOwner)
   )
-  const useFadeTabMotion = (prefs.tabTransition ?? 'slide') === 'fade'
-  const pageEnterClass = pageAnimating
-    ? useFadeTabMotion
-      ? 'prisme-page-enter-fade'
-      : navDirection > 0
-        ? 'prisme-page-enter-right'
-        : navDirection < 0
-          ? 'prisme-page-enter-left'
-          : undefined
-    : undefined
+
+  const getKeepAlivePanelAttrs = (panelId: NavTab, extraClass = '') => {
+    const isActive = panelId === 'companion' ? isCompanionChatActive : activeTab === panelId
+    const isLeaving = !isActive && leavingTab?.id === panelId
+    const visible = isActive || isLeaving
+    const cls = isActive
+      ? ['relative z-[1]', extraClass, tabTransitionClass ?? ''].filter(Boolean).join(' ')
+      : isLeaving && leavingTab
+        ? [
+            'absolute inset-x-0 pointer-events-none select-none z-0',
+            extraClass,
+            leavingTab.exitClass,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : 'hidden'
+    return {
+      isActive,
+      isLeaving,
+      visible,
+      props: {
+        'data-tab-panel': isActive ? panelId : undefined,
+        'data-tab-direction': isActive ? navDirection : undefined,
+        hidden: !visible,
+        'aria-hidden': isLeaving ? (true as const) : undefined,
+        style: isLeaving && leavingTab ? { top: `${leavingTab.scrollDeltaY}px` } : undefined,
+        onAnimationEnd: (e: React.AnimationEvent<HTMLDivElement>) =>
+          handlePanelAnimationEnd(e, panelId),
+        className: cls,
+      },
+    }
+  }
 
   const activeChainLabel = useMemo(() => {
     if (primaryProxyView.chain.length <= 1) return undefined
@@ -3030,13 +3401,21 @@ export function App() {
           ? `${activeDelayMs}ms`
           : null
 
+  const overviewPanel = getKeepAlivePanelAttrs('overview')
+  const companionPanel = getKeepAlivePanelAttrs('companion', 'overflow-x-clip')
+  const proxiesPanel = getKeepAlivePanelAttrs('proxies')
+  const profilesPanel = getKeepAlivePanelAttrs('profiles')
+  const settingsPanel = getKeepAlivePanelAttrs('settings')
+  const networkPanel = getKeepAlivePanelAttrs('network')
+
   return (
     <div className="relative isolate min-h-dvh">
       <OpticalBackdrop
         isDark={isDark}
         intensity={prefs.backdropIntensity}
-        activePack={activePack}
+        activePack={effectiveActivePack}
         accentHex={accentHex}
+        appHidden={appHidden}
       />
 
       {/* Sticky Top Bar (hidden only during full-height Companion Chat which renders its own top bar) */}
@@ -3059,7 +3438,7 @@ export function App() {
                   className="size-full object-cover"
                 />
               </div>
-              <div className="min-w-0">
+              <div className={showHeaderProfileSwitcher ? 'hidden min-w-0 min-[520px]:block' : 'min-w-0'}>
                 <p className="truncate text-sm font-semibold tracking-tight">{t('app.name')}</p>
                 {vpn.state !== 'CONNECTED' && (
                   <p className="truncate text-[11px] text-[var(--prisme-ink-muted)]">
@@ -3069,7 +3448,7 @@ export function App() {
               </div>
             </div>
 
-            <div className="flex min-w-0 items-center gap-1.5 min-[400px]:gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 min-[400px]:gap-2">
               {/* Active exit node pill shown ONLY on non-Overview tabs (Overview Hero h1 owns it) */}
               {activeTab !== 'overview' && profiles.length > 0 && activeNodeName && (
                 <button
@@ -3106,22 +3485,218 @@ export function App() {
                 {concordRpc.isNative ? t('app.core.android') : t('app.core.demo')}
               </span>
 
-              {/* Unified Liquid Glass Capsule (1 shared WebGL2 host for language switcher + day/night toggle; 0-WebGL crystal twin in Lite/hidden) */}
+              {/* Multi-subscription quick switcher pill on non-Overview tabs when >= 2 profiles exist */}
+              {showHeaderProfileSwitcher &&
+                (headerCapsuleGlassLive ? (
+                  <GlassDropdownMenu open={profileMenuOpen} onOpenChange={setProfileMenuOpen}>
+                    <GlassDropdownMenuTrigger
+                      data-header-profile-switcher=""
+                      aria-label={t('overview.profileSwitchTitle')}
+                      className="!h-10 !gap-1.5 !px-3 text-xs font-semibold min-[400px]:text-[13px]"
+                    >
+                      <span className="max-w-[112px] truncate min-[400px]:max-w-[136px] sm:max-w-[164px]">
+                        {activeProfileName || t('overview.profileSwitchTitle')}
+                      </span>
+                      {isHeaderProfileBusy ? (
+                        <Loader2
+                          aria-hidden="true"
+                          className="!size-3.5 shrink-0 animate-spin opacity-80"
+                        />
+                      ) : (
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={`!size-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                            profileMenuOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      )}
+                    </GlassDropdownMenuTrigger>
+                    <GlassDropdownMenuContent
+                      align="end"
+                      sideOffset={10}
+                      className="!min-w-[216px] max-w-[min(280px,calc(100vw-24px))]"
+                    >
+                      {profiles.map((prof) => {
+                        const isCurrent = prof.id === activeProfileId
+                        const isBusyItem =
+                          switchingProfileId === prof.id || refreshingProfileId === prof.id
+                        const meta = formatProfileQuickMeta(prof, locale)
+                        return (
+                          <GlassDropdownMenuItem
+                            key={prof.id}
+                            onSelect={() => void handleSelectProfile(prof.id)}
+                            className={`!h-auto min-h-10 justify-between py-2 text-[13px] ${
+                              isCurrent ? 'font-semibold' : ''
+                            }`}
+                          >
+                            <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
+                              <span className="truncate">{prof.name}</span>
+                              {meta && (
+                                <span className="mt-0.5 truncate text-[11px] font-normal opacity-65">
+                                  {meta}
+                                </span>
+                              )}
+                            </span>
+                            {isBusyItem ? (
+                              <Loader2 aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
+                            ) : isCurrent ? (
+                              <Check aria-hidden="true" className="size-3.5 shrink-0" />
+                            ) : null}
+                          </GlassDropdownMenuItem>
+                        )
+                      })}
+                      <GlassDropdownMenuSeparator />
+                      {activeProfileId && (
+                        <GlassDropdownMenuItem
+                          disabled={!activeProfile?.sourceUrl || Boolean(refreshingProfileId)}
+                          onSelect={() => void handleRefreshProfile(activeProfileId)}
+                          className="text-[13px]"
+                        >
+                          <RefreshCw
+                            aria-hidden="true"
+                            className={`size-3.5 shrink-0 ${
+                              refreshingProfileId ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>{t('overview.profileUpdateCurrent')}</span>
+                        </GlassDropdownMenuItem>
+                      )}
+                      <GlassDropdownMenuItem
+                        onSelect={handleOpenProfiles}
+                        className="text-[13px]"
+                      >
+                        <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
+                        <span>{t('overview.profileManageAll')}</span>
+                      </GlassDropdownMenuItem>
+                    </GlassDropdownMenuContent>
+                  </GlassDropdownMenu>
+                ) : (
+                  <>
+                    <button
+                      ref={profileTriggerRef}
+                      type="button"
+                      data-header-profile-switcher=""
+                      aria-haspopup="listbox"
+                      aria-expanded={profileMenuOpen}
+                      aria-controls={profileListId}
+                      aria-label={t('overview.profileSwitchTitle')}
+                      onClick={() => setProfileMenuOpen((v) => !v)}
+                      className="crystal-capsule inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold whitespace-nowrap select-none hover:bg-black/[0.04] active:scale-[0.97] min-[400px]:text-[13px] dark:hover:bg-white/[0.08]"
+                    >
+                      <span className="max-w-[112px] truncate min-[400px]:max-w-[136px] sm:max-w-[164px]">
+                        {activeProfileName || t('overview.profileSwitchTitle')}
+                      </span>
+                      {isHeaderProfileBusy ? (
+                        <Loader2
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 animate-spin opacity-80"
+                        />
+                      ) : (
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={`size-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                            profileMenuOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      )}
+                    </button>
+                    <GlassPopoverMenu
+                      open={profileMenuOpen}
+                      onOpenChange={setProfileMenuOpen}
+                      anchorRef={profileTriggerRef}
+                      listId={profileListId}
+                      ariaLabel={t('overview.profileSwitchTitle')}
+                      align="end"
+                      minWidth={208}
+                      glassLive={false}
+                      options={liteProfileMenuOptions}
+                      value={activeProfileId ?? ''}
+                      onValueChange={(next) => {
+                        if (next === '__refresh__') {
+                          if (activeProfileId) void handleRefreshProfile(activeProfileId)
+                        } else if (next === '__manage__') {
+                          handleOpenProfiles()
+                        } else {
+                          void handleSelectProfile(next)
+                        }
+                      }}
+                    />
+                  </>
+                ))}
+
+              {/* Unified Liquid Glass Capsule: live <GlassDropdownMenu> wrapping <GlassButtonGroup> (shared WebGL2 anchor + gooey neck); 0-WebGL crystal twin in Lite/hidden */}
               {headerCapsuleGlassLive ? (
-                <GlassButtonGroup
-                  material="clear"
-                  size="md"
-                  aria-label={headerCapsuleAriaLabel}
-                  className="!p-0.5"
-                >
-                  <GlassButtonGroupItem
-                    asChild
-                    className="!h-10 !gap-1 !px-2.5 text-xs font-semibold min-[400px]:!px-3 min-[400px]:text-[13px]"
+                <GlassDropdownMenu open={langMenuOpen} onOpenChange={setLangMenuOpen}>
+                  <GlassButtonGroup
+                    material="clear"
+                    size="md"
+                    aria-label={headerCapsuleAriaLabel}
+                    className="!p-0.5"
+                  >
+                    <GlassDropdownMenuTrigger asChild>
+                      <GlassButtonGroupItem
+                        data-header-lang-trigger=""
+                        data-lang-switcher=""
+                        aria-label={t('a11y.selectLanguage')}
+                        className="!h-10 !gap-1 !px-2.5 text-xs font-semibold min-[400px]:!px-3 min-[400px]:text-[13px]"
+                      >
+                        <Languages className="hidden !size-3.5 shrink-0 min-[400px]:inline-block" />
+                        <span>{activeLangLabel}</span>
+                        <ChevronDown
+                          className={`!size-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                            langMenuOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </GlassButtonGroupItem>
+                    </GlassDropdownMenuTrigger>
+                    <GlassButtonGroupSeparator />
+                    <GlassButtonGroupItem
+                      data-header-theme-toggle=""
+                      aria-label={isDark ? t('app.theme.toLight') : t('app.theme.toDark')}
+                      onClick={() => updatePrefs({ themeMode: isDark ? 'light' : 'dark' })}
+                      className="!h-10 !w-10 !px-0"
+                    >
+                      {isDark ? (
+                        <Sun className="size-4 text-amber-300" />
+                      ) : (
+                        <Moon className="size-4" />
+                      )}
+                    </GlassButtonGroupItem>
+                  </GlassButtonGroup>
+                  <GlassDropdownMenuContent
+                    align="end"
+                    sideOffset={10}
+                    className="!min-w-[148px]"
+                  >
+                    {langOptions.map((opt) => {
+                      const selected = opt.value === langPref
+                      return (
+                        <GlassDropdownMenuItem
+                          key={opt.value}
+                          onSelect={() => setLangPref(opt.value)}
+                          className={`justify-between text-[13px] ${
+                            selected ? 'font-semibold' : ''
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {selected && <Check aria-hidden="true" className="size-3.5 shrink-0" />}
+                        </GlassDropdownMenuItem>
+                      )
+                    })}
+                  </GlassDropdownMenuContent>
+                </GlassDropdownMenu>
+              ) : (
+                <>
+                  <div
+                    role="group"
+                    aria-label={headerCapsuleAriaLabel}
+                    className="crystal-capsule inline-flex shrink-0 items-center rounded-full p-0.5 font-semibold whitespace-nowrap select-none"
                   >
                     <button
                       ref={langTriggerRef}
                       type="button"
                       data-header-lang-trigger=""
+                      data-lang-switcher=""
                       aria-haspopup="listbox"
                       aria-expanded={langMenuOpen}
                       aria-controls={langListId}
@@ -3131,98 +3706,56 @@ export function App() {
                         setLangInitialActiveIndex(undefined)
                         setLangMenuOpen((v) => !v)
                       }}
+                      className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs font-semibold text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] min-[400px]:px-3 min-[400px]:text-[13px] dark:hover:bg-white/[0.08]"
                     >
-                      <Languages className="hidden !size-3.5 shrink-0 min-[400px]:inline-block" />
+                      <Languages className="hidden size-3.5 shrink-0 min-[400px]:inline-block" />
                       <span>{activeLangLabel}</span>
                       <ChevronDown
-                        className={`!size-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                        className={`size-3 shrink-0 opacity-70 transition-transform duration-150 ${
                           langMenuOpen ? 'rotate-180' : ''
                         }`}
                       />
                     </button>
-                  </GlassButtonGroupItem>
-                  <GlassButtonGroupSeparator />
-                  <GlassButtonGroupItem
-                    data-header-theme-toggle=""
-                    aria-label={isDark ? t('app.theme.toLight') : t('app.theme.toDark')}
-                    onClick={() => updatePrefs({ themeMode: isDark ? 'light' : 'dark' })}
-                    className="!h-10 !w-10 !px-0"
-                  >
-                    {isDark ? (
-                      <Sun className="size-4 text-amber-300" />
-                    ) : (
-                      <Moon className="size-4" />
-                    )}
-                  </GlassButtonGroupItem>
-                </GlassButtonGroup>
-              ) : (
-                <div
-                  role="group"
-                  aria-label={headerCapsuleAriaLabel}
-                  className="crystal-capsule inline-flex shrink-0 items-center rounded-full p-0.5 font-semibold whitespace-nowrap select-none"
-                >
-                  <button
-                    ref={langTriggerRef}
-                    type="button"
-                    data-header-lang-trigger=""
-                    aria-haspopup="listbox"
-                    aria-expanded={langMenuOpen}
-                    aria-controls={langListId}
-                    aria-label={t('a11y.selectLanguage')}
-                    onKeyDown={handleLangTriggerKeyDown}
-                    onClick={() => {
-                      setLangInitialActiveIndex(undefined)
-                      setLangMenuOpen((v) => !v)
-                    }}
-                    className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2.5 text-xs font-semibold text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] min-[400px]:px-3 min-[400px]:text-[13px] dark:hover:bg-white/[0.08]"
-                  >
-                    <Languages className="hidden size-3.5 shrink-0 min-[400px]:inline-block" />
-                    <span>{activeLangLabel}</span>
-                    <ChevronDown
-                      className={`size-3 shrink-0 opacity-70 transition-transform duration-150 ${
-                        langMenuOpen ? 'rotate-180' : ''
-                      }`}
+                    <span
+                      role="separator"
+                      aria-orientation="vertical"
+                      className="mx-0.5 h-4 w-px shrink-0 bg-current opacity-20"
                     />
-                  </button>
-                  <span
-                    role="separator"
-                    aria-orientation="vertical"
-                    className="mx-0.5 h-4 w-px shrink-0 bg-current opacity-20"
-                  />
-                  <button
-                    type="button"
-                    data-header-theme-toggle=""
-                    aria-label={isDark ? t('app.theme.toLight') : t('app.theme.toDark')}
-                    onClick={() => updatePrefs({ themeMode: isDark ? 'light' : 'dark' })}
-                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full px-0 text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
-                  >
-                    {isDark ? (
-                      <Sun className="size-4 text-amber-300" />
-                    ) : (
-                      <Moon className="size-4" />
-                    )}
-                  </button>
-                </div>
-              )}
+                    <button
+                      type="button"
+                      data-header-theme-toggle=""
+                      aria-label={isDark ? t('app.theme.toLight') : t('app.theme.toDark')}
+                      onClick={() => updatePrefs({ themeMode: isDark ? 'light' : 'dark' })}
+                      className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full px-0 text-[var(--prisme-ink)] transition-[transform,background-color] duration-150 hover:bg-black/[0.04] active:scale-[0.97] dark:hover:bg-white/[0.08]"
+                    >
+                      {isDark ? (
+                        <Sun className="size-4 text-amber-300" />
+                      ) : (
+                        <Moon className="size-4" />
+                      )}
+                    </button>
+                  </div>
 
-              <GlassPopoverMenu
-                open={langMenuOpen}
-                onOpenChange={setLangMenuOpen}
-                anchorRef={langTriggerRef}
-                listId={langListId}
-                ariaLabel={t('a11y.selectLanguage')}
-                align="end"
-                minWidth={116}
-                glassLive={!prefs.reducedEffects && !appHidden}
-                initialActiveIndex={langInitialActiveIndex}
-                options={langOptions}
-                value={langPref}
-                onValueChange={(next) => {
-                  if (isValidLanguagePreference(next)) {
-                    setLangPref(next)
-                  }
-                }}
-              />
+                  <GlassPopoverMenu
+                    open={langMenuOpen}
+                    onOpenChange={setLangMenuOpen}
+                    anchorRef={langTriggerRef}
+                    listId={langListId}
+                    ariaLabel={t('a11y.selectLanguage')}
+                    align="end"
+                    minWidth={116}
+                    glassLive={false}
+                    initialActiveIndex={langInitialActiveIndex}
+                    options={langOptions}
+                    value={langPref}
+                    onValueChange={(next) => {
+                      if (isValidLanguagePreference(next)) {
+                        setLangPref(next)
+                      }
+                    }}
+                  />
+                </>
+              )}
             </div>
           </div>
         </header>
@@ -3258,6 +3791,7 @@ export function App() {
             <div
               role="tablist"
               aria-orientation="vertical"
+              data-instant-dock=""
               data-glass-host={railLensEnabled ? '' : undefined}
               className="relative isolate flex flex-col"
             >
@@ -3274,7 +3808,7 @@ export function App() {
                   aria-hidden="true"
                   data-rail-nav-indicator=""
                   data-active-index={activeNavIdx}
-                  className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px] duration-[280ms] ease-[var(--ease-glass-spring)] motion-reduce:transition-none"
+                  className="prisme-rail-indicator pointer-events-none absolute inset-x-0 top-0 z-0 p-[2px] motion-reduce:transition-none"
                   style={
                     {
                       height: `calc(100% / ${navItems.length})`,
@@ -3297,14 +3831,17 @@ export function App() {
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    data-dock-btn=""
                     data-nav-tab={item.id}
-                    onClick={() => navigateToTab(item.id)}
+                    onPointerDown={(e) => handleDockTabPointerDown(e, item.id)}
+                    onPointerCancel={handleDockTabPointerCancel}
+                    onClick={() => handleDockTabClick(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`relative z-10 flex h-[60px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-[18px] px-0.5 py-1 text-center text-[10px] font-medium ${
+                    className={`relative z-10 flex h-[60px] w-full cursor-pointer items-center justify-center rounded-[18px] px-0.5 py-1 text-center text-[10px] font-medium ${
                       railLensEnabled
                         ? 'transition-transform duration-150 ease-out'
                         : 'transition-[transform,color] duration-[200ms] ease-out'
-                    } [[data-glass-moving]_&]:transition-none active:scale-[0.97] lg:h-[48px] lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5 lg:py-0 lg:text-left lg:text-sm ${
+                    } [[data-glass-moving]_&]:transition-none lg:h-[48px] lg:justify-start lg:px-3.5 lg:py-0 lg:text-left lg:text-sm ${
                       active
                         ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                         : 'text-[var(--prisme-ink-muted)]'
@@ -3317,44 +3854,49 @@ export function App() {
                         className="crystal-nav-highlight pointer-events-none absolute inset-[2px] rounded-[16px] [[data-glass-moving]_&]:!opacity-0"
                       />
                     )}
-                    {/* Uniform fixed 28px icon slot encloses the Companion jewel cleanly with 0px baseline shift */}
-                    <span className="relative z-20 inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center lg:size-7">
-                      {isCompanionItem ? (
-                        <span
-                          data-companion-jewel="rail"
-                          data-companion-active={active ? 'true' : 'false'}
-                        >
-                          <Icon className="size-[16px] shrink-0 lg:size-4" />
-                        </span>
-                      ) : (
-                        <Icon
-                          className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none lg:size-4 ${
-                            active ? '-translate-y-[0.5px] scale-[1.06]' : ''
-                          }`}
-                        />
-                      )}
-                    </span>
                     <span
-                      className={`relative z-20 max-w-full truncate leading-tight tracking-tight [font-feature-settings:'palt'] lg:hidden ${
-                        isCompanionItem
-                          ? active
-                            ? 'font-semibold'
-                            : 'font-semibold text-[var(--prisme-ink)]'
-                          : ''
-                      }`}
+                      data-dock-tab-inner=""
+                      className="prisme-dock-inner relative z-20 flex w-full min-w-0 flex-col items-center justify-center gap-1 lg:flex-row lg:justify-start lg:gap-3"
                     >
-                      {t(item.shortKey)}
-                    </span>
-                    <span
-                      className={`relative z-20 hidden truncate lg:inline ${
-                        isCompanionItem
-                          ? active
-                            ? 'font-semibold'
-                            : 'font-semibold text-[var(--prisme-ink)]'
-                          : ''
-                      }`}
-                    >
-                      {t(item.labelKey)}
+                      {/* Uniform fixed 28px icon slot encloses the Companion jewel cleanly with 0px baseline shift */}
+                      <span className="relative inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center lg:size-7">
+                        {isCompanionItem ? (
+                          <span
+                            data-companion-jewel="rail"
+                            data-companion-active={active ? 'true' : 'false'}
+                          >
+                            <Icon className="size-[16px] shrink-0 lg:size-4" />
+                          </span>
+                        ) : (
+                          <Icon
+                            className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none lg:size-4 ${
+                              active ? '-translate-y-[0.5px] scale-[1.06]' : ''
+                            }`}
+                          />
+                        )}
+                      </span>
+                      <span
+                        className={`max-w-full truncate leading-tight tracking-tight [font-feature-settings:'palt'] lg:hidden ${
+                          isCompanionItem
+                            ? active
+                              ? 'font-semibold'
+                              : 'font-semibold text-[var(--prisme-ink)]'
+                            : ''
+                        }`}
+                      >
+                        {t(item.shortKey)}
+                      </span>
+                      <span
+                        className={`hidden truncate lg:inline ${
+                          isCompanionItem
+                            ? active
+                              ? 'font-semibold'
+                              : 'font-semibold text-[var(--prisme-ink)]'
+                            : ''
+                        }`}
+                      >
+                        {t(item.labelKey)}
+                      </span>
                     </span>
                   </button>
                 )
@@ -3363,22 +3905,15 @@ export function App() {
           </nav>
         </aside>
 
-        <main className="min-w-0 flex-1 overflow-x-clip">
+        <main className="relative min-w-0 flex-1 overflow-x-clip">
           {/* Keep-Alive Overview: stays mounted across non-Companion tabs for instant 120Hz revisit;
               pauses traffic/Live2D rAF when hidden and suspends Live2D when Companion owns the sole WebGL context */}
-          <div
-            data-keep-alive-tab="overview"
-            data-tab-panel={activeTab === 'overview' ? 'overview' : undefined}
-            data-tab-direction={activeTab === 'overview' ? navDirection : undefined}
-            hidden={activeTab !== 'overview'}
-            onAnimationEnd={handleTabAnimationEnd}
-            className={activeTab === 'overview' ? pageEnterClass : 'hidden'}
-          >
+          <div data-keep-alive-tab="overview" {...overviewPanel.props}>
             <OverviewView
-              isActive={activeTab === 'overview'}
+              isActive={overviewPanel.isActive}
               tabSettled={tabSettled}
               appHidden={appHidden}
-              suspendLive2d={isCompanionChatActive}
+              suspendLive2d={isCompanionChatActive || leavingTab?.id === 'companion'}
               activeChainLabel={activeChainLabel}
               onEnableLocalCompanion={handleEnableLocalCompanion}
               vpn={vpn}
@@ -3391,6 +3926,10 @@ export function App() {
               outboundIp={outboundIp}
               probingIp={probingIp}
               profilesCount={profiles.length}
+              profiles={profiles}
+              activeProfileId={activeProfileId}
+              switchingProfileId={switchingProfileId}
+              refreshingProfileId={refreshingProfileId}
               activeProfileName={activeProfileName}
               activeNodeName={activeNodeName}
               selectableGroupNow={primaryProxyView.selectableGroup?.now ?? ''}
@@ -3398,7 +3937,7 @@ export function App() {
               favoriteNodes={favoriteNodes}
               fastestAltNode={fastestAltNode}
               aiEnabled={vpnSettings.aiEnabled}
-              activePack={activePack}
+              activePack={effectiveActivePack}
               accentHex={accentHex}
               isDark={isDark}
               prefs={prefs}
@@ -3420,6 +3959,10 @@ export function App() {
               onOpenStudio={handleOpenAppearance}
               onOpenProxies={handleOpenProxies}
               onOpenProfiles={handleOpenProfiles}
+              onSelectProfile={handleSelectProfile}
+              onRefreshProfile={handleRefreshProfile}
+              onManageProfiles={handleOpenProfiles}
+              onOpenNetworkInspector={handleOpenNetworkInspector}
               onSwitchNode={handleSwitchNode}
               onOpenAiChat={handleOpenAiChat}
             />
@@ -3427,17 +3970,7 @@ export function App() {
 
           {/* Dedicated Keep-Alive Companion Chat inside <main> so >=720px side rail & <720px dock stay visible */}
           {vpnSettings.aiEnabled && visitedTabs.companion && (
-            <div
-              key="companion"
-              data-keep-alive-tab="companion"
-              data-tab-panel={isCompanionChatActive ? 'companion' : undefined}
-              data-tab-direction={isCompanionChatActive ? navDirection : undefined}
-              hidden={!isCompanionChatActive}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={
-                isCompanionChatActive ? `overflow-x-clip ${pageEnterClass ?? ''}` : 'hidden'
-              }
-            >
+            <div key="companion" data-keep-alive-tab="companion" {...companionPanel.props}>
               <TabErrorBoundary
                 resetKey={activeTab}
                 fallbackLabel={t('status.error')}
@@ -3446,10 +3979,16 @@ export function App() {
                 <Suspense fallback={<div className="min-h-[240px]" />}>
                   <CompanionTabHost
                     hasPackVisual={hasActivePackVisual}
-                    isActive={isCompanionChatActive}
+                    isActive={companionPanel.isActive}
                     tabSettled={tabSettled}
                     appHidden={appHidden}
-                    activePack={activePack}
+                    activePack={effectiveActivePack}
+                    presetAvatarEnabled={presetAvatarEnabled}
+                    builtinPresetPack={BUILTIN_PRESET_PACK}
+                    installedPacks={packs}
+                    customActivePackId={customActivePack?.id ?? null}
+                    onSelectPack={handleSelectPack}
+                    onSetPresetAvatarEnabled={handleSetPresetAvatarEnabled}
                     vpnState={vpn.state}
                     vpnSettings={vpnSettings}
                     accentHex={accentHex}
@@ -3482,14 +4021,7 @@ export function App() {
 
           {/* Keep-Alive lazy-mounted non-Live2D tabs: zero remount spikes & zero 1Hz background re-renders */}
           {visitedTabs.proxies && (
-            <div
-              data-keep-alive-tab="proxies"
-              data-tab-panel={activeTab === 'proxies' ? 'proxies' : undefined}
-              data-tab-direction={activeTab === 'proxies' ? navDirection : undefined}
-              hidden={activeTab !== 'proxies'}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={activeTab === 'proxies' ? pageEnterClass : 'hidden'}
-            >
+            <div data-keep-alive-tab="proxies" {...proxiesPanel.props}>
               <TabErrorBoundary
                 resetKey={activeTab}
                 fallbackLabel={t('status.error')}
@@ -3497,7 +4029,7 @@ export function App() {
               >
                 <Suspense fallback={<div className="min-h-[240px]" />}>
                   <ProxiesView
-                    isActive={activeTab === 'proxies'}
+                    isActive={proxiesPanel.isActive}
                     tabSettled={tabSettled}
                     appHidden={appHidden}
                     reducedEffects={prefs.reducedEffects}
@@ -3525,14 +4057,7 @@ export function App() {
           )}
 
           {visitedTabs.profiles && (
-            <div
-              data-keep-alive-tab="profiles"
-              data-tab-panel={activeTab === 'profiles' ? 'profiles' : undefined}
-              data-tab-direction={activeTab === 'profiles' ? navDirection : undefined}
-              hidden={activeTab !== 'profiles'}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={activeTab === 'profiles' ? pageEnterClass : 'hidden'}
-            >
+            <div data-keep-alive-tab="profiles" {...profilesPanel.props}>
               <TabErrorBoundary
                 resetKey={activeTab}
                 fallbackLabel={t('status.error')}
@@ -3540,7 +4065,7 @@ export function App() {
               >
                 <Suspense fallback={<div className="min-h-[240px]" />}>
                   <ProfilesBypassView
-                    isActive={activeTab === 'profiles'}
+                    isActive={profilesPanel.isActive}
                     tabSettled={tabSettled}
                     appHidden={appHidden}
                     reducedEffects={prefs.reducedEffects}
@@ -3573,15 +4098,9 @@ export function App() {
             </div>
           )}
 
-          {/* Concord Lab (Settings sub-route): completely unmounted whenever inactive or opted out (0 RAM / 0 RPC / 0 WebGL) */}
-          {activeTab === 'network' && prefs.labEnabled && (
-            <div
-              key="network"
-              data-tab-panel="network"
-              data-tab-direction={navDirection}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={pageEnterClass}
-            >
+          {/* Concord Lab / On-Demand Network Inspector: mounted ONLY while active or exiting (0 idle RAM / 0 streams) */}
+          {(activeTab === 'network' || leavingTab?.id === 'network') && (
+            <div key="network" {...networkPanel.props}>
               <TabErrorBoundary
                 resetKey={activeTab}
                 fallbackLabel={t('status.error')}
@@ -3589,12 +4108,12 @@ export function App() {
               >
                 <Suspense fallback={<div className="min-h-[240px]" />}>
                   <NetworkView
-                    isActive={activeTab === 'network' && prefs.labEnabled}
+                    isActive={networkPanel.isActive}
                     tabSettled={tabSettled}
                     appHidden={appHidden}
                     reducedEffects={prefs.reducedEffects}
                     initialSubTabSignal={labSubTabSignal}
-                    onBackToSettings={handleBackToSettings}
+                    onBackToSettings={handleBackFromNetwork}
                     connections={EMPTY_CONNECTIONS}
                     rulesCount={effectiveRulesCount}
                     onRulesCountChange={setRulesCount}
@@ -3625,14 +4144,7 @@ export function App() {
           )}
 
           {visitedTabs.settings && (
-            <div
-              data-keep-alive-tab="settings"
-              data-tab-panel={activeTab === 'settings' ? 'settings' : undefined}
-              data-tab-direction={activeTab === 'settings' ? navDirection : undefined}
-              hidden={activeTab !== 'settings'}
-              onAnimationEnd={handleTabAnimationEnd}
-              className={activeTab === 'settings' ? pageEnterClass : 'hidden'}
-            >
+            <div data-keep-alive-tab="settings" {...settingsPanel.props}>
               <TabErrorBoundary
                 resetKey={activeTab}
                 fallbackLabel={t('status.error')}
@@ -3640,7 +4152,7 @@ export function App() {
               >
                 <Suspense fallback={<div className="min-h-[240px]" />}>
                   <SettingsView
-                    isActive={activeTab === 'settings'}
+                    isActive={settingsPanel.isActive}
                     tabSettled={tabSettled}
                     appHidden={appHidden}
                     vpnState={vpn.state}
@@ -3658,12 +4170,16 @@ export function App() {
                     accentHex={accentHex}
                     packs={packs}
                     activePackId={activePackId}
+                    presetAvatarEnabled={presetAvatarEnabled}
+                    onSetPresetAvatarEnabled={handleSetPresetAvatarEnabled}
+                    builtinPresetPack={BUILTIN_PRESET_PACK}
                     bypassCount={bypassPackages.length}
                     isNative={concordRpc.isNative}
                     savedAt={settingsSavedAt}
                     labCardFocusSeq={labCardFocusSeq}
                     onConsumeLabCardFocus={handleConsumeLabCardFocus}
                     onOpenLab={handleOpenLab}
+                    onOpenNetworkInspector={handleOpenNetworkInspector}
                     onUpdatePrefs={updatePrefs}
                     onUpdateVpnSettings={handleUpdateVpnSettings}
                     onRefreshVpnSettings={handleRefreshVpnSettings}
@@ -3708,6 +4224,7 @@ export function App() {
           <div
             role="tablist"
             aria-orientation="horizontal"
+            data-instant-dock=""
             data-glass-host={mobileLensEnabled ? '' : undefined}
             className={`relative isolate grid gap-0 ${
               navItems.length === 5 ? 'grid-cols-5' : 'grid-cols-4'
@@ -3727,7 +4244,7 @@ export function App() {
                 aria-hidden="true"
                 data-mobile-nav-indicator=""
                 data-active-index={activeNavIdx}
-                className="prisme-nav-indicator pointer-events-none absolute inset-y-0 left-0 z-0 p-[2px] duration-[280ms] ease-[var(--ease-glass-spring)] motion-reduce:transition-none"
+                className="prisme-nav-indicator pointer-events-none absolute inset-y-0 left-0 z-0 p-[2px] motion-reduce:transition-none"
                 style={
                   {
                     width: `calc(100% / ${navItems.length})`,
@@ -3750,14 +4267,17 @@ export function App() {
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  data-dock-btn=""
                   data-mobile-nav-tab={item.id}
-                  onClick={() => navigateToTab(item.id)}
+                  onPointerDown={(e) => handleDockTabPointerDown(e, item.id)}
+                  onPointerCancel={handleDockTabPointerCancel}
+                  onClick={() => handleDockTabClick(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`relative z-10 flex h-[56px] min-w-0 cursor-pointer flex-col items-center justify-center gap-[2px] rounded-[22px] px-0 py-1 text-[10px] font-medium ${
+                  className={`relative z-10 flex h-[56px] min-w-0 cursor-pointer items-center justify-center rounded-[22px] px-0 py-1 text-[10px] font-medium ${
                     mobileLensEnabled
                       ? 'transition-transform duration-150 ease-out'
                       : 'transition-[transform,color] duration-[200ms] ease-out'
-                  } [[data-glass-moving]_&]:transition-none active:scale-[0.97] sm:text-[11px] ${
+                  } [[data-glass-moving]_&]:transition-none sm:text-[11px] ${
                     active
                       ? 'text-[var(--prisme-accent-ink)] [[data-glass-traveling]_&]:text-[var(--prisme-ink-muted)]'
                       : 'text-[var(--prisme-ink-muted)]'
@@ -3770,33 +4290,38 @@ export function App() {
                       className="crystal-nav-highlight pointer-events-none absolute inset-[2px] rounded-[20px] [[data-glass-moving]_&]:!opacity-0"
                     />
                   )}
-                  {/* Uniform 30px icon slot encloses the 30px Companion jewel cleanly and aligns all 5 tab labels on one baseline */}
-                  <span className="relative z-20 inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center">
-                    {isCompanionItem ? (
-                      <span
-                        data-companion-jewel="mobile"
-                        data-companion-active={active ? 'true' : 'false'}
-                      >
-                        <Icon className="size-[16px] shrink-0" />
-                      </span>
-                    ) : (
-                      <Icon
-                        className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none ${
-                          active ? '-translate-y-[0.5px] scale-[1.06]' : ''
-                        }`}
-                      />
-                    )}
-                  </span>
                   <span
-                    className={`relative z-20 max-w-full truncate whitespace-nowrap leading-tight tracking-tight [font-feature-settings:'palt'] ${
-                      isCompanionItem
-                        ? active
-                          ? 'font-semibold'
-                          : 'font-semibold text-[var(--prisme-ink)]'
-                        : ''
-                    }`}
+                    data-dock-tab-inner=""
+                    className="prisme-dock-inner relative z-20 flex w-full min-w-0 flex-col items-center justify-center gap-[2px]"
                   >
-                    {t(item.shortKey)}
+                    {/* Uniform 30px icon slot encloses the 30px Companion jewel cleanly and aligns all 5 tab labels on one baseline */}
+                    <span className="relative inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center">
+                      {isCompanionItem ? (
+                        <span
+                          data-companion-jewel="mobile"
+                          data-companion-active={active ? 'true' : 'false'}
+                        >
+                          <Icon className="size-[16px] shrink-0" />
+                        </span>
+                      ) : (
+                        <Icon
+                          className={`size-[18px] shrink-0 transition-transform duration-[280ms] ease-[var(--ease-glass-spring)] [[data-glass-moving]_&]:transition-none ${
+                            active ? '-translate-y-[0.5px] scale-[1.06]' : ''
+                          }`}
+                        />
+                      )}
+                    </span>
+                    <span
+                      className={`max-w-full truncate whitespace-nowrap leading-tight tracking-tight [font-feature-settings:'palt'] ${
+                        isCompanionItem
+                          ? active
+                            ? 'font-semibold'
+                            : 'font-semibold text-[var(--prisme-ink)]'
+                          : ''
+                      }`}
+                    >
+                      {t(item.shortKey)}
+                    </span>
                   </span>
                 </button>
               )
@@ -3807,7 +4332,7 @@ export function App() {
 
       {/* Explicit Deep Link Subscription Import Confirmation Dialog (NEVER auto-imports) */}
       <GlassDialog
-        open={pendingDeepLink !== null}
+        open={!appHidden && pendingDeepLink !== null}
         onOpenChange={(open) => {
           if (!open && !importingDeepLink) {
             setPendingDeepLink(null)

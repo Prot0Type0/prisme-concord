@@ -94,10 +94,10 @@ describe('Liquid Glass DPR, SVG sharpness & lens landing convergence', () => {
     }
 
     for (const [dist, maxTotalMs] of [
-      [72, 360],
-      [144, 390],
-      [216, 390],
-      [288, 410],
+      [72, 410],
+      [144, 430],
+      [216, 445],
+      [288, 460],
     ] as const) {
       const res = simulateSlide(dist, 72)
       expect(res.settled).toBe(true)

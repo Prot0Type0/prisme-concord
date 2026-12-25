@@ -1,0 +1,1037 @@
+{
+  "schemaVersion": 1,
+  "renderer": "soft-mesh-v1",
+  "canvasWidth": 832,
+  "canvasHeight": 1248,
+  "camera": {
+    "fovDeg": 30,
+    "focusCenterY": 0.5,
+    "halfSpanX": 0.9,
+    "halfSpanY": 1.02,
+    "maxYawDeg": 2.2,
+    "maxPitchDeg": 1.5
+  },
+  "anchors": {
+    "neckPivot": [
+      0.5121,
+      0.1811
+    ],
+    "faceCenter": [
+      0.5121,
+      0.142
+    ],
+    "chestCenter": [
+      0.512,
+      0.2764
+    ],
+    "armLeft": [
+      0.399,
+      0.234
+    ],
+    "armRight": [
+      0.625,
+      0.234
+    ],
+    "blushLeft": [
+      0.4678,
+      0.151
+    ],
+    "blushRight": [
+      0.5564,
+      0.149
+    ],
+    "blushRadius": [
+      0.026,
+      0.013
+    ]
+  },
+  "layers": [
+    {
+      "id": "back-hair",
+      "file": "layers/back_hair.webp",
+      "z": 15,
+      "uv": [
+        0.048077,
+        0.021635,
+        0.953125,
+        0.516827
+      ],
+      "boxPx": [
+        40,
+        27,
+        793,
+        645
+      ],
+      "texW": 544,
+      "texH": 446,
+      "grid": [
+        16,
+        20
+      ],
+      "rig": "hair-back",
+      "anchor": "neck",
+      "pivot": "neckPivot",
+      "sway": {
+        "amp": 0.025,
+        "waveAmp": 0.0105,
+        "speed": 1.34,
+        "dropStart": 0.18,
+        "dropSpan": 0.36,
+        "neckDecayU": 0.6,
+        "neckDecayV": 0.4,
+        "stiffness": 24,
+        "damping": 4.2
+      }
+    },
+    {
+      "id": "lower-body",
+      "file": "layers/lower_body.webp",
+      "z": 24,
+      "uv": [
+        0.269231,
+        0.357372,
+        0.757212,
+        0.989583
+      ],
+      "boxPx": [
+        224,
+        446,
+        630,
+        1235
+      ],
+      "texW": 296,
+      "texH": 576,
+      "grid": [
+        14,
+        18
+      ],
+      "rig": "skirt",
+      "anchor": "body",
+      "pivot": "chestCenter",
+      "sway": {
+        "dropStart": 0.39,
+        "dropSpan": 0.56,
+        "amp": 0.0105,
+        "waveAmp": 0.0078,
+        "speed": 1.24,
+        "stiffness": 26,
+        "damping": 4.6
+      }
+    },
+    {
+      "id": "torso",
+      "file": "layers/torso.webp",
+      "z": 30,
+      "uv": [
+        0.342548,
+        0.152244,
+        0.685096,
+        0.39984
+      ],
+      "boxPx": [
+        285,
+        190,
+        570,
+        499
+      ],
+      "texW": 285,
+      "texH": 309,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "body",
+      "anchor": "root",
+      "pivot": "chestCenter",
+      "sway": {
+        "breatheAmp": 0.0135
+      },
+      "neckFollow": {
+        "cutoffV": 0.055,
+        "fadeSpanV": 0.06,
+        "radiusU": 0.075,
+        "radiusV": 0.055,
+        "followX": 0.004,
+        "followY": 0.003
+      }
+    },
+    {
+      "id": "obi-ribbon",
+      "file": "layers/obi_ribbon.webp",
+      "z": 33,
+      "uv": [
+        0.524038,
+        0.375801,
+        0.625,
+        0.544071
+      ],
+      "boxPx": [
+        436,
+        469,
+        520,
+        679
+      ],
+      "texW": 84,
+      "texH": 210,
+      "grid": [
+        8,
+        14
+      ],
+      "rig": "skirt",
+      "anchor": "body",
+      "pivot": "chestCenter",
+      "sway": {
+        "dropStart": 0.388,
+        "dropSpan": 0.16,
+        "amp": 0.015,
+        "waveAmp": 0.0095,
+        "speed": 1.78,
+        "stiffness": 34,
+        "damping": 4.6
+      }
+    },
+    {
+      "id": "arm-left",
+      "file": "layers/arm_left.webp",
+      "z": 34,
+      "uv": [
+        0.209135,
+        0.209135,
+        0.426683,
+        0.71234
+      ],
+      "boxPx": [
+        174,
+        261,
+        355,
+        889
+      ],
+      "texW": 148,
+      "texH": 512,
+      "grid": [
+        12,
+        16
+      ],
+      "rig": "arm",
+      "anchor": "body",
+      "pivot": "armLeft",
+      "sway": {
+        "dir": -1,
+        "amp": 0.052,
+        "speed": 1.24,
+        "stiffness": 28,
+        "damping": 4.8
+      }
+    },
+    {
+      "id": "arm-right",
+      "file": "layers/arm_right.webp",
+      "z": 35,
+      "uv": [
+        0.596154,
+        0.209936,
+        0.81851,
+        0.71234
+      ],
+      "boxPx": [
+        496,
+        262,
+        681,
+        889
+      ],
+      "texW": 151,
+      "texH": 512,
+      "grid": [
+        12,
+        16
+      ],
+      "rig": "arm",
+      "anchor": "body",
+      "pivot": "armRight",
+      "sway": {
+        "dir": 1,
+        "amp": 0.052,
+        "speed": 1.24,
+        "stiffness": 28,
+        "damping": 4.8
+      }
+    },
+    {
+      "id": "head-base",
+      "file": "layers/head_base.webp",
+      "z": 50,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "face-base"
+    },
+    {
+      "id": "eye-mask",
+      "file": "layers/eye_mask.webp",
+      "z": 51,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "eye-mask"
+    },
+    {
+      "id": "irises",
+      "file": "layers/irises.webp",
+      "z": 52,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "iris",
+      "maskLayer": "eye-mask",
+      "iris": {
+        "maxShiftX": 0.0258,
+        "maxShiftY": 0.0126,
+        "sparkle": 1.0
+      }
+    },
+    {
+      "id": "blink-half",
+      "file": "layers/blink_half.webp",
+      "z": 53,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "blink-half",
+      "blink": {
+        "stage": "half",
+        "fadeInStart": 0.12,
+        "fadeOutEnd": 0.88
+      }
+    },
+    {
+      "id": "blink-closed",
+      "file": "layers/blink_closed.webp",
+      "z": 54,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "blink-closed",
+      "blink": {
+        "stage": "closed",
+        "fadeInStart": 0.55,
+        "fadeOutEnd": 1.0
+      }
+    },
+    {
+      "id": "blink-smile",
+      "file": "layers/blink_smile.webp",
+      "z": 55,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "blink-smile"
+    },
+    {
+      "id": "mouth-open",
+      "file": "layers/mouth_open.webp",
+      "z": 56,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "mouth",
+      "mouth": {
+        "channel": "open",
+        "weight": 1.0
+      }
+    },
+    {
+      "id": "mouth-round",
+      "file": "layers/mouth_round.webp",
+      "z": 57,
+      "uv": [
+        0.412352,
+        0.035811,
+        0.613304,
+        0.190058
+      ],
+      "boxPx": [
+        343,
+        45,
+        510,
+        237
+      ],
+      "texW": 278,
+      "texH": 320,
+      "grid": [
+        14,
+        16
+      ],
+      "rig": "head",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.0,
+      "role": "mouth",
+      "mouth": {
+        "channel": "round",
+        "weight": 1.0
+      }
+    },
+    {
+      "id": "sidelock-left",
+      "file": "layers/sidelock_left.webp",
+      "z": 58,
+      "uv": [
+        0.395433,
+        0.146635,
+        0.47476,
+        0.31891
+      ],
+      "boxPx": [
+        329,
+        183,
+        395,
+        398
+      ],
+      "texW": 66,
+      "texH": 215,
+      "grid": [
+        8,
+        14
+      ],
+      "rig": "hair-front",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.04,
+      "sway": {
+        "amp": 0.016,
+        "waveAmp": 0.0076,
+        "speed": 1.62,
+        "dropStart": 0.16,
+        "dropSpan": 0.16,
+        "stiffness": 38,
+        "damping": 5.0
+      }
+    },
+    {
+      "id": "sidelock-right",
+      "file": "layers/sidelock_right.webp",
+      "z": 59,
+      "uv": [
+        0.554087,
+        0.146635,
+        0.628606,
+        0.319712
+      ],
+      "boxPx": [
+        461,
+        183,
+        523,
+        399
+      ],
+      "texW": 62,
+      "texH": 216,
+      "grid": [
+        8,
+        14
+      ],
+      "rig": "hair-front",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.04,
+      "sway": {
+        "amp": 0.016,
+        "waveAmp": 0.0076,
+        "speed": 1.54,
+        "dropStart": 0.16,
+        "dropSpan": 0.16,
+        "stiffness": 38,
+        "damping": 5.0
+      }
+    },
+    {
+      "id": "front-hair",
+      "file": "layers/front_hair.webp",
+      "z": 62,
+      "uv": [
+        0.405048,
+        0.022436,
+        0.617788,
+        0.165064
+      ],
+      "boxPx": [
+        337,
+        28,
+        514,
+        206
+      ],
+      "texW": 177,
+      "texH": 178,
+      "grid": [
+        16,
+        16
+      ],
+      "rig": "hair-front",
+      "anchor": "head",
+      "pivot": "neckPivot",
+      "zDepth": 0.04,
+      "sway": {
+        "amp": 0.0068,
+        "waveAmp": 0.0038,
+        "speed": 1.54,
+        "dropStart": 0.14,
+        "dropSpan": 0.18,
+        "stiffness": 46,
+        "damping": 6.2
+      }
+    }
+  ],
+  "variants": {
+    "daylight": {
+      "label": "Champagne Pearl",
+      "themeHint": "light",
+      "overrides": {}
+    },
+    "obsidian": {
+      "label": "Obsidian Night",
+      "themeHint": "dark",
+      "overrides": {
+        "torso": {
+          "file": "variants/obsidian/torso.webp",
+          "uv": [
+            0.342548,
+            0.152244,
+            0.685096,
+            0.39984
+          ],
+          "texW": 285,
+          "texH": 309
+        },
+        "obi-ribbon": {
+          "file": "variants/obsidian/obi_ribbon.webp",
+          "uv": [
+            0.524038,
+            0.375801,
+            0.625,
+            0.544071
+          ],
+          "texW": 84,
+          "texH": 210
+        },
+        "lower-body": {
+          "file": "variants/obsidian/lower_body.webp",
+          "uv": [
+            0.269231,
+            0.357372,
+            0.757212,
+            0.989583
+          ],
+          "texW": 296,
+          "texH": 576
+        },
+        "arm-left": {
+          "file": "variants/obsidian/arm_left.webp",
+          "uv": [
+            0.209135,
+            0.209135,
+            0.426683,
+            0.71234
+          ],
+          "texW": 148,
+          "texH": 512
+        },
+        "arm-right": {
+          "file": "variants/obsidian/arm_right.webp",
+          "uv": [
+            0.596154,
+            0.209936,
+            0.81851,
+            0.71234
+          ],
+          "texW": 151,
+          "texH": 512
+        }
+      }
+    }
+  },
+  "interaction": {
+    "headZoneV": [
+      0.0,
+      0.11
+    ],
+    "faceZoneV": [
+      0.11,
+      0.21
+    ],
+    "armZoneU": 0.2,
+    "gyroScale": 1.0
+  },
+  "personaHint": "Serene, composed network-routing assistant Hime. Polite, clear, and concise in tone, prioritizing accurate latency diagnostics, route comparisons, and calm guidance.",
+  "dialogues": {
+    "connected": {
+      "en": [
+        "Connection is steady. Your routes are in good order.",
+        "Tunnel online — all paths are clear and composed."
+      ],
+      "zh-CN": [
+        "连接已稳定就绪，当前路由井然有序。",
+        "隧道已在线，所有链路运转平稳。"
+      ],
+      "ja": [
+        "接続が整いました。経路は穏やかに安定しています。",
+        "トンネル接続完了です。このまま安心してお使いください。"
+      ]
+    },
+    "highSpeed": {
+      "en": [
+        "Throughput is smooth and responsive right now.",
+        "Fast lane is clear with low jitter."
+      ],
+      "zh-CN": [
+        "当前吞吐充沛，传输流畅从容。",
+        "高速路径通畅，延迟与抖动都很低。"
+      ],
+      "ja": [
+        "通信がとても滑らかです。快適に流れています。",
+        "高速経路が澄んでおり、応答も軽やかです。"
+      ]
+    },
+    "slow": {
+      "en": [
+        "Latency appears elevated. Testing an alternate route may help.",
+        "Traffic looks slightly congested — a quick probe is recommended."
+      ],
+      "zh-CN": [
+        "当前延迟略有升高，建议测速并切换更轻快的节点。",
+        "检测到链路略显拥堵，不妨运行一次快速探测。"
+      ],
+      "ja": [
+        "レイテンシが少し高めです。別ルートの計測をおすすめします。",
+        "経路がやや混み合っています。一度遅延テストを試しましょう。"
+      ]
+    },
+    "disconnected": {
+      "en": [
+        "Standing by quietly. Connect whenever you are ready.",
+        "Tunnel offline — waiting calmly for your signal."
+      ],
+      "zh-CN": [
+        "当前离线静候，随时可以开启连接。",
+        "隧道待命中，准备好后即可一键连通。"
+      ],
+      "ja": [
+        "静かに待機しております。準備ができたら接続してください。",
+        "オフライン状態です。いつでも開始できます。"
+      ]
+    },
+    "probePass": {
+      "en": [
+        "Outbound probe succeeded with clean response times.",
+        "Route verification passed — ready for traffic."
+      ],
+      "zh-CN": [
+        "出站探测通过，响应清晰正常。",
+        "路由校验完成，链路状态良好。"
+      ],
+      "ja": [
+        "アウトバウンド診断を通過しました。応答は良好です。",
+        "経路確認が完了しました。問題なくご利用いただけます。"
+      ]
+    },
+    "headPat": {
+      "en": [
+        "Thank you. Keeping your network calm and well-kept.",
+        "All paths are neatly aligned for your session."
+      ],
+      "zh-CN": [
+        "谢谢，我会安静地帮你照看好每一条路由。",
+        "链路已经整理妥当，愿你此刻专注顺遂。"
+      ],
+      "ja": [
+        "ありがとうございます。経路は穏やかに整えておきます。",
+        "通信環境はきちんと整えてありますので、ご安心ください。"
+      ]
+    },
+    "cheekTouch": {
+      "en": [
+        "Oh — mind the cheek, please. Still keeping watch on your routes.",
+        "Everything on the dashboard looks calm and clear."
+      ],
+      "zh-CN": [
+        "哎呀，轻一点呢……路由状态我一直都有帮你留意着。",
+        "当前各项链路指标都很平稳，不必担心。"
+      ],
+      "ja": [
+        "あら、ほっぺたはそっとお願いしますね。経路は安定しています。",
+        "現在の通信状態はとても落ち着いていますよ。"
+      ]
+    },
+    "armTap": {
+      "en": [
+        "Need a quick latency sweep? Tap Probe anytime.",
+        "Sleeves tucked and ready — say the word if you want to switch nodes."
+      ],
+      "zh-CN": [
+        "需要刷新一次延迟排行吗？随时可以点击测速。",
+        "袖口已理好，如需切换节点随时告诉我。"
+      ],
+      "ja": [
+        "遅延の再計測が必要でしたら、いつでもプローブを押してください。",
+        "ノードの切り替えもすぐに対応できますよ。"
+      ]
+    },
+    "poke": {
+      "en": [
+        "Hime on watch. Tap Probe anytime to refresh node latency.",
+        "Need the fastest path? Try /fastest in Companion Chat."
+      ],
+      "zh-CN": [
+        "姬在此值守，随时可点击测速刷新节点延迟。",
+        "若想挑选最快路径，可在伙伴对话中输入 /fastest。"
+      ],
+      "ja": [
+        "いつでもプローブでノードの遅延を更新できます。",
+        "最速の経路を探す際は、チャットで /fastest をお試しください。"
+      ]
+    },
+    "night": {
+      "en": [
+        "Obsidian evening watch active. Quiet routing engaged.",
+        "Late-night routes are serene and stable."
+      ],
+      "zh-CN": [
+        "曜石夜航模式已就绪，静谧路由平稳运行。",
+        "深夜链路清澄安定，祝你静心顺遂。"
+      ],
+      "ja": [
+        "オブシディアン夜間待機中です。静かな経路を保っています。",
+        "夜の通信も澄んで落ち着いています。"
+      ]
+    }
+  },
+  "moods": {
+    "calm": {
+      "blush": 0.06,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.4,
+      "headTiltZ": 0.0,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": 0.0,
+      "hipSwayScale": 1.08,
+      "armLift": 0.018,
+      "bounceAmp": 0.0018
+    },
+    "happy": {
+      "blush": 0.34,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.56,
+      "headTiltZ": 0.032,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": -0.05,
+      "hipSwayScale": 1.32,
+      "armLift": 0.068,
+      "bounceAmp": 0.0048
+    },
+    "affectionate": {
+      "blush": 0.58,
+      "lidFloor": 0.0,
+      "smileLid": 1.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.46,
+      "headTiltZ": 0.048,
+      "gazeBiasX": 0.06,
+      "gazeBiasY": 0.04,
+      "hipSwayScale": 1.24,
+      "armLift": 0.076,
+      "bounceAmp": 0.0038
+    },
+    "curious": {
+      "blush": 0.1,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.5,
+      "headTiltZ": -0.056,
+      "gazeBiasX": 0.18,
+      "gazeBiasY": -0.08,
+      "hipSwayScale": 1.02,
+      "armLift": 0.055,
+      "bounceAmp": 0.0022
+    },
+    "thinking": {
+      "blush": 0.08,
+      "lidFloor": 0.35,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 1.0,
+      "breathSpeed": 1.46,
+      "headTiltZ": -0.04,
+      "gazeBiasX": -0.26,
+      "gazeBiasY": -0.18,
+      "hipSwayScale": 0.8,
+      "armLift": 0.024,
+      "bounceAmp": 0.0
+    },
+    "excited": {
+      "blush": 0.42,
+      "lidFloor": 0.0,
+      "smileLid": 1.0,
+      "mouthOpen": 1.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.78,
+      "headTiltZ": 0.036,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": -0.08,
+      "hipSwayScale": 1.52,
+      "armLift": 0.105,
+      "bounceAmp": 0.008
+    },
+    "alert": {
+      "blush": 0.04,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 1.0,
+      "breathSpeed": 1.96,
+      "headTiltZ": -0.02,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": -0.04,
+      "hipSwayScale": 0.65,
+      "armLift": 0.052,
+      "bounceAmp": 0.002
+    },
+    "sleepy": {
+      "blush": 0.14,
+      "lidFloor": 1.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 0.9,
+      "headTiltZ": 0.035,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": 0.22,
+      "hipSwayScale": 0.55,
+      "armLift": -0.015,
+      "bounceAmp": 0.0
+    },
+    "idle": {
+      "blush": 0.06,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.4,
+      "headTiltZ": 0.0,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": 0.0,
+      "hipSwayScale": 1.08,
+      "armLift": 0.018,
+      "bounceAmp": 0.0018
+    },
+    "connected": {
+      "blush": 0.12,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.46,
+      "headTiltZ": 0.014,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": 0.0,
+      "hipSwayScale": 1.14,
+      "armLift": 0.032,
+      "bounceAmp": 0.002
+    },
+    "done": {
+      "blush": 0.42,
+      "lidFloor": 0.0,
+      "smileLid": 1.0,
+      "mouthOpen": 1.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.54,
+      "headTiltZ": 0.032,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": -0.04,
+      "hipSwayScale": 1.38,
+      "armLift": 0.082,
+      "bounceAmp": 0.006
+    },
+    "sleeping": {
+      "blush": 0.14,
+      "lidFloor": 1.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 0.88,
+      "headTiltZ": 0.036,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": 0.24,
+      "hipSwayScale": 0.5,
+      "armLift": -0.015,
+      "bounceAmp": 0.0
+    },
+    "error": {
+      "blush": 0.04,
+      "lidFloor": 0.0,
+      "smileLid": 0.0,
+      "mouthOpen": 0.0,
+      "mouthRound": 1.0,
+      "breathSpeed": 1.98,
+      "headTiltZ": -0.02,
+      "gazeBiasX": 0.0,
+      "gazeBiasY": -0.04,
+      "hipSwayScale": 0.65,
+      "armLift": 0.048,
+      "bounceAmp": 0.002
+    },
+    "interact": {
+      "blush": 0.56,
+      "lidFloor": 0.0,
+      "smileLid": 1.0,
+      "mouthOpen": 1.0,
+      "mouthRound": 0.0,
+      "breathSpeed": 1.6,
+      "headTiltZ": 0.045,
+      "gazeBiasX": 0.04,
+      "gazeBiasY": 0.0,
+      "hipSwayScale": 1.35,
+      "armLift": 0.088,
+      "bounceAmp": 0.0055
+    }
+  }
+}

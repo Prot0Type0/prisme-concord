@@ -574,6 +574,7 @@ export interface CompanionPackManifest {
     defaultVariant?: string
     personaHint?: string
     dialogues?: Partial<Record<CompanionDialogueKey, CompanionDialogueValue>>
+    interaction?: Live2dInteractionConfig
     variants?: Array<{
       id: string
       label: string
@@ -628,6 +629,8 @@ export interface Live2dLayerSpec {
   rig?:
     | 'body'
     | 'head'
+    | 'arm'
+    | 'skirt'
     | 'flex-appendage'
     | 'hair-back'
     | 'hair-front'
@@ -646,6 +649,7 @@ export interface Live2dLayerSpec {
     | 'iris'
     | 'blink-half'
     | 'blink-closed'
+    | 'blink-smile'
     | 'mouth'
     | string
   maskLayer?: string
@@ -678,6 +682,8 @@ export type CompanionDialogueKey =
   | 'disconnected'
   | 'probePass'
   | 'headPat'
+  | 'cheekTouch'
+  | 'armTap'
   | 'poke'
   | 'night'
 
@@ -687,15 +693,24 @@ export type CompanionDialogueValue =
 
 export interface Live2dInteractionConfig {
   headZoneV?: [number, number]
+  faceZoneV?: [number, number]
+  armZoneU?: number
   gyroScale?: number
 }
 
 export interface Live2dMoodConfig {
   blush?: number
   lidFloor?: number
+  smileLid?: number
   mouthOpen?: number
   mouthRound?: number
   breathSpeed?: number
+  headTiltZ?: number
+  gazeBiasX?: number
+  gazeBiasY?: number
+  hipSwayScale?: number
+  armLift?: number
+  bounceAmp?: number
 }
 
 export interface Live2dRigManifest {
@@ -755,7 +770,7 @@ export interface InstalledPack {
   /** Resolved blob/http URLs keyed by relative zip path */
   resolvedAssets?: Record<string, string>
   live2dRig?: Live2dRigManifest | null
-  source: 'native' | 'browser'
+  source: 'native' | 'browser' | 'preset'
 }
 
 export interface OpticalPreferences {
@@ -821,6 +836,8 @@ export interface NativePrismeBridge {
   readClipboardText?: () => string
   // v10 Bridge Contract: Native preferences JSON import via Android SAF
   pickPreferencesJson?: (reqId: string) => void
+  // v11 Bridge Contract: Bounded LRU package label lookup
+  resolveAppLabels?: (packagesJson: string) => string
 }
 
 export interface DeepLinkPayload {

@@ -1,11 +1,15 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   computeHomeGridSlots,
   DEFAULT_HOME_LAYOUT,
   findBestDropTargetByOverlap,
+  HOME_LAYOUT_MIGRATION_KEY,
+  HOME_LAYOUT_STORAGE_KEY,
+  loadHomeLayout,
   moveVisibleWidget,
   normalizeHomeLayout,
   reorderWidget,
+  saveHomeLayout,
   setWidgetSize,
   setWidgetVisible,
   toggleWidgetSize,
@@ -13,7 +17,99 @@ import {
   type HomeWidgetId,
 } from '../home-layout'
 
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>()
+  return {
+    get length() {
+      return store.size
+    },
+    clear() {
+      store.clear()
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null
+    },
+    removeItem(key: string) {
+      store.delete(key)
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value))
+    },
+  }
+}
+
 describe('home-layout', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', createMemoryStorage())
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('defaults companion widget to hidden in DEFAULT_HOME_LAYOUT and fresh loadHomeLayout', () => {
+    expect(DEFAULT_HOME_LAYOUT.find((w) => w.id === 'companion')?.visible).toBe(false)
+    const fresh = loadHomeLayout()
+    expect(fresh).toEqual(DEFAULT_HOME_LAYOUT)
+    expect(fresh.find((w) => w.id === 'companion')?.visible).toBe(false)
+    expect(localStorage.getItem(HOME_LAYOUT_MIGRATION_KEY)).toBe('1')
+  })
+
+  it('migrates v1 persisted layouts once to hide companion while preserving custom order/sizes and allowing explicit re-enable', () => {
+    const v1Custom: HomeWidgetConfig[] = [
+      { id: 'probe', size: 'full', visible: true },
+      { id: 'companion', size: 'half', visible: true },
+      { id: 'vpn', size: 'full', visible: true },
+      { id: 'throughput', size: 'half', visible: false },
+      { id: 'telemetry', size: 'full', visible: true },
+    ]
+    localStorage.setItem(HOME_LAYOUT_STORAGE_KEY, JSON.stringify(v1Custom))
+    expect(localStorage.getItem(HOME_LAYOUT_MIGRATION_KEY)).toBeNull()
+
+    const migrated = loadHomeLayout()
+    expect(localStorage.getItem(HOME_LAYOUT_MIGRATION_KEY)).toBe('1')
+    expect(migrated.map((w) => w.id)).toEqual([
+      'probe',
+      'companion',
+      'vpn',
+      'throughput',
+      'telemetry',
+    ])
+    expect(migrated.find((w) => w.id === 'companion')).toEqual({
+      id: 'companion',
+      size: 'half',
+      visible: false,
+    })
+    expect(migrated.find((w) => w.id === 'probe')).toEqual({
+      id: 'probe',
+      size: 'full',
+      visible: true,
+    })
+
+    // Explicitly re-enabling companion after migration persists across reloads
+    const reEnabled = setWidgetVisible(migrated, 'companion', true)
+    saveHomeLayout(reEnabled)
+    const reloaded = loadHomeLayout()
+    expect(reloaded.find((w) => w.id === 'companion')?.visible).toBe(true)
+
+    // Edge case: v1 layout where ONLY companion was visible falls back to vpn visible during migration
+    localStorage.clear()
+    const v1OnlyCompanion: HomeWidgetConfig[] = [
+      { id: 'vpn', size: 'full', visible: false },
+      { id: 'throughput', size: 'half', visible: false },
+      { id: 'probe', size: 'half', visible: false },
+      { id: 'companion', size: 'full', visible: true },
+      { id: 'telemetry', size: 'full', visible: false },
+    ]
+    localStorage.setItem(HOME_LAYOUT_STORAGE_KEY, JSON.stringify(v1OnlyCompanion))
+    const fallbackMigrated = loadHomeLayout()
+    expect(fallbackMigrated.find((w) => w.id === 'companion')?.visible).toBe(false)
+    expect(fallbackMigrated.find((w) => w.id === 'vpn')?.visible).toBe(true)
+  })
+
   it('recovers canonical 5-widget layout from corrupted/non-array inputs', () => {
     expect(normalizeHomeLayout(null)).toEqual(DEFAULT_HOME_LAYOUT)
     expect(normalizeHomeLayout('broken')).toEqual(DEFAULT_HOME_LAYOUT)
@@ -33,12 +129,13 @@ describe('home-layout', () => {
       'probe',
       'throughput',
       'vpn',
-      'companion',
       'telemetry',
+      'companion',
     ])
     expect(result[0]).toEqual({ id: 'probe', size: 'full', visible: true })
     // Fallback to canonical size ('half') and visible (true) for throughput
     expect(result[1]).toEqual({ id: 'throughput', size: 'half', visible: true })
+    expect(result[4]).toEqual({ id: 'companion', size: 'full', visible: false })
   })
 
   it('prevents an all-hidden home screen by restoring vpn visibility', () => {
@@ -51,12 +148,11 @@ describe('home-layout', () => {
   it('reorders visible widgets cleanly while skipping hidden widgets', () => {
     let layout: HomeWidgetConfig[] = DEFAULT_HOME_LAYOUT.map((w) => ({ ...w }))
     layout = setWidgetVisible(layout, 'throughput', false)
-    // Visible order is now: vpn, probe, companion, telemetry
+    // Visible order is now: vpn, probe, telemetry (throughput and companion are hidden)
     layout = moveVisibleWidget(layout, 'probe', -1)
     expect(layout.filter((w) => w.visible).map((w) => w.id)).toEqual([
       'probe',
       'vpn',
-      'companion',
       'telemetry',
     ])
     // Boundary no-op at index 0
@@ -103,8 +199,7 @@ describe('home-layout', () => {
       { id: 'vpn', col: 0, span: 2, row: 0 },
       { id: 'throughput', col: 0, span: 1, row: 1 },
       { id: 'probe', col: 1, span: 1, row: 1 },
-      { id: 'companion', col: 0, span: 2, row: 2 },
-      { id: 'telemetry', col: 0, span: 2, row: 3 },
+      { id: 'telemetry', col: 0, span: 2, row: 2 },
     ])
 
     const orphanMixed: HomeWidgetConfig[] = [

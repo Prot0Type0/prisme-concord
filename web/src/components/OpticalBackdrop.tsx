@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { evictDomSnapshotImage } from '@/components/liquid-glass/dom-snapshot'
 import { selectWallpaperForViewport } from '@/lib/pack-loader'
 import type { InstalledPack } from '@/lib/types'
@@ -8,6 +8,7 @@ interface OpticalBackdropProps {
   intensity: number
   activePack: InstalledPack | null
   accentHex: string
+  appHidden?: boolean
 }
 
 interface ResolvedWallpaper {
@@ -141,6 +142,7 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
   intensity,
   activePack,
   accentHex,
+  appHidden = false,
 }: OpticalBackdropProps) {
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 900,
@@ -192,7 +194,10 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
   const fallbackOpacity = Math.max(0, Math.min(1, intensity / 100))
 
   useEffect(() => {
-    if (!wallpaperUrl) {
+    if (appHidden || !wallpaperUrl) {
+      if (appHidden) {
+        lastNotifiedWallpaperRef.current = null
+      }
       setResolvedWallpaper(null)
       return
     }
@@ -226,10 +231,19 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
       active = false
       controller.abort()
     }
-  }, [wallpaperUrl, targetMaxDim])
+  }, [wallpaperUrl, targetMaxDim, appHidden])
+
+  // Clear resolvedWallpaper synchronously when entering background so `flushSync(() => setAppHidden(true))`
+  // unmounts <img> and triggers the layout-effect Blob URL revocation before `__prismeMemoryTrim(20)` returns.
+  useLayoutEffect(() => {
+    if (appHidden) {
+      lastNotifiedWallpaperRef.current = null
+      setResolvedWallpaper(null)
+    }
+  }, [appHidden])
 
   // Evict cached DOM-snapshot copies and revoke object URLs strictly after React swaps/unmounts <img>.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const ownedUrl = resolvedWallpaper?.ownedObjectUrl
     return () => {
       if (ownedUrl) {
@@ -240,13 +254,19 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
   }, [resolvedWallpaper?.ownedObjectUrl])
 
   const displayWallpaperUrl =
-    wallpaperUrl && resolvedWallpaper?.sourceUrl === wallpaperUrl
+    !appHidden && wallpaperUrl && resolvedWallpaper?.sourceUrl === wallpaperUrl
       ? resolvedWallpaper.displayUrl
       : null
   const prevDisplayWallpaperRef = useRef<string | null>(null)
 
   const scheduleGlassHostMeasure = useCallback(() => {
-    if (typeof document === 'undefined' || document.body?.dataset?.liteMode === 'true') return
+    if (
+      appHidden ||
+      typeof document === 'undefined' ||
+      document.body?.dataset?.liteMode === 'true'
+    ) {
+      return
+    }
     if (glassRefreshTimerRef.current !== null) {
       window.clearTimeout(glassRefreshTimerRef.current)
     }
@@ -259,17 +279,24 @@ export const OpticalBackdrop = memo(function OpticalBackdrop({
         host.dispatchEvent(new Event('glass-measure'))
       }
     }, 140)
-  }, [])
+  }, [appHidden])
 
   useEffect(() => {
     const prev = prevDisplayWallpaperRef.current
     prevDisplayWallpaperRef.current = displayWallpaperUrl
+    if (appHidden) {
+      if (glassRefreshTimerRef.current !== null) {
+        window.clearTimeout(glassRefreshTimerRef.current)
+        glassRefreshTimerRef.current = null
+      }
+      return
+    }
     // When a custom pack wallpaper is removed (`non-null -> null`), no <img> onLoad fires,
     // so notify mounted Liquid Glass hosts to flush the cleared wallpaper from refraction caches.
     if (prev !== null && displayWallpaperUrl === null) {
       scheduleGlassHostMeasure()
     }
-  }, [displayWallpaperUrl, scheduleGlassHostMeasure])
+  }, [displayWallpaperUrl, appHidden, scheduleGlassHostMeasure])
 
   useEffect(() => {
     if (typeof document === 'undefined' || !document.body) return

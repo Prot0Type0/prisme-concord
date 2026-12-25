@@ -17,6 +17,7 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react'
+import { Switch } from '@/components/liquid-glass/controls/Switch'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -29,6 +30,7 @@ import { GlassField } from '@/components/GlassField'
 import { GlassPillButton } from '@/components/GlassPillButton'
 import { GlassPopoverSelect } from '@/components/GlassPopoverSelect'
 import { GlassToggle } from '@/components/GlassToggle'
+import { MODAL_OPTICS } from '@/lib/glass-optics'
 import { concordRpc, validateExternalUrl } from '@/lib/concord-rpc'
 import { formatBytes } from '@/lib/format'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -520,9 +522,6 @@ export function TailscalePanel({
               <Network className="size-4 shrink-0" style={{ color: accentHex }} />
               <span>{t('tailscale.title')}</span>
             </h2>
-            <p className="mt-0.5 text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-              {t('tailscale.sub')}
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -559,14 +558,31 @@ export function TailscalePanel({
         </div>
 
         <div className="bento-subpanel rounded-2xl p-4">
-          <GlassToggle
-            label={t('tailscale.enable')}
-            description={t('tailscale.enableDesc')}
-            color={accentHex}
-            disabled={togglingMesh}
-            checked={vpnSettings.tailscaleEnabled}
-            onChange={(checked) => void handleToggleTailscaleEnabled(checked)}
-          />
+          {glassLive ? (
+            <div className="flex w-full items-center justify-between gap-3">
+              <span className="text-sm font-medium text-[var(--prisme-ink)]">
+                {t('tailscale.enable')}
+              </span>
+              <span className="shrink-0 [&_label]:sr-only">
+                <Switch
+                  size="md"
+                  color={accentHex}
+                  disabled={togglingMesh}
+                  checked={vpnSettings.tailscaleEnabled}
+                  label={t('tailscale.enable')}
+                  onChange={(checked) => void handleToggleTailscaleEnabled(checked)}
+                />
+              </span>
+            </div>
+          ) : (
+            <GlassToggle
+              label={t('tailscale.enable')}
+              color={accentHex}
+              disabled={togglingMesh}
+              checked={vpnSettings.tailscaleEnabled}
+              onChange={(checked) => void handleToggleTailscaleEnabled(checked)}
+            />
+          )}
         </div>
 
         {bypassDirty && vpnState === 'CONNECTED' && (
@@ -755,7 +771,6 @@ export function TailscalePanel({
 
             <GlassToggle
               label={t('tailscale.exitAllowLan')}
-              description={t('tailscale.exitAllowLanDesc')}
               color={accentHex}
               disabled={togglingMesh}
               checked={vpnSettings.tailscaleExitNodeAllowLan}
@@ -857,10 +872,6 @@ export function TailscalePanel({
                     </GlassPillButton>
                   )}
                 </div>
-
-                <p className="text-[11px] leading-snug text-[var(--prisme-ink-muted)]">
-                  {t('tailscale.authKeyHint')}
-                </p>
               </div>
 
               {/* Hostname & Custom Headscale Control URL */}
@@ -929,7 +940,6 @@ export function TailscalePanel({
               <div className="flex flex-col gap-3.5 border-t border-[var(--prisme-border)] pt-3">
                 <GlassToggle
                   label={t('tailscale.acceptRoutes')}
-                  description={t('tailscale.acceptRoutesDesc')}
                   color={accentHex}
                   disabled={togglingMesh}
                   checked={vpnSettings.tailscaleAcceptRoutes}
@@ -937,7 +947,6 @@ export function TailscalePanel({
                 />
                 <GlassToggle
                   label={t('tailscale.ephemeral')}
-                  description={t('tailscale.ephemeralDesc')}
                   color={accentHex}
                   disabled={togglingMesh}
                   checked={vpnSettings.tailscaleEphemeral}
@@ -1145,7 +1154,7 @@ export function TailscalePanel({
           if (!open) setPendingCustomOAuth(null)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent optics={MODAL_OPTICS}>
           <GlassDialogTitle>{t('tailscale.oauthConfirmTitle')}</GlassDialogTitle>
           <GlassDialogDescription>
             {t('tailscale.oauthConfirmDesc')}

@@ -55,6 +55,8 @@ DIALOGUE_STATES = (
     "headPat",
     "poke",
     "night",
+    "cheekTouch",
+    "armTap",
 )
 VALID_THEME_HINTS = ("light", "dark", "any")
 MAX_DIALOGUE_LINE_CHARS = 120
@@ -487,6 +489,33 @@ def validate_interaction(interaction: Any, ctx: str = "interaction") -> None:
             raise PackError(
                 f"{ctx}.headZoneV ({hz!r}) must satisfy 0.0 <= minV < maxV <= 1.0."
             )
+    if "faceZoneV" in interaction and interaction["faceZoneV"] is not None:
+        fz = interaction["faceZoneV"]
+        if (
+            not isinstance(fz, list)
+            or len(fz) != 2
+            or any(
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(v)
+                for v in fz
+            )
+        ):
+            raise PackError(f"{ctx}.faceZoneV must be a finite [v0, v1] numeric pair.")
+        v0, v1 = float(fz[0]), float(fz[1])
+        if not (0.0 <= v0 < v1 <= 1.0):
+            raise PackError(
+                f"{ctx}.faceZoneV ({fz!r}) must satisfy 0.0 <= v0 < v1 <= 1.0."
+            )
+    if "armZoneU" in interaction and interaction["armZoneU"] is not None:
+        au = interaction["armZoneU"]
+        if isinstance(au, bool) or not isinstance(au, (int, float)) or not math.isfinite(au):
+            raise PackError(f"{ctx}.armZoneU must be a finite number.")
+        arm_u = float(au)
+        if not (0.0 < arm_u <= 0.5):
+            raise PackError(
+                f"{ctx}.armZoneU ({au!r}) must satisfy 0.0 < armZoneU <= 0.5."
+            )
     if "gyroScale" in interaction and interaction["gyroScale"] is not None:
         gs = interaction["gyroScale"]
         if isinstance(gs, bool) or not isinstance(gs, (int, float)):
@@ -613,6 +642,8 @@ def validate_rig_manifest(
             f"{rig_rel_path}: unsupported renderer {renderer!r} "
             "(expected 'soft-mesh-v1' or 'parallax-2d')."
         )
+    # `rig` (including v1.2 "arm", "skirt") and `role` (including v1.2 "blink-smile")
+    # remain intentionally open so future spec additions stay backward-compatible.
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict):
             raise PackError(f"{rig_rel_path}: layers[{idx}] must be an object.")

@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Compass,
   Cpu,
@@ -41,12 +42,20 @@ import {
   GlassDialogFooter,
   GlassDialogTitle,
 } from '@/components/liquid-glass/glass-dialog'
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+} from '@/components/liquid-glass/glass-dropdown-menu'
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
 import { CompanionStage } from '@/components/CompanionStage'
 import { GlassPillButton } from '@/components/GlassPillButton'
+import { GlassPopoverMenu, type GlassPopoverOption } from '@/components/GlassPopoverSelect'
 import { TrafficSparkline } from '@/components/TrafficSparkline'
 import { concordRpc } from '@/lib/concord-rpc'
-import { formatBytes, formatDuration, getDelayTextClass } from '@/lib/format'
+import { formatBytes, formatDuration, formatSubscriptionExpiry, getDelayTextClass } from '@/lib/format'
 import {
   GLASS_SPRING_SETTLE_EASING,
   GLASS_SPRING_SETTLE_FALLBACK,
@@ -65,6 +74,7 @@ import {
   type HomeWidgetSize,
 } from '@/lib/home-layout'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import type { LocalLabSubTab } from '@/lib/local-companion'
 import { packHasCompanionVisual } from '@/lib/pack-loader'
 import { parseOutboundIpSummary } from '@/lib/proxy-selection'
 import type {
@@ -74,6 +84,7 @@ import type {
   OpticalPreferences,
   OutboundIpResult,
   ProcessMemoryInfo,
+  ProfileRecord,
   ServiceProbeItem,
   TrafficSample,
   TunnelMode,
@@ -99,6 +110,10 @@ interface OverviewViewProps {
   traffic?: TrafficSample
   trafficHistory?: TrafficSample[]
   profilesCount?: number
+  profiles?: ProfileRecord[]
+  activeProfileId?: string | null
+  switchingProfileId?: string | null
+  refreshingProfileId?: string | null
   activeProfileName: string
   activeNodeName: string
   selectableGroupNow?: string
@@ -131,6 +146,10 @@ interface OverviewViewProps {
   onOpenStudio: () => void
   onOpenProxies?: () => void
   onOpenProfiles?: () => void
+  onSelectProfile?: (id: string) => void | Promise<void>
+  onRefreshProfile?: (id: string) => void | Promise<void>
+  onManageProfiles?: () => void
+  onOpenNetworkInspector?: (subTab: LocalLabSubTab) => void
   onSwitchNode?: (nodeName: string) => void
   onOpenAiChat?: () => void
 }
@@ -402,6 +421,9 @@ const TOUCH_HOLD_DRAG_MS = 110
 const HIDE_EXIT_MS = 160
 const RESTORE_COOLDOWN_MS = 220
 
+const ACTION_UPDATE_PROFILE = '__prisme_action_update_profile__'
+const ACTION_MANAGE_PROFILES = '__prisme_action_manage_profiles__'
+
 function formatServiceName(raw: string): string {
   return SERVICE_LABELS[raw] ?? raw
 }
@@ -427,6 +449,10 @@ export const OverviewView = memo(function OverviewView({
   traffic,
   trafficHistory,
   profilesCount,
+  profiles,
+  activeProfileId,
+  switchingProfileId,
+  refreshingProfileId,
   activeProfileName,
   activeNodeName,
   selectableGroupNow,
@@ -455,10 +481,14 @@ export const OverviewView = memo(function OverviewView({
   onOpenStudio,
   onOpenProxies,
   onOpenProfiles,
+  onSelectProfile,
+  onRefreshProfile,
+  onManageProfiles,
+  onOpenNetworkInspector,
   onSwitchNode,
   onOpenAiChat,
 }: OverviewViewProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const liveActive = isActive && !appHidden
   const staticGlassLive = liveActive && !prefs.reducedEffects
   const glassLive = staticGlassLive && tabSettled
@@ -469,6 +499,9 @@ export const OverviewView = memo(function OverviewView({
     onEditingChange?.(next)
   }
   const [probeDialogOpen, setProbeDialogOpen] = useState(false)
+  const [profileDropdownOpen, setProfileDropdownOpen] = useState(false)
+  const [liteProfileMenuOpen, setLiteProfileMenuOpen] = useState(false)
+  const profilePillAnchorRef = useRef<HTMLButtonElement | null>(null)
   const dialogGlassLive = probeDialogOpen && !prefs.reducedEffects && !appHidden
   const fallbackAnchorRef = useRef<number>(Date.now())
   const lastUptimeSyncKeyRef = useRef<string>(`${vpn.state}:${vpn.uptimeSec}`)
@@ -634,6 +667,223 @@ export const OverviewView = memo(function OverviewView({
     flush()
     return promoted
   }, [embedThroughputInHero, visibleWidgets, resizeState])
+  const handleManageProfiles = onManageProfiles ?? onOpenProfiles
+  const profileList = profiles ?? []
+  const canQuickSwitchProfiles = profileList.length >= 2
+
+  const formatProfileQuotaSubline = (profile: ProfileRecord): string => {
+    const parts: string[] = []
+    if (typeof profile.subscriptionTotal === 'number' && profile.subscriptionTotal > 0) {
+      const usedBytes = Math.max(
+        0,
+        (profile.subscriptionUpload ?? 0) + (profile.subscriptionDownload ?? 0)
+      )
+      parts.push(`${formatBytes(usedBytes)} / ${formatBytes(profile.subscriptionTotal)}`)
+    }
+    const expiry = formatSubscriptionExpiry(profile.subscriptionExpire, locale)
+    if (expiry) {
+      parts.push(
+        expiry.expired ? `${t('profiles.quotaExpired')} · ${expiry.label}` : expiry.label
+      )
+    }
+    return parts.join(' · ')
+  }
+
+  const activeProfile = useMemo(
+    () => profileList.find((p) => p.id === activeProfileId) ?? null,
+    [profileList, activeProfileId]
+  )
+  const canUpdateActiveProfile = Boolean(activeProfileId && activeProfile?.sourceUrl)
+  const isAnyProfileRefreshing = Boolean(refreshingProfileId)
+
+  const liteProfileOptions = useMemo<GlassPopoverOption[]>(() => {
+    if (!canQuickSwitchProfiles) return []
+    const items: GlassPopoverOption[] = profileList.map((profile) => {
+      const subline = formatProfileQuotaSubline(profile)
+      return {
+        value: profile.id,
+        label: subline ? `${profile.name} · ${subline}` : profile.name,
+      }
+    })
+    if (canUpdateActiveProfile) {
+      items.push({ value: ACTION_UPDATE_PROFILE, label: t('overview.profileUpdateCurrent') })
+    }
+    items.push({ value: ACTION_MANAGE_PROFILES, label: t('overview.profileManageAll') })
+    return items
+  }, [canQuickSwitchProfiles, profileList, canUpdateActiveProfile, locale, t])
+
+  useEffect(() => {
+    if (editing || !isActive || appHidden || !canQuickSwitchProfiles) {
+      setProfileDropdownOpen(false)
+      setLiteProfileMenuOpen(false)
+      return
+    }
+    if (glassLive) {
+      setLiteProfileMenuOpen(false)
+    } else {
+      setProfileDropdownOpen(false)
+    }
+  }, [editing, isActive, appHidden, canQuickSwitchProfiles, glassLive])
+
+  const renderProfileSwitcherPill = (compact: boolean): ReactNode => {
+    const label = activeProfileName || t('vpn.noProfile')
+    const pillClass = compact
+      ? 'inline-flex min-h-[30px] max-w-full min-w-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--prisme-border)] bg-black/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:bg-white/[0.08]'
+      : 'inline-flex min-h-[32px] max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--prisme-border)] bg-black/[0.04] px-2.5 py-1 text-xs font-medium text-[var(--prisme-ink-muted)] transition-[transform,color,background-color,border-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:text-[var(--prisme-ink)] active:scale-[0.97] dark:bg-white/[0.08]'
+
+    if (canQuickSwitchProfiles && glassLive) {
+      const refreshingCurrent = Boolean(
+        activeProfileId && refreshingProfileId === activeProfileId
+      )
+      return (
+        <GlassDropdownMenu
+          open={profileDropdownOpen}
+          onOpenChange={setProfileDropdownOpen}
+        >
+          <GlassDropdownMenuTrigger
+            data-overview-profile-switcher=""
+            aria-label={`${t('overview.profileSwitchTitle')}: ${label}`}
+            className={`!h-auto !justify-start !rounded-full !border-[var(--prisme-border)] !bg-black/[0.04] !text-[var(--prisme-ink-muted)] hover:!border-[var(--prisme-border-strong)] hover:!text-[var(--prisme-ink)] dark:!bg-white/[0.08] max-w-full min-w-0 [&>span]:min-w-0 [&>span]:max-w-full ${
+              compact
+                ? '!min-h-[30px] !gap-1 !px-2.5 !py-0.5 !text-[11px] !font-medium'
+                : '!min-h-[32px] !gap-1.5 !px-2.5 !py-1 !text-xs !font-medium'
+            }`}
+          >
+            <span className="min-w-0 truncate">{label}</span>
+            <ChevronDown className="size-3 shrink-0 opacity-70" />
+          </GlassDropdownMenuTrigger>
+          <GlassDropdownMenuContent
+            align="center"
+            sideOffset={10}
+            aria-label={t('overview.profileSwitchTitle')}
+            className="!min-w-[236px] max-w-[300px]"
+          >
+            <div className="px-3.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide opacity-55">
+              {t('overview.profileSwitchTitle')}
+            </div>
+            {profileList.map((profile) => {
+              const isSelected = Boolean(activeProfileId && profile.id === activeProfileId)
+              const isBusy =
+                switchingProfileId === profile.id || refreshingProfileId === profile.id
+              const subline = formatProfileQuotaSubline(profile)
+              return (
+                <GlassDropdownMenuItem
+                  key={profile.id}
+                  disabled={isBusy}
+                  onSelect={() => {
+                    if (profile.id !== activeProfileId) {
+                      void onSelectProfile?.(profile.id)
+                    }
+                  }}
+                  className="!h-auto !min-h-[40px] !whitespace-normal !py-1.5"
+                >
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2.5">
+                    <div className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium">
+                        {profile.name}
+                      </span>
+                      {subline && (
+                        <span className="block truncate text-[11px] font-normal tabular-nums opacity-65">
+                          {subline}
+                        </span>
+                      )}
+                    </div>
+                    {isBusy ? (
+                      <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                    ) : isSelected ? (
+                      <Check className="size-3.5 shrink-0" style={{ color: accentHex }} />
+                    ) : null}
+                  </div>
+                </GlassDropdownMenuItem>
+              )
+            })}
+            <GlassDropdownMenuSeparator />
+            {canUpdateActiveProfile && activeProfileId && (
+              <GlassDropdownMenuItem
+                disabled={isAnyProfileRefreshing}
+                onSelect={() => {
+                  void onRefreshProfile?.(activeProfileId)
+                }}
+              >
+                <RefreshCw
+                  className={`size-3.5 shrink-0 ${refreshingCurrent ? 'animate-spin' : ''}`}
+                />
+                <span className="truncate">{t('overview.profileUpdateCurrent')}</span>
+              </GlassDropdownMenuItem>
+            )}
+            <GlassDropdownMenuItem onSelect={() => handleManageProfiles?.()}>
+              <SlidersHorizontal className="size-3.5 shrink-0" />
+              <span className="truncate">{t('overview.profileManageAll')}</span>
+            </GlassDropdownMenuItem>
+          </GlassDropdownMenuContent>
+        </GlassDropdownMenu>
+      )
+    }
+
+    if (canQuickSwitchProfiles) {
+      return (
+        <>
+          <button
+            ref={profilePillAnchorRef}
+            type="button"
+            data-overview-profile-switcher=""
+            aria-label={`${t('overview.profileSwitchTitle')}: ${label}`}
+            aria-haspopup="listbox"
+            aria-expanded={liteProfileMenuOpen}
+            onClick={() => setLiteProfileMenuOpen((v) => !v)}
+            className={pillClass}
+          >
+            <span className="min-w-0 truncate">{label}</span>
+            <ChevronDown
+              className={`size-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                liteProfileMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+          <GlassPopoverMenu
+            open={liteProfileMenuOpen}
+            onOpenChange={setLiteProfileMenuOpen}
+            anchorRef={profilePillAnchorRef}
+            ariaLabel={t('overview.profileSwitchTitle')}
+            align="start"
+            minWidth={236}
+            glassLive={false}
+            value={activeProfileId ?? ''}
+            options={liteProfileOptions}
+            onValueChange={(picked) => {
+              const matched = profileList.find((p) => p.id === picked)
+              if (matched) {
+                if (matched.id !== activeProfileId) void onSelectProfile?.(matched.id)
+                return
+              }
+              if (picked === ACTION_UPDATE_PROFILE) {
+                if (canUpdateActiveProfile && activeProfileId && !isAnyProfileRefreshing) {
+                  void onRefreshProfile?.(activeProfileId)
+                }
+                return
+              }
+              if (picked === ACTION_MANAGE_PROFILES) {
+                handleManageProfiles?.()
+              }
+            }}
+          />
+        </>
+      )
+    }
+
+    return (
+      <button
+        type="button"
+        data-overview-profile-switcher=""
+        onClick={() => handleManageProfiles?.()}
+        className={pillClass}
+      >
+        <span className="min-w-0 truncate">{label}</span>
+        <ChevronRight className="size-3 shrink-0 opacity-60" />
+      </button>
+    )
+  }
+
   const needsProfile =
     !activeProfileName && (profilesCount ?? 1) === 0 && !isConnected && !isBusy
   const hasPackVisual = packHasCompanionVisual(activePack)
@@ -1777,34 +2027,36 @@ export const OverviewView = memo(function OverviewView({
                   />
                 </div>
 
-                <button
-                  type="button"
-                  data-overview-hero-exit=""
-                  onClick={() => (needsProfile ? onOpenProfiles?.() : onOpenProxies?.())}
-                  className="group flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-[var(--r-inset)] text-left transition-transform duration-150 active:scale-[0.97]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <h1
-                      title={heroTitleText}
-                      className="truncate text-base leading-tight font-semibold tracking-tight"
-                    >
-                      {heroTitleText}
-                    </h1>
-                    {showChainSubtitle && (
-                      <p
-                        data-overview-chain=""
-                        title={activeChainLabel}
-                        className="mt-0.5 truncate font-mono text-[10px] text-[var(--prisme-ink-subtle)]"
+                <div className="flex min-w-0 flex-col gap-1.5">
+                  <button
+                    type="button"
+                    data-overview-hero-exit=""
+                    onClick={() => (needsProfile ? handleManageProfiles?.() : onOpenProxies?.())}
+                    className="group flex min-w-0 cursor-pointer items-center justify-between gap-1 rounded-[var(--r-inset)] text-left transition-transform duration-150 active:scale-[0.97]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <h1
+                        title={heroTitleText}
+                        className="truncate text-base leading-tight font-semibold tracking-tight"
                       >
-                        {activeChainLabel}
-                      </p>
-                    )}
-                    <p className="mt-0.5 truncate text-[11px] text-[var(--prisme-ink-muted)]">
-                      {activeProfileName || t('vpn.noProfile')}
-                    </p>
+                        {heroTitleText}
+                      </h1>
+                      {showChainSubtitle && (
+                        <p
+                          data-overview-chain=""
+                          title={activeChainLabel}
+                          className="mt-0.5 truncate font-mono text-[10px] text-[var(--prisme-ink-subtle)]"
+                        >
+                          {activeChainLabel}
+                        </p>
+                      )}
+                    </div>
+                    <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                  <div className="flex min-w-0 items-center">
+                    {renderProfileSwitcherPill(true)}
                   </div>
-                  <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
-                </button>
+                </div>
 
                 {showFastestAlt && fastestAltNode && onSwitchNode && (
                   <button
@@ -1969,7 +2221,7 @@ export const OverviewView = memo(function OverviewView({
                       data-overview-hero-exit=""
                       title={heroTitleText}
                       aria-label={needsProfile ? t('overview.addProfileToStart') : `${heroTitleText}${hasHeroDelay ? ` (${heroDelayLabel})` : ''}`}
-                      onClick={() => (needsProfile ? onOpenProfiles?.() : onOpenProxies?.())}
+                      onClick={() => (needsProfile ? handleManageProfiles?.() : onOpenProxies?.())}
                       className="group -mx-1.5 flex min-h-[44px] cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-inset)] px-1.5 py-1 text-left transition-[transform,background-color] duration-150 hover:bg-black/[0.03] active:scale-[0.97] dark:hover:bg-white/[0.05]"
                     >
                       <div className="min-w-0 flex-1">
@@ -1985,13 +2237,6 @@ export const OverviewView = memo(function OverviewView({
                             {activeChainLabel}
                           </p>
                         )}
-                        <p className="mt-0.5 truncate text-xs text-[var(--prisme-ink-muted)]">
-                          {vpn.error ? (
-                            <span className="text-rose-600 dark:text-rose-400">{vpn.error}</span>
-                          ) : (
-                            activeProfileName || t('vpn.noProfile')
-                          )}
-                        </p>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
@@ -2006,6 +2251,15 @@ export const OverviewView = memo(function OverviewView({
                         <ChevronRight className="size-4 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
                       </div>
                     </button>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {renderProfileSwitcherPill(false)}
+                      {vpn.error && (
+                        <span className="min-w-0 truncate text-xs text-rose-600 dark:text-rose-400">
+                          {vpn.error}
+                        </span>
+                      )}
+                    </div>
 
                     {showFastestAlt && fastestAltNode && onSwitchNode && (
                       <div className="pt-0.5">
@@ -2394,9 +2648,6 @@ export const OverviewView = memo(function OverviewView({
                         <ChevronRight className="size-3 shrink-0" />
                       </button>
                     </div>
-                    <p className="mt-0.5 text-xs text-[var(--prisme-ink-muted)]">
-                      {t('overview.probeCardSub')}
-                    </p>
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -2605,9 +2856,6 @@ export const OverviewView = memo(function OverviewView({
                     <h2 className="truncate text-xs font-semibold tracking-tight text-[var(--prisme-ink)]">
                       {t('overview.widget.companion')}
                     </h2>
-                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                      {t('stage.neutralDesc')}
-                    </p>
                   </div>
                 </div>
 
@@ -2766,20 +3014,34 @@ export const OverviewView = memo(function OverviewView({
                     {formatBytes(vpnPssBytes)}
                   </p>
                 </div>
-                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
-                  <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
-                    {t('overview.activeFlows')}
-                  </p>
-                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
+                <button
+                  type="button"
+                  data-telemetry-open-flows=""
+                  onClick={() => onOpenNetworkInspector?.('connections')}
+                  className="bento-subpanel group flex w-full min-w-0 cursor-pointer flex-col items-start rounded-[var(--r-inset)] p-2 text-left transition-[transform,border-color,background-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:bg-black/[0.025] active:scale-[0.97] dark:hover:bg-white/[0.04]"
+                >
+                  <span className="flex w-full items-center justify-between gap-0.5 text-[10px] text-[var(--prisme-ink-muted)]">
+                    <span className="truncate">{t('overview.activeFlows')}</span>
+                    <ChevronRight className="size-3 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                  <span className="mt-0.5 block w-full truncate text-xs font-semibold tabular-nums">
                     {openConns}
-                  </p>
-                </div>
-                <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
-                  <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">DNS</p>
-                  <p className="mt-0.5 truncate text-xs font-semibold tabular-nums">
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-telemetry-open-dns=""
+                  onClick={() => onOpenNetworkInspector?.('dns')}
+                  className="bento-subpanel group flex w-full min-w-0 cursor-pointer flex-col items-start rounded-[var(--r-inset)] p-2 text-left transition-[transform,border-color,background-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:bg-black/[0.025] active:scale-[0.97] dark:hover:bg-white/[0.04]"
+                >
+                  <span className="flex w-full items-center justify-between gap-0.5 text-[10px] text-[var(--prisme-ink-muted)]">
+                    <span className="truncate">DNS</span>
+                    <ChevronRight className="size-3 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                  <span className="mt-0.5 block w-full truncate text-xs font-semibold tabular-nums">
                     {dnsUsed}
-                  </p>
-                </div>
+                  </span>
+                </button>
                 <div className="bento-subpanel rounded-[var(--r-inset)] p-2">
                   <p className="truncate text-[10px] text-[var(--prisme-ink-muted)]">
                     {t('overview.ruleTable')}
@@ -2795,9 +3057,6 @@ export const OverviewView = memo(function OverviewView({
               <div className="flex flex-col gap-2.5 min-[480px]:flex-row min-[480px]:items-start min-[480px]:justify-between">
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold tracking-tight">{t('overview.telemetry')}</h2>
-                  <p className="text-xs text-[var(--prisme-ink-muted)]">
-                    {t('overview.telemetrySub')}
-                  </p>
                 </div>
                 {glassLive ? (
                   <GlassActionButton
@@ -2847,29 +3106,41 @@ export const OverviewView = memo(function OverviewView({
                   </p>
                 </div>
 
-                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
-                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
+                <button
+                  type="button"
+                  data-telemetry-open-flows=""
+                  onClick={() => onOpenNetworkInspector?.('connections')}
+                  className="bento-subpanel group flex w-full min-w-0 cursor-pointer flex-col items-start rounded-[var(--r-tile)] p-3 text-left transition-[transform,border-color,background-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:bg-black/[0.025] active:scale-[0.97] dark:hover:bg-white/[0.04]"
+                >
+                  <span className="flex w-full items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Network className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span className="truncate">{t('overview.activeFlows')}</span>
-                  </div>
-                  <p className="mt-1 text-base font-semibold tabular-nums">{openConns}</p>
-                  <p className="truncate text-[11px] text-[var(--prisme-ink-subtle)]">
+                    <span className="min-w-0 flex-1 truncate">{t('overview.activeFlows')}</span>
+                    <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                  <span className="mt-1 block text-base font-semibold tabular-nums">{openConns}</span>
+                  <span className="block w-full truncate text-[11px] text-[var(--prisme-ink-subtle)]">
                     {stats?.connections?.udpFlows ?? 0} UDP · {stats?.connections?.natSlots ?? 0} NAT
-                  </p>
-                </div>
+                  </span>
+                </button>
 
-                <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
-                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
+                <button
+                  type="button"
+                  data-telemetry-open-dns=""
+                  onClick={() => onOpenNetworkInspector?.('dns')}
+                  className="bento-subpanel group flex w-full min-w-0 cursor-pointer flex-col items-start rounded-[var(--r-tile)] p-3 text-left transition-[transform,border-color,background-color] duration-150 hover:border-[var(--prisme-border-strong)] hover:bg-black/[0.025] active:scale-[0.97] dark:hover:bg-white/[0.04]"
+                >
+                  <span className="flex w-full items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
                     <Database className="size-3.5 shrink-0" style={{ color: accentHex }} />
-                    <span className="truncate">{t('overview.dnsCache')}</span>
-                  </div>
-                  <p className="mt-1 text-base font-semibold tabular-nums">
+                    <span className="min-w-0 flex-1 truncate">{t('overview.dnsCache')}</span>
+                    <ChevronRight className="size-3.5 shrink-0 text-[var(--prisme-ink-subtle)] transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                  <span className="mt-1 block text-base font-semibold tabular-nums">
                     {dnsUsed} / {dnsLimit}
-                  </p>
-                  <p className="truncate text-[11px] text-[var(--prisme-ink-subtle)]">
+                  </span>
+                  <span className="block w-full truncate text-[11px] text-[var(--prisme-ink-subtle)]">
                     {stats?.tun?.dnsHijacked ?? 0} {t('overview.hijacked')}
-                  </p>
-                </div>
+                  </span>
+                </button>
 
                 <div className="bento-subpanel rounded-[var(--r-tile)] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--prisme-ink-muted)]">
@@ -3091,8 +3362,8 @@ export const OverviewView = memo(function OverviewView({
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <GlassDialogTitle>{t('overview.probeCardTitle')}</GlassDialogTitle>
-              <GlassDialogDescription className="mt-0.5 text-xs">
-                {t('overview.probeCardSub')}
+              <GlassDialogDescription className="sr-only">
+                {t('overview.probeServicesHeader')}
               </GlassDialogDescription>
             </div>
             <span

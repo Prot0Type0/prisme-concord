@@ -1045,6 +1045,307 @@ class CompanionPackCliTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 fetch_mod.validate_geodb_file(bad_dat, "GeoSite.dat")
 
+    def test_v1_2_full_body_articulation_and_emotions(self) -> None:
+        prep_dir = self.work / "v12_full_body"
+        for fname in [
+            "companion/layers/skirt.webp",
+            "companion/layers/arm_left.webp",
+            "companion/layers/arm_right.webp",
+            "companion/layers/body.webp",
+            "companion/layers/head_base.webp",
+            "companion/layers/eye_mask.webp",
+            "companion/layers/irises.webp",
+            "companion/layers/blink_smile.webp",
+        ]:
+            write_bytes(prep_dir / fname, DUMMY_WEBP)
+
+        write_json(
+            prep_dir / "companion/manifest.json",
+            {
+                "schemaVersion": 1,
+                "renderer": "soft-mesh-v1",
+                "canvasWidth": 832,
+                "canvasHeight": 1440,
+                "camera": {
+                    "fovDeg": 30,
+                    "focusCenterY": 0.50,
+                    "halfSpanX": 0.92,
+                    "halfSpanY": 1.02,
+                    "maxYawDeg": 2.4,
+                    "maxPitchDeg": 1.8,
+                },
+                "anchors": {
+                    "neckPivot": [0.50, 0.24],
+                    "faceCenter": [0.50, 0.17],
+                    "chestCenter": [0.50, 0.39],
+                    "armLeft": [0.36, 0.31],
+                    "armRight": [0.64, 0.31],
+                    "blushLeft": [0.43, 0.19],
+                    "blushRight": [0.57, 0.19],
+                    "blushRadius": [0.042, 0.020],
+                },
+                "layers": [
+                    {
+                        "id": "skirt",
+                        "file": "layers/skirt.webp",
+                        "z": 18,
+                        "uv": [0.22, 0.48, 0.78, 0.88],
+                        "grid": [12, 16],
+                        "rig": "skirt",
+                        "anchor": "body",
+                        "sway": {"amp": 0.018, "waveAmp": 0.010, "speed": 1.3, "dropStart": 0.50, "dropSpan": 0.38},
+                    },
+                    {
+                        "id": "arm-left",
+                        "file": "layers/arm_left.webp",
+                        "z": 24,
+                        "uv": [0.24, 0.29, 0.42, 0.56],
+                        "grid": [8, 12],
+                        "rig": "arm",
+                        "anchor": "body",
+                        "pivot": "armLeft",
+                        "sway": {"dir": -1, "amp": 0.022, "speed": 1.4},
+                    },
+                    {
+                        "id": "arm-right",
+                        "file": "layers/arm_right.webp",
+                        "z": 25,
+                        "uv": [0.58, 0.29, 0.76, 0.56],
+                        "grid": [8, 12],
+                        "rig": "arm",
+                        "anchor": "body",
+                        "pivot": "armRight",
+                        "sway": {"dir": 1, "amp": 0.022, "speed": 1.4},
+                    },
+                    {
+                        "id": "body",
+                        "file": "layers/body.webp",
+                        "z": 30,
+                        "uv": [0.28, 0.23, 0.72, 0.96],
+                        "grid": [14, 18],
+                        "rig": "body",
+                        "anchor": "root",
+                        "pivot": "chestCenter",
+                    },
+                    {
+                        "id": "head-base",
+                        "file": "layers/head_base.webp",
+                        "z": 50,
+                        "uv": [0.36, 0.07, 0.64, 0.26],
+                        "grid": [14, 16],
+                        "rig": "head",
+                        "anchor": "head",
+                        "pivot": "neckPivot",
+                        "role": "face-base",
+                    },
+                    {
+                        "id": "eye-mask",
+                        "file": "layers/eye_mask.webp",
+                        "z": 51,
+                        "uv": [0.36, 0.07, 0.64, 0.26],
+                        "grid": [14, 16],
+                        "rig": "head",
+                        "anchor": "head",
+                        "pivot": "neckPivot",
+                        "role": "eye-mask",
+                    },
+                    {
+                        "id": "irises",
+                        "file": "layers/irises.webp",
+                        "z": 52,
+                        "uv": [0.36, 0.07, 0.64, 0.26],
+                        "grid": [14, 16],
+                        "rig": "head",
+                        "anchor": "head",
+                        "pivot": "neckPivot",
+                        "role": "iris",
+                        "maskLayer": "eye-mask",
+                    },
+                    {
+                        "id": "blink-smile",
+                        "file": "layers/blink_smile.webp",
+                        "z": 54,
+                        "uv": [0.36, 0.07, 0.64, 0.26],
+                        "grid": [14, 16],
+                        "rig": "head",
+                        "anchor": "head",
+                        "pivot": "neckPivot",
+                        "role": "blink-smile",
+                    },
+                ],
+                "moods": {
+                    "calm": {
+                        "blush": 0.06,
+                        "lidFloor": 0.0,
+                        "smileLid": 0.0,
+                        "headTiltZ": 0.0,
+                        "gazeBiasX": 0.0,
+                        "gazeBiasY": 0.0,
+                        "hipSwayScale": 0.85,
+                        "armLift": 0.0,
+                        "bounceAmp": 0.002,
+                        "breathSpeed": 1.35,
+                    },
+                    "affectionate": {
+                        "blush": 0.58,
+                        "lidFloor": 0.15,
+                        "smileLid": 0.85,
+                        "headTiltZ": 0.045,
+                        "gazeBiasX": 0.0,
+                        "gazeBiasY": -0.05,
+                        "hipSwayScale": 1.15,
+                        "armLift": 0.25,
+                        "bounceAmp": 0.004,
+                        "breathSpeed": 1.52,
+                    },
+                    "curious": {
+                        "blush": 0.10,
+                        "lidFloor": 0.0,
+                        "smileLid": 0.0,
+                        "headTiltZ": -0.055,
+                        "gazeBiasX": 0.12,
+                        "gazeBiasY": -0.08,
+                        "hipSwayScale": 0.95,
+                        "armLift": 0.12,
+                        "bounceAmp": 0.003,
+                        "breathSpeed": 1.48,
+                    },
+                    "excited": {
+                        "blush": 0.42,
+                        "lidFloor": 0.0,
+                        "smileLid": 0.92,
+                        "headTiltZ": 0.03,
+                        "gazeBiasX": 0.0,
+                        "gazeBiasY": -0.04,
+                        "hipSwayScale": 1.35,
+                        "armLift": 0.45,
+                        "bounceAmp": 0.008,
+                        "breathSpeed": 1.85,
+                    },
+                    "alert": {
+                        "blush": 0.04,
+                        "lidFloor": 0.0,
+                        "smileLid": 0.0,
+                        "headTiltZ": 0.0,
+                        "gazeBiasX": 0.0,
+                        "gazeBiasY": 0.0,
+                        "hipSwayScale": 0.55,
+                        "armLift": 0.18,
+                        "bounceAmp": 0.001,
+                        "breathSpeed": 2.02,
+                    },
+                    "sleepy": {
+                        "blush": 0.14,
+                        "lidFloor": 0.85,
+                        "smileLid": 0.20,
+                        "headTiltZ": -0.03,
+                        "gazeBiasX": -0.06,
+                        "gazeBiasY": 0.18,
+                        "hipSwayScale": 0.40,
+                        "armLift": -0.15,
+                        "bounceAmp": 0.001,
+                        "breathSpeed": 0.92,
+                    },
+                },
+                "interaction": {
+                    "headZoneV": [0.0, 0.20],
+                    "faceZoneV": [0.20, 0.34],
+                    "armZoneU": 0.28,
+                    "gyroScale": 1.15,
+                },
+                "dialogues": {
+                    "connected": {"en": ["Tunnel online and ready."]},
+                    "cheekTouch": {
+                        "en": ["Systems steady."],
+                        "zh-CN": ["当前状态稳定。"],
+                        "ja": ["状態は安定しています。"],
+                    },
+                    "armTap": ["Tap to inspect routes."],
+                },
+            },
+        )
+        write_json(
+            prep_dir / "pack.json",
+            {
+                "schemaVersion": 1,
+                "id": "example-atelier-v12",
+                "name": "Example Atelier v1.2",
+                "companion": {
+                    "displayName": "Companion",
+                    "live2dManifest": "companion/manifest.json",
+                },
+            },
+        )
+
+        out_zip = self.work / "out" / "atelier_v12.zip"
+        rc, res = run_cli("--input", str(prep_dir), "--output", str(out_zip))
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["live2dLayers"], 8)
+
+        rc_v, res_v = run_cli("--verify-only", str(out_zip))
+        self.assertEqual(rc_v, 0, res_v)
+        self.assertEqual(res_v["sha256"], res["sha256"])
+
+        with zipfile.ZipFile(out_zip) as zf:
+            rig = json.loads(zf.read("companion/manifest.json"))
+            self.assertEqual(rig["interaction"]["faceZoneV"], [0.20, 0.34])
+            self.assertAlmostEqual(rig["interaction"]["armZoneU"], 0.28)
+            self.assertEqual(rig["anchors"]["armLeft"], [0.36, 0.31])
+            self.assertEqual(rig["anchors"]["armRight"], [0.64, 0.31])
+            self.assertEqual(
+                rig["dialogues"]["cheekTouch"]["ja"],
+                ["状態は安定しています。"],
+            )
+            self.assertEqual(rig["dialogues"]["armTap"], ["Tap to inspect routes."])
+            by_id = {layer["id"]: layer for layer in rig["layers"]}
+            self.assertEqual(by_id["arm-left"]["rig"], "arm")
+            self.assertEqual(by_id["skirt"]["rig"], "skirt")
+            self.assertEqual(by_id["blink-smile"]["role"], "blink-smile")
+
+    def test_v1_2_negative_face_and_arm_zones(self) -> None:
+        def verify_interaction_payload(interaction: dict, name: str) -> tuple[int, dict]:
+            zpath = self.work / f"{name}.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(
+                    "pack.json",
+                    json.dumps(
+                        {
+                            "schemaVersion": 1,
+                            "id": "neg-v12",
+                            "name": "Neg v1.2",
+                            "companion": {"interaction": interaction},
+                        }
+                    ),
+                )
+            return run_cli("--verify-only", str(zpath))
+
+        for label, bad_fz in [
+            ("reversed", [0.45, 0.25]),
+            ("equal", [0.30, 0.30]),
+            ("above_one", [0.20, 1.05]),
+            ("below_zero", [-0.05, 0.30]),
+            ("wrong_len", [0.20]),
+            ("bool", [False, True]),
+            ("nan", [float("nan"), 0.40]),
+            ("inf", [0.10, float("inf")]),
+        ]:
+            rc, err = verify_interaction_payload({"faceZoneV": bad_fz}, f"fz_{label}")
+            self.assertEqual(rc, 1, f"faceZoneV {label} should fail")
+            self.assertIn("faceZoneV", err.get("error", ""))
+
+        for label, bad_au in [
+            ("zero", 0.0),
+            ("negative", -0.15),
+            ("above_half", 0.51),
+            ("bool", True),
+            ("string", "0.25"),
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+        ]:
+            rc, err = verify_interaction_payload({"armZoneU": bad_au}, f"au_{label}")
+            self.assertEqual(rc, 1, f"armZoneU {label} should fail")
+            self.assertIn("armZoneU", err.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

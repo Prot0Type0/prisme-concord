@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
@@ -103,6 +104,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     private var backEvalInFlight: Boolean = false
     private var backEvalGeneration: Long = 0L
     private var backTimeoutRunnable: Runnable? = null
+    private var lastAppliedIsDark: Boolean? = null
+    private var stopPauseGeneration: Long = 0L
+    private var deferredWebViewPauseRunnable: Runnable? = null
+    private var pendingStopPauseActive: Boolean = false
 
     @Volatile
     private var isActivityStarted: Boolean = false
@@ -115,6 +120,44 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         backTimeoutRunnable = null
         backEvalInFlight = false
         backEvalGeneration++
+    }
+
+    private fun cancelDeferredWebViewPause() {
+        deferredWebViewPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        deferredWebViewPauseRunnable = null
+        pendingStopPauseActive = false
+        stopPauseGeneration++
+    }
+
+    private fun finishDeferredStopPause(expectedGen: Long) {
+        if (
+            !shouldExecuteDeferredPause(
+                pending = pendingStopPauseActive,
+                activeGen = stopPauseGeneration,
+                expectedGen = expectedGen,
+                isStarted = isActivityStarted,
+                isResumed = isActivityResumed,
+            )
+        ) {
+            if (stopPauseGeneration == expectedGen) {
+                deferredWebViewPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+                deferredWebViewPauseRunnable = null
+                pendingStopPauseActive = false
+            }
+            return
+        }
+        deferredWebViewPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        deferredWebViewPauseRunnable = null
+        pendingStopPauseActive = false
+        if (isFinishing || isDestroyed || !::webView.isInitialized) {
+            return
+        }
+        runCatching { webView.onPause() }
+        runCatching { webView.clearCache(false) }
+        runCatching { webView.visibility = View.INVISIBLE }
+        if (::ipcClient.isInitialized) {
+            ipcClient.pauseForBackground()
+        }
     }
 
     private val backPressedCallback = object : OnBackPressedCallback(true) {
@@ -221,7 +264,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         pendingProfilePickReqId = null
         if (reqId == null) return@registerForActivityResult
         if (uri == null) {
-            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", "Selection cancelled"))
+            bridge.completeAsyncCallback(reqId, true, JSONObject().put("cancelled", true))
             return@registerForActivityResult
         }
         val displayName = queryDisplayName(uri)
@@ -278,7 +321,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         pendingPackPickReqId = null
         if (reqId == null) return@registerForActivityResult
         if (uri == null) {
-            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", "Selection cancelled"))
+            bridge.completeAsyncCallback(reqId, true, JSONObject().put("cancelled", true))
             return@registerForActivityResult
         }
         lifecycleScope.launch(Dispatchers.IO) {
@@ -307,7 +350,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         pendingPrefsPickReqId = null
         if (reqId == null) return@registerForActivityResult
         if (uri == null) {
-            bridge.completeAsyncCallback(reqId, false, JSONObject().put("error", "Selection cancelled"))
+            bridge.completeAsyncCallback(reqId, true, JSONObject().put("cancelled", true))
             return@registerForActivityResult
         }
         val displayName = queryDisplayName(uri)
@@ -568,6 +611,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 }
                 webViewPageLoaded = false
                 cancelPendingBackEvaluation()
+                cancelDeferredWebViewPause()
                 runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
                 pendingWebFileChooserCallback = null
                 pendingProfilePickReqId = null
@@ -580,7 +624,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 runCatching { view.destroy() }
                 if (!isFinishing && !isDestroyed) {
                     val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-                    val dark = nightMask == Configuration.UI_MODE_NIGHT_YES
+                    val dark = lastAppliedIsDark ?: (nightMask == Configuration.UI_MODE_NIGHT_YES)
                     val bg = if (dark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
                     val recovered = createConfiguredWebView(bg)
                     webView = recovered
@@ -594,7 +638,10 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                         isForeground = isActivityStarted,
                         setPendingReload = { pendingWebViewReloadOnStart = it },
                         loadUrl = { recovered.loadUrl(APP_ENTRY_URL) },
-                        pauseWebView = { recovered.onPause() },
+                        pauseWebView = {
+                            recovered.onPause()
+                            recovered.visibility = View.INVISIBLE
+                        },
                     )
                 } else {
                     pendingWebViewReloadOnStart = false
@@ -658,30 +705,52 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
 
     override fun onStart() {
         isActivityStarted = true
+        cancelDeferredWebViewPause()
+        if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+            if (webView.visibility != View.VISIBLE) {
+                webView.visibility = View.VISIBLE
+            }
+            ViewCompat.requestApplyInsets(webView)
+        }
         // Resume IPC before super.onStart() so ActivityResult callbacks (OpenDocument / VpnService)
         // dispatched during ON_START immediately see an unpaused IPC client.
         if (::ipcClient.isInitialized) {
             ipcClient.resumeFromBackground()
         }
         super.onStart()
-        dispatchDeferredStartReload(
+        val reloaded = dispatchDeferredStartReload(
             pendingReload = pendingWebViewReloadOnStart,
             canLoadWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
             clearPending = { pendingWebViewReloadOnStart = false },
             loadUrl = { webView.loadUrl(APP_ENTRY_URL) },
         )
+        if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+            runCatching { webView.onResume() }
+            if (!reloaded && shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)) {
+                runCatching { webView.evaluateJavascript(buildAppResumeJs(), null) }
+            }
+        }
     }
 
     override fun onResume() {
         isActivityStarted = true
         isActivityResumed = true
+        cancelDeferredWebViewPause()
+        if (::webView.isInitialized && !isFinishing && !isDestroyed && webView.visibility != View.VISIBLE) {
+            webView.visibility = View.VISIBLE
+        }
         super.onResume()
         dispatchResumeSequence(
             pendingReload = pendingWebViewReloadOnStart,
             canUseWebView = ::webView.isInitialized && !isFinishing && !isDestroyed,
             clearPending = { pendingWebViewReloadOnStart = false },
             loadUrl = { webView.loadUrl(APP_ENTRY_URL) },
-            resumeWebView = { webView.onResume() },
+            resumeWebView = {
+                webView.onResume()
+                if (shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)) {
+                    runCatching { webView.evaluateJavascript(buildAppResumeJs(), null) }
+                }
+            },
         )
         if (!autoConnectEvaluated && ::ipcClient.isInitialized && ipcClient.cachedRpcReady) {
             maybeEvaluateAutoConnect()
@@ -701,37 +770,59 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
         isActivityResumed = false
         isActivityStarted = false
         cancelPendingBackEvaluation()
+        cancelDeferredWebViewPause()
+        val canDispatchJs =
+            ::webView.isInitialized &&
+                !isFinishing &&
+                !isDestroyed &&
+                shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)
+        val expectedStopGen = if (canDispatchJs) {
+            pendingStopPauseActive = true
+            ++stopPauseGeneration
+        } else {
+            -1L
+        }
         dispatchStopTrim(
             isChangingConfigurations = isChangingConfigurations,
-            evictIcons = { iconCache.evictAll() },
+            evictIcons = {
+                iconCache.evictAll()
+                if (::bridge.isInitialized) bridge.clearAppLabelCache()
+            },
             dispatchJsMemoryTrim = {
-                if (::webView.isInitialized &&
-                    !isFinishing &&
-                    !isDestroyed &&
-                    shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)
-                ) {
+                if (canDispatchJs) {
                     webView.evaluateJavascript(
                         buildMemoryTrimJs(STOP_MEMORY_TRIM_LEVEL),
-                        null,
-                    )
+                    ) {
+                        // Allow React passive useEffect([appHidden]) one frame to flush draft saves
+                        // into the bridge before pausing WebView and :vpn IPC.
+                        mainHandler.postDelayed({ finishDeferredStopPause(expectedStopGen) }, 16L)
+                    }
                 }
             },
             pauseWebView = {
-                if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+                if (canDispatchJs) {
+                    val runnable = Runnable { finishDeferredStopPause(expectedStopGen) }
+                    deferredWebViewPauseRunnable = runnable
+                    mainHandler.postDelayed(runnable, DEFERRED_WEBVIEW_PAUSE_TIMEOUT_MS)
+                } else if (::webView.isInitialized && !isFinishing && !isDestroyed) {
                     webView.onPause()
+                    webView.visibility = View.INVISIBLE
                 }
             },
             clearWebViewRamCache = {
-                if (::webView.isInitialized && !isFinishing && !isDestroyed) {
+                if (!canDispatchJs && ::webView.isInitialized && !isFinishing && !isDestroyed) {
                     webView.clearCache(false)
                 }
             },
             pauseIpc = {
-                if (::ipcClient.isInitialized) {
+                if (!canDispatchJs && ::ipcClient.isInitialized) {
                     ipcClient.pauseForBackground()
                 }
             },
         )
+        if (isChangingConfigurations && expectedStopGen >= 0L) {
+            cancelDeferredWebViewPause()
+        }
         super.onStop()
     }
 
@@ -746,13 +837,15 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!shouldTrimUiMemory(level)) return
-        iconCache.evictAll()
         val trimWebView = Runnable {
+            val effectiveLevel = resolveUiTrimLevel(level, isActivityStarted) ?: return@Runnable
+            iconCache.evictAll()
+            if (::bridge.isInitialized) bridge.clearAppLabelCache()
             if (isFinishing || isDestroyed || !::webView.isInitialized) return@Runnable
             runCatching { webView.clearCache(false) }
             if (shouldDispatchJsMemoryTrim(webViewPageLoaded, pendingWebViewReloadOnStart)) {
                 runCatching {
-                    webView.evaluateJavascript(buildMemoryTrimJs(level), null)
+                    webView.evaluateJavascript(buildMemoryTrimJs(effectiveLevel), null)
                 }
             }
         }
@@ -766,6 +859,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     override fun onDestroy() {
         pendingWebViewReloadOnStart = false
         cancelPendingBackEvaluation()
+        cancelDeferredWebViewPause()
         iconCache.evictAll()
         runCatching { pendingWebFileChooserCallback?.onReceiveValue(null) }
         pendingWebFileChooserCallback = null
@@ -861,10 +955,12 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
             val topDp = (bars.top / density).roundToInt()
             val bottomDp = (bars.bottom / density).roundToInt()
-            bridge.pushInsetsToJs(topDp, bottomDp)
+            val imeBottomDp = ((ime.bottom - bars.bottom).coerceAtLeast(0) / density).roundToInt()
+            bridge.pushInsetsToJs(topDp, bottomDp, imeBottomDp)
             insets
         }
         ViewCompat.requestApplyInsets(webView)
@@ -981,6 +1077,7 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
     }
 
     override fun applySystemBarStyle(isDark: Boolean) {
+        lastAppliedIsDark = isDark
         val bgColor = if (isDark) OPAQUE_BG_DARK else OPAQUE_BG_LIGHT
         window.decorView.setBackgroundColor(bgColor)
         if (::webView.isInitialized) {
@@ -1407,9 +1504,43 @@ class MainActivity : AppCompatActivity(), PrismeConcordBridge.HostActions {
                 level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         }
 
+        /**
+         * Normalizes OS `onTrimMemory(level)` against current `isActivityStarted` visibility:
+         * - Skips duplicate `TRIM_MEMORY_UI_HIDDEN` immediately after `onStop()`.
+         * - Clamps foreground `level >= 20` trims down to `TRIM_MEMORY_RUNNING_CRITICAL` (15)
+         *   so visible UI never enters hidden/evicted state.
+         */
+        @Suppress("DEPRECATION")
+        internal fun resolveUiTrimLevel(level: Int, isActivityStarted: Boolean): Int? {
+            if (!shouldTrimUiMemory(level)) return null
+            if (!isActivityStarted && level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                return null
+            }
+            if (isActivityStarted && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                return ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            }
+            return level
+        }
+
         internal fun buildMemoryTrimJs(level: Int): String {
             return "window.__prismeMemoryTrim && window.__prismeMemoryTrim($level);"
         }
+
+        internal fun buildAppResumeJs(): String {
+            return "window.__prismeAppResume && window.__prismeAppResume();"
+        }
+
+        internal fun shouldExecuteDeferredPause(
+            pending: Boolean,
+            activeGen: Long,
+            expectedGen: Long,
+            isStarted: Boolean,
+            isResumed: Boolean,
+        ): Boolean {
+            return pending && activeGen == expectedGen && !isStarted && !isResumed
+        }
+
+        private const val DEFERRED_WEBVIEW_PAUSE_TIMEOUT_MS = 120L
 
         /**
          * RFC 3986 percent-decoder that decodes `%XX` UTF-8 byte sequences while strictly

@@ -550,7 +550,26 @@ export function GlassLayer({
   optics,
 }: GlassLayerProps) {
   const lite = useSyncExternalStore(subscribeLiteMode, isLiteMode, () => false)
-  const off = disabled || lite
+  const [bgSuspended, setBgSuspended] = useState(
+    () => typeof document !== 'undefined' && document.hidden
+  )
+  useEffect(() => {
+    const onTrim = (e: Event) => {
+      const level = (e as CustomEvent<{ level?: number }>).detail?.level
+      if (level === undefined || level >= 20) setBgSuspended(true)
+    }
+    const onResume = () => setBgSuspended(false)
+    const onVis = () => setBgSuspended(document.hidden)
+    window.addEventListener('prisme-memory-trim', onTrim)
+    window.addEventListener('prisme-app-resume', onResume)
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.removeEventListener('prisme-memory-trim', onTrim)
+      window.removeEventListener('prisme-app-resume', onResume)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [])
+  const off = disabled || lite || bgSuspended
   const canvasRef = useRef<HTMLCanvasElement>(null)
   // The droplet mode changes without rebuilding the glass, so the change itself animates.
   const dropletRef = useRef(droplet)

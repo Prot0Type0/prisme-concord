@@ -8,7 +8,7 @@
 
 # Prisme Concord
 
-**A fast, low-memory open-source Android proxy & VPN client compatible with Clash / Mihomo YAML, VLESS REALITY, Hysteria2, TUIC, AnyTLS, WireGuard, and Tailscale — powered by the pure-Rust [Concord](https://github.com/concord-net/concord) core, an isolated `:vpn` process, and a foldable-first WebGL2 Liquid Glass & Crystal UI.**
+**An ultra-low-memory open-source Android proxy & VPN client (`~21–32 MB` pure-Rust `:vpn` process) featuring a real-time WebGL2 Liquid Glass UI, a full-page 2D Live Companion with zero-key offline diagnostics, and full Clash / Mihomo YAML, VLESS REALITY, Hysteria2, TUIC, AnyTLS, WireGuard, and Tailscale support.**
 
 **English** · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)
 
@@ -21,7 +21,7 @@
 
 <br />
 
-[![Download Latest APK (v0.6.1)](https://img.shields.io/badge/Download%20APK-v0.6.1%20arm64--v8a%20(Signed)-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.1/prisme-concord-v0.6.1-arm64-release.apk)
+[![Download Latest APK (v0.7.0)](https://img.shields.io/badge/Download%20APK-v0.7.0%20arm64--v8a%20(Signed)-1F8F63?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.7.0/prisme-concord-v0.7.0-arm64-release.apk)
 [![All Releases](https://img.shields.io/badge/GitHub%20Releases-Changelog%20%26%20SHA256-3A3129?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Prot0Type0/prisme-concord/releases/latest)
 
 </div>
@@ -32,15 +32,15 @@
 
 | File | Target | Direct Link | Notes |
 | :--- | :--- | :--- | :--- |
-| **Signed Release APK (`v0.6.1`)** | Android 8.0+ (`arm64-v8a`, Android 15/16 16 KB page-aligned) | [prisme-concord-v0.6.1-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.1/prisme-concord-v0.6.1-arm64-release.apk) | Permanent release keystore (`v0.3.0+` upgrades cleanly in-place); offline GeoIP / GeoSite / ASN GeoDB bundled |
-| **SHA-256 Checksums** | Integrity verification | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.6.1/SHA256SUMS.txt) | Run `sha256sum -c SHA256SUMS.txt` before sideloading |
+| **Signed Release APK (`v0.7.0`)** | Android 8.0+ (`arm64-v8a`, Android 15/16 16 KB page-aligned) | [prisme-concord-v0.7.0-arm64-release.apk](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.7.0/prisme-concord-v0.7.0-arm64-release.apk) | Permanent release keystore (`v0.3.0+` upgrades cleanly in-place); offline GeoIP / GeoSite / ASN GeoDB bundled |
+| **SHA-256 Checksums** | Integrity verification | [SHA256SUMS.txt](https://github.com/Prot0Type0/prisme-concord/releases/download/v0.7.0/SHA256SUMS.txt) | Run `sha256sum -c SHA256SUMS.txt` before sideloading |
 | **Latest Release Page** | Release notes & older builds | [GitHub Releases (Latest)](https://github.com/Prot0Type0/prisme-concord/releases/latest) | Also supports in-app update checks in **Settings → About** |
 
-1. Download **`prisme-concord-v0.6.1-arm64-release.apk`** above and install directly on Android 8.0+ (`arm64-v8a`).
+1. Download **`prisme-concord-v0.7.0-arm64-release.apk`** above and install directly on Android 8.0+ (`arm64-v8a`).
    - Upgrading from `v0.3.0+` works in-place without uninstalling or losing profiles.
    - On Samsung Dual Messenger or multi-user devices via ADB, pass `--user 0` to avoid duplicate secondary-profile icons:
      ```bash
-     adb install -r --user 0 prisme-concord-v0.6.1-arm64-release.apk
+     adb install -r --user 0 prisme-concord-v0.7.0-arm64-release.apk
      ```
 2. Open **Profiles** (or tap a `clash://` / `prisme://install-config` deep link), import a Clash / Mihomo / Concord YAML subscription URL or local config file, grant Android VPN permission once, and tap **Connect VPN**.
 
@@ -59,41 +59,39 @@
 
 ## Why Prisme Concord?
 
-Most Android Clash/proxy clients keep their entire UI runtime resident in the background or wrap garbage-collected cores with unpredictable memory spikes. **Prisme Concord** isolates networking inside a lean pure-Rust `:vpn` process while delivering a tactile 120Hz WebGL2 Liquid Glass & Crystal UI engineered for everyday phones and foldables.
+Most Android Clash/proxy clients keep their entire UI runtime resident in the background or wrap garbage-collected cores with unpredictable memory spikes. **Prisme Concord** isolates networking inside a lean pure-Rust `:vpn` process, aggressively releases GPU and WebGL2 resources the moment you leave the app, and pairs a real-time WebGL2 Liquid Glass UI with a full-page 2D Live Companion engineered for everyday phones and foldables.
 
-### Memory & Performance Engineering (`v0.5.0`)
+### Memory & Performance Engineering (`v0.7.0`)
 
-| What Matters | Prisme Concord (`v0.5.0`) | Why It Helps |
+| What Matters | Prisme Concord (`v0.7.0`) | Why It Helps |
 | :--- | :--- | :--- |
-| **Isolated `:vpn` Process** | **~45–63 MB steady PSS** on Galaxy Z Fold 7 (`0 KB` Graphics · `0` WebViews) | Swiping away the UI releases 100% of WebView memory while your tunnel keeps running. |
-| **Idle `:vpn` & Background Trim** | Unbinds `ACTION_BIND_IPC` on `onStop()`, evicts icon/WebView RAM caches, applies `Cache-Control: no-store` on local assets, sets `RENDERER_PRIORITY_IMPORTANT` (`waivedWhenNotVisible = true`), and serializes pressure/trim via `MemoryPressureController` | When VPN is OFF, `:vpn` exits cleanly; background UI drops transient caches without breaking foreground dialogs or multi-window splits. |
-| **Zero-Overhead Opt-In Lab & Tailscale** | **Concord Lab** stays unmounted at the bottom of Settings until manually enabled (`0` RAM/WebGL when off); Tailscale (`libconcord_tsnet.so`) dynamically `dlopen()`s only when enabled (**0 B** when off) | Full power-user diagnostics and Tailscale/Headscale mesh without paying memory overhead during daily use. |
+| **Isolated Pure-Rust `:vpn` Process** | **`20.6–31.5 MB` steady PSS** verified on Galaxy Z Fold 7 & S25 Ultra (`0 KB` Graphics · `0` WebViews) | Swiping away or backgrounding the UI releases WebView overhead while your tunnel keeps running lean. |
+| **Deep Background GPU & RAM Parking** | **`-60.5%` UI Total PSS** (`380.3 → 150.3 MB`) & **`-83.4%` Graphics** (`195.2 → 32.3 MB`) on Galaxy Z Fold 7 with an 18-layer 2D Live rig + wallpaper loaded | On `onStop()` / OS trim, Prisme unmounts the Live2D WebGL2 stage (`bgParked`), calls `WEBGL_lose_context` on Liquid Glass, synchronously revokes wallpaper Blob URLs, unmounts per-app icons, evicts LRU caches, and pauses the renderer & IPC socket — waking cleanly with zero black flash. |
+| **Zero-Overhead Opt-In Lab & Tailscale** | **Concord Lab** stays unmounted at the bottom of Settings until enabled (`0` UI RAM/WebGL when off); Tailscale (`libconcord_tsnet.so`) dynamically `dlopen()`s only when enabled (**`0 B`** when off) | Full power-user diagnostics and Tailscale/Headscale mesh without paying memory overhead during daily use. |
 | **Lean App Listing & Icon Budget** | `getInstalledApplications(0)` (skips multi-MB `<meta-data>` Bundles), deferred loading until Profiles opens, off-tab icon bitmap release, `512 KiB` `72×72` WebP icon LRU, `LruCache(256)` UID lookup cache | Smooth scrolling through 600+ installed apps with minimal RAM spikes. |
-| **WebGL2 & Live2D VRAM Discipline** | Clamped textures (`≤1280px` / `≤1024px` Lite), 1-by-1 streaming upload + `bitmap.close()`, instant 0ms background Live2D hibernation, strict off-tab WebGL unmount, **0 `[data-glass-host]` in Lite Mode across all 5 tabs** | Prevents GPU VRAM bloat across tabs and background states while keeping Lite Mode genuinely zero-WebGL. |
-| **120Hz Silky Spring Motion** | Keep-Alive tab cache (`9.8–15.2ms` revisit switches), synchronized **420ms spring** tab & `<GlassLens>` glide (`prefers-reduced-motion` compliant), interruptible WAAPI FLIP tile editor | Silky, unhurried tab transitions and zero-jump Bento tile editing. |
+| **Zero-WebGL Lite Mode** | **`0` `[data-glass-host]` and `0` `<canvas>` across all 5 tabs** when Lite Performance Mode is enabled | Maximum battery life and minimal memory footprint on older devices. |
+| **120Hz Silky Motion & `0ms` Dock** | **`0ms`** `pointerdown` dock response, Keep-Alive tab cache (`9.8–15.2ms` revisits), dual-layer crossfade/slide transitions, **`5.41%` jank / `9ms` median** 5-tab tour on Fold 7 | Instant tactile feedback without abrupt cuts or layout jump. |
 | **Android 15/16 16 KB Ready** | All 3 native `.so` libraries CI-verified for 16 KB ELF `PT_LOAD` + `zipalign -P 16` | Ready for modern Android 15/16 `arm64-v8a` devices out of the box. |
 
 ---
 
-## Highlights
+## Core Feature Pillars
 
-### 1. Crystal Glass Materiality, Expanded WebGL2 Liquid Glass & 420ms Spring Motion
-- **Harmonized Crystal & WebGL2 Refraction**: Non-WebGL surfaces (`.prisme-chrome` `blur(20px)` sticky header & floating dock, `.bento-panel`, `.bento-tile`, `.bento-subpanel`, `.prisme-chip`) share crisp layered crystal bevels, top specular rims, and low-opacity clarity floors matched to real WebGL2 Liquid Glass refraction in both Pearl Light and Obsidian Dark modes.
-- **Expanded Liquid Glass Controls**: Merged single-host header **Language + Day/Night** `<GlassButtonGroup>`, WebGL2 Liquid Glass on **Probe** (`GlassSwap` / `<GlassButtonGroup>`), **Release Memory Pool** (`<GlassActionButton>` with `MemoryStick`), active **Proxies Policy Group** pill (0px vertical micro-scroll), Overview VPN CTA (emerald green when connected), Settings `<GlassSelect>` / `<GlassTabs>`, and floating capsule `<GlassLens>` navigation.
-- **Silky 420ms Spring Navigation & Centered Companion**: Simplified **5-tab navigation bar** (`Overview · Proxies · Companion · Profiles · Settings`) with synchronized 420ms spring lens & page transitions and a dead-center faceted crystal **Companion** orb (`>=720px` adapts into a compact left side rail; navigation remains visible on Companion).
-- **Full Optical Customization & FlClash-Inspired Bento Editor**: Live **Wallpaper Visibility** (`0–100%`), **Card Glass Opacity** (`18–92%`), **Glass Blur** (`0–12px`), **Tab Transition** (`Slide` / `Fade`), **Lite Performance Mode** (`0` WebGL hosts), and straddling corner tile controls (`drag`, `×` hide, `1/2 ↔ 2/2` resize) with WAAPI spring FLIP reordering.
+### 1. Full-Page 2D Live Companion System & Zero-Key Offline Network Copilot
+- **Built-In 17-Layer Full-Body Preset (`Hime · Prisme v1.2.0`)**: Works immediately with zero downloads — full-body `soft-mesh-v1` articulation (kimono sleeves, pleated hakama, `sidelock-left/right`, `obi-ribbon`, Daylight & Obsidian variants), C1 scalp-locked hair kinematics (zero double-crown split on head tilt), 100%-opaque mutually exclusive facial cels (zero eye/mouth ghosting), 8 telemetry-driven emotion moods, 4-zone touch reactions (`headPat`, `cheekTouch`, `armTap`, `poke`), Pure Stage toggle, and slide-up History Sheet.
+- **Zero-Key Offline Copilot + Optional Local / BYOK LLM**: Ready in the center navigation slot with **zero API key** and **zero network requests**. Run 15 built-in slash commands (`/diag` 7-point health scorecard, `/fastest` node ranking, `/mode`, `/vpn`, `/test`, `/probe`, `/memory`, `/tailscale`, `/traffic`, `/dns`, `/geodb`, `/tips`, `/pack`, `/help`) or natural trilingual prompts — and switch in one tap to loopback Ollama / `llama.cpp` or **OpenAI-compatible / DeepSeek / Google Gemini** (including reasoning/thinking models).
+- **Strict Privacy & Confirmation Guardrails**: Local turns never leave the device; API keys live in `0600` write-only `noBackupFilesDir`; cloud requests route Fail-Closed through Concord's local loopback proxy when VPN is active; state-changing actions require manual approval on a full-JSON confirmation card.
+- **Open Companion Pack Spec (`v1.2`)**: Import external `.zip` multi-aspect wallpapers & full-body 2D Live packs ([`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md)) validated by the zero-dependency Python 3 CLI (`Zip-Slip` & symlink sandboxed). Zero personal artwork ships in the repo.
 
-### 2. Intuitive Proxy, Subscription, Split-Tunnel & Opt-In Concord Lab
-- **Smart Node Management**: Nested proxy groups show their live resolved exit (`→ Node`) with 1-tap drill-down & Back breadcrumbs, **Locate Active Node**, calibrated latency colors (`<250ms` green / `250–600ms` amber / `>600ms` orange), live `done/total` batch delay progress, persistent **Hide Timeout**, and 1-tap **Faster Alternative** switching on Overview.
-- **Rich Subscription Metadata**: Captures `Subscription-Userinfo` quota bars & expiry countdowns, `Profile-Update-Interval`, and RFC 5987 filenames, with **Update All**, **Copy URL**, and confirmed `clash://` / `prisme://` deep-link import.
-- **Fast Per-App Split Tunneling**: Blacklist / Whitelist modes with frozen sort order while toggling, automatic self-exclusion, and bulk **Select Visible / Invert / Copy / Paste** package list tools.
-- **Opt-In Concord Lab (Bottom of Settings)**: Manually enable **Concord Lab** at the end of Settings whenever you need live **Active Flows** (Pause/Sort + Glass Detail Sheet), lazy-paginated **Routing Rules**, real-time **Logs & DNS**, **Modules** (Surge `.sgmodule` / Loon / QX / Stash), HTTPS **MITM** + Root CA export, **QuickJS** scripting, declarative **Compose**, or on-demand **Tailscale / Headscale**.
+### 2. Real-Time WebGL2 Liquid Glass UI & 120Hz Silky Motion
+- **Authentic Multi-Surface WebGL2 Refraction**: Floating `<GlassLens>` dock & foldable side rail, `<GlassDropdownMenu>` header language & hero profile switchers, tactile WebGL2 **`<Switch>`** (Show System Apps, viewport-windowed Per-App Bypass, Tailscale, Concord Lab), **`<RangeSlider>`** with rolling `<GlassCounter>` (Timeout & Concurrency), **`<GlassSelect>`** (Connections Transport & DNS Record Type), and a 3-surface Companion composer that lifts cleanly above the Android IME keyboard.
+- **Optical Studio & Optional Bento Dashboard**: Live sliders for **Wallpaper Visibility** (`0–100%`), **Card Glass Opacity** (`18–92%`), **Glass Blur** (`0–12px`), **Tab Transition** (`Slide` / `Fade`), **Lite Performance Mode**, and WAAPI FLIP Bento tile editing (the Overview Companion card is optional and off by default for a clean dashboard).
+- **Clean, Low-Clutter Navigation**: Balanced 5-tab bar (`Overview · Proxies · Companion · Profiles · Settings`, adapting into a side rail at `>=720px`) with `0ms` `pointerdown` dock switching, dual-layer transitions, and restrained, uncluttered interface copy.
 
-### 3. Offline-First Companion (Enabled Out of the Box, Zero API Key)
-- **Zero-Key Offline Experience**: Ready immediately in the center navigation slot with **zero API key** and **zero network requests**. Run 15 built-in slash commands (`/diag` 7-point health scorecard, `/fastest` full-group node ranking, `/mode`, `/vpn`, `/test`, `/probe`, `/memory`, `/tailscale`, `/traffic`, `/dns`, `/geodb`, `/tips`, `/pack`, `/help`) or natural trilingual prompts.
-- **Optional Local LLM & BYOK Cloud**: Connect loopback local LLMs (`http://127.0.0.1` / `http://localhost`, e.g., Ollama / `llama.cpp`, no key required) or **OpenAI-compatible / DeepSeek / Google Gemini** (including reasoning/thinking models), switching between `Local · Offline` and `LLM` in one tap.
-- **Strict Privacy & Confirmation Guardrails**: Local turns never leave the device; API keys live in `0600` write-only `noBackupFilesDir`; cloud requests route natively through Concord's local loopback proxy (Fail-Closed when VPN is active); every state-changing action requires manual approval on a full-JSON confirmation card.
-- **Open Companion Pack Spec (`v1.1`)**: Import external `.zip` wallpaper & zero-SDK soft-mesh WebGL2 Live2D packs ([`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md)) with strict Zip-Slip/symlink sandboxing. Zero personal artwork ships in the repo.
+### 3. Multi-Subscription Workflow, Process-Aware Flows & Live DNS Inspector
+- **1-Tap Hero Profile Switcher & Subscriptions**: Switch Clash / Mihomo / Concord YAML profiles directly from the Overview hero card; parses `Subscription-Userinfo` quota/expiry, `Profile-Update-Interval`, and RFC 5987 filenames, with **Update All**, **Copy URL**, and confirmed `clash://` / `prisme://` deep-link import.
+- **Smart Node Management & Split Tunneling**: Nested proxy group drill-down (`→ Node`), **Locate Active Node**, color-coded latency, live `done/total` batch delay progress, persistent **Hide Timeout**, 1-tap **Faster Alternative**, and Blacklist / Whitelist Per-App Bypass with bulk Select / Invert / Copy / Paste.
+- **Opt-In Concord Lab (`By App` Flows & Dedicated DNS Tab)**: Enable **Concord Lab** at the bottom of Settings to inspect active flows grouped by resolved Android app name & native icon (`resolveAppLabels`), filter by TCP/UDP, run live `A / AAAA / CNAME / HTTPS` queries and Fake-IP/DNS cache flushes in the dedicated **DNS** tab, browse lazy-paginated rules, manage Surge `.sgmodule` / Loon / QX / Stash modules, HTTPS MITM + Root CA export, QuickJS scripts, declarative Compose, and on-demand **Tailscale / Headscale**.
 
 ### 4. Pure-Rust Core & Hardened Security
 - **Offline Bundled GeoDB**: Ships with DEFLATE-compressed `geoip.metadb`, `GeoSite.dat`, and `ASN.mmdb` seeded atomically on first launch with SHA-256 verification.
@@ -135,6 +133,101 @@ flowchart LR
 
   BR <--> IPC
   IPC <--> SVC
+```
+
+---
+
+## Theme & Companion Pack Example (`Spec v1.2`)
+
+Build and validate custom `.zip` wallpaper and full-body 2D Live packs locally using the zero-dependency Python 3 CLI. See [`docs/COMPANION_PACK_SPEC.md`](./docs/COMPANION_PACK_SPEC.md) for the complete schema, camera framing rules, security caps, and backward compatibility (`schemaVersion: 1` supports `v1.0`, `v1.1`, and `v1.2`).
+
+**`pack.json`**
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "example-atelier-pack",
+  "name": "Example Atelier Pack",
+  "version": "1.0.0",
+  "author": "Community Creator",
+  "license": "CC-BY-4.0",
+  "accentHex": "#C8A97E",
+  "wallpapers": {
+    "desktopDay": "wallpapers/desktop-day.webp",
+    "desktopNight": "wallpapers/desktop-night.webp",
+    "mobileDay": "wallpapers/mobile-day.webp",
+    "mobileNight": "wallpapers/mobile-night.webp"
+  },
+  "companion": {
+    "displayName": "Companion",
+    "live2dManifest": "companion/manifest.json",
+    "fallbackSprite": "companion/sprites/idle.webp"
+  }
+}
+```
+
+**`companion/manifest.json` (Full-Body 2D Live Template)**
+
+```json
+{
+  "schemaVersion": 1,
+  "renderer": "soft-mesh-v1",
+  "canvasWidth": 832,
+  "canvasHeight": 1440,
+  "camera": {
+    "fovDeg": 30,
+    "focusCenterY": 0.50,
+    "halfSpanX": 0.92,
+    "halfSpanY": 1.02,
+    "maxYawDeg": 2.4,
+    "maxPitchDeg": 1.8
+  },
+  "anchors": {
+    "neckPivot": [0.50, 0.24],
+    "faceCenter": [0.50, 0.17],
+    "chestCenter": [0.50, 0.39],
+    "armLeft": [0.36, 0.31],
+    "armRight": [0.64, 0.31]
+  },
+  "layers": [
+    { "id": "skirt", "file": "layers/skirt.webp", "z": 18, "uv": [0.22, 0.48, 0.78, 0.88], "grid": [12, 16], "rig": "skirt", "anchor": "body" },
+    { "id": "arm-left", "file": "layers/arm_left.webp", "z": 24, "uv": [0.24, 0.29, 0.42, 0.56], "grid": [8, 12], "rig": "arm", "anchor": "body", "pivot": "armLeft", "sway": { "dir": -1, "amp": 0.022 } },
+    { "id": "arm-right", "file": "layers/arm_right.webp", "z": 25, "uv": [0.58, 0.29, 0.76, 0.56], "grid": [8, 12], "rig": "arm", "anchor": "body", "pivot": "armRight", "sway": { "dir": 1, "amp": 0.022 } },
+    { "id": "body", "file": "layers/body.webp", "z": 30, "uv": [0.24, 0.23, 0.76, 0.96], "grid": [14, 18], "rig": "body", "anchor": "root", "pivot": "chestCenter" },
+    { "id": "head-base", "file": "layers/head_base.webp", "z": 50, "uv": [0.36, 0.07, 0.64, 0.26], "grid": [14, 16], "rig": "head", "anchor": "head", "pivot": "neckPivot", "role": "face-base" },
+    { "id": "eye-mask", "file": "layers/eye_mask.webp", "z": 51, "uv": [0.36, 0.07, 0.64, 0.26], "grid": [14, 16], "rig": "head", "anchor": "head", "pivot": "neckPivot", "role": "eye-mask" },
+    { "id": "irises", "file": "layers/irises.webp", "z": 52, "uv": [0.36, 0.07, 0.64, 0.26], "grid": [14, 16], "rig": "head", "anchor": "head", "pivot": "neckPivot", "role": "iris", "maskLayer": "eye-mask" },
+    { "id": "blink-smile", "file": "layers/blink_smile.webp", "z": 55, "uv": [0.36, 0.07, 0.64, 0.26], "grid": [14, 16], "rig": "head", "anchor": "head", "pivot": "neckPivot", "role": "blink-smile" }
+  ],
+  "interaction": {
+    "headZoneV": [0.0, 0.20],
+    "faceZoneV": [0.20, 0.34],
+    "armZoneU": 0.20,
+    "gyroScale": 1.0
+  },
+  "dialogues": {
+    "connected": { "en": ["Tunnel online and ready."] },
+    "cheekTouch": { "en": ["All signals look steady."] },
+    "armTap": { "en": ["Tap to inspect active routes."] }
+  },
+  "moods": {
+    "calm": { "blush": 0.06, "smileLid": 0.0, "headTiltZ": 0.0, "gazeBiasX": 0.0, "gazeBiasY": 0.0, "hipSwayScale": 0.85, "armLift": 0.0, "bounceAmp": 0.002 },
+    "happy": { "blush": 0.32, "smileLid": 0.0, "headTiltZ": 0.025, "gazeBiasX": 0.0, "gazeBiasY": -0.04, "hipSwayScale": 1.15, "armLift": 0.20, "bounceAmp": 0.005 },
+    "affectionate": { "blush": 0.58, "lidFloor": 0.0, "smileLid": 1.0, "headTiltZ": 0.045, "gazeBiasX": 0.0, "gazeBiasY": -0.05, "hipSwayScale": 1.20, "armLift": 0.25, "bounceAmp": 0.004 },
+    "curious": { "blush": 0.10, "smileLid": 0.0, "headTiltZ": -0.055, "gazeBiasX": 0.12, "gazeBiasY": -0.08, "hipSwayScale": 0.95, "armLift": 0.12, "bounceAmp": 0.003 },
+    "thinking": { "blush": 0.10, "lidFloor": 0.35, "smileLid": 0.0, "headTiltZ": 0.032, "gazeBiasX": -0.10, "gazeBiasY": -0.12, "hipSwayScale": 0.70, "armLift": 0.08, "bounceAmp": 0.002 },
+    "excited": { "blush": 0.44, "smileLid": 1.0, "headTiltZ": 0.030, "gazeBiasX": 0.0, "gazeBiasY": -0.04, "hipSwayScale": 1.35, "armLift": 0.45, "bounceAmp": 0.008 },
+    "alert": { "blush": 0.04, "smileLid": 0.0, "headTiltZ": 0.0, "gazeBiasX": 0.0, "gazeBiasY": 0.0, "hipSwayScale": 0.55, "armLift": 0.18, "bounceAmp": 0.001 },
+    "sleepy": { "blush": 0.14, "lidFloor": 1.0, "smileLid": 0.0, "headTiltZ": -0.030, "gazeBiasX": -0.06, "gazeBiasY": 0.18, "hipSwayScale": 0.40, "armLift": -0.15, "bounceAmp": 0.001 }
+  }
+}
+```
+
+**Build & Verify**
+
+```bash
+python scripts/build-companion-pack.py --input ./example-atelier-pack --output ./example-atelier-pack.zip
+python scripts/build-companion-pack.py --verify-only ./example-atelier-pack.zip
 ```
 
 ---
@@ -199,16 +292,16 @@ cd android
 
 ### Automated Tests & Contract Verification
 ```bash
-# Companion Pack CLI unit & security tests (12 tests)
+# Companion Pack CLI unit & security tests (14 tests)
 python3 scripts/test_pack_cli.py
 
 # Upstream Concord JSON-RPC 2.0 schema drift check (80 upstream methods)
 python3 scripts/check_rpc_schema.py
 
-# Web frontend typecheck & unit tests (10 suites / 73 tests)
+# Web frontend typecheck & unit tests (13 suites / 93 tests)
 (cd web && npx tsc --noEmit && npm test)
 
-# Android JVM unit tests (12 suites / 87 tests)
+# Android JVM unit tests (12 suites / 102 tests)
 (cd android && ./gradlew testDebugUnitTest)
 ```
 

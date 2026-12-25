@@ -272,6 +272,46 @@ class VpnIpcAndMemoryTrimTest {
             "window.__prismeMemoryTrim && window.__prismeMemoryTrim(20);",
             MainActivity.buildMemoryTrimJs(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN),
         )
+        assertEquals(
+            "window.__prismeAppResume && window.__prismeAppResume();",
+            MainActivity.buildAppResumeJs(),
+        )
+        assertTrue(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 3L,
+                expectedGen = 3L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 4L,
+                expectedGen = 3L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 3L,
+                expectedGen = 3L,
+                isStarted = true,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = false,
+                activeGen = 3L,
+                expectedGen = 3L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
     }
 
     @Test
@@ -874,5 +914,92 @@ class VpnIpcAndMemoryTrimTest {
         delivery.completeIpcReconnectOnMain(epoch2, generation = 5, delivered = true)
         assertEquals(5, delivery.lastDeliveredGeneration())
         assertFalse(delivery.shouldScheduleIpcReconnect(5))
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun round3TrimLevelNormalizationAndDeferredPauseGuards() {
+        // Foreground trim levels >= UI_HIDDEN (20) must clamp to RUNNING_CRITICAL (15)
+        // so visible UI never transitions into hidden/evicted state.
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, isActivityStarted = true),
+        )
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND, isActivityStarted = true),
+        )
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, isActivityStarted = true),
+        )
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW, isActivityStarted = true),
+        )
+
+        // Background duplicate UI_HIDDEN immediately after onStop() is suppressed,
+        // while deeper OS background trims still execute.
+        assertNull(
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, isActivityStarted = false),
+        )
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND, isActivityStarted = false),
+        )
+        assertEquals(
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, isActivityStarted = false),
+        )
+        assertNull(
+            MainActivity.resolveUiTrimLevel(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE, isActivityStarted = false),
+        )
+
+        // Deferred stop pause executes only while pending, matching generation, stopped, and paused.
+        assertTrue(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 7L,
+                expectedGen = 7L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 7L,
+                expectedGen = 7L,
+                isStarted = true,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 7L,
+                expectedGen = 7L,
+                isStarted = false,
+                isResumed = true,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = true,
+                activeGen = 8L,
+                expectedGen = 7L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
+        assertFalse(
+            MainActivity.shouldExecuteDeferredPause(
+                pending = false,
+                activeGen = 7L,
+                expectedGen = 7L,
+                isStarted = false,
+                isResumed = false,
+            ),
+        )
     }
 }

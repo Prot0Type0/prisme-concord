@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -13,6 +13,7 @@ import {
   FileUp,
   Link2,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -21,6 +22,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react'
+import { Switch } from '@/components/liquid-glass/controls/Switch'
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
 import {
   GlassDialog,
@@ -134,10 +136,58 @@ function saveDismissedWarnings(map: Record<string, string>): void {
   }
 }
 
+const nearViewportCallbacks = new WeakMap<Element, (inView: boolean) => void>()
+let sharedNearViewportObserver: IntersectionObserver | null = null
+
+function getNearViewportObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null
+  if (!sharedNearViewportObserver) {
+    sharedNearViewportObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          nearViewportCallbacks.get(entry.target)?.(entry.isIntersecting)
+        }
+      },
+      { rootMargin: '320px 0px' }
+    )
+  }
+  return sharedNearViewportObserver
+}
+
+function useNearViewport(ref: RefObject<Element | null>, enabled: boolean): boolean {
+  const [inView, setInView] = useState(false)
+
+  useEffect(() => {
+    if (!enabled) {
+      setInView(false)
+      return
+    }
+    const el = ref.current
+    const observer = getNearViewportObserver()
+    if (!el || !observer) {
+      setInView(false)
+      return
+    }
+    const callback = (next: boolean) => {
+      setInView(next)
+    }
+    nearViewportCallbacks.set(el, callback)
+    observer.observe(el)
+    return () => {
+      observer.unobserve(el)
+      nearViewportCallbacks.delete(el)
+    }
+  }, [ref, enabled])
+
+  return enabled && inView
+}
+
 interface BypassAppRowProps {
   app: InstalledAppInfo
   selected: boolean
   accentHex: string
+  glassLive: boolean
+  appHidden: boolean
   onToggle: (pkg: string) => boolean | void
 }
 
@@ -145,20 +195,38 @@ const BypassAppRow = memo(function BypassAppRow({
   app,
   selected,
   accentHex,
+  glassLive,
+  appHidden,
   onToggle,
 }: BypassAppRowProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null)
+  const nearViewport = useNearViewport(rowRef, glassLive)
+  const liveSwitch = glassLive && nearViewport
   const handleToggle = useCallback(() => {
     onToggle(app.packageName)
   }, [onToggle, app.packageName])
+  const handleSwitchChange = useCallback(
+    (next: boolean) => {
+      if (next !== selected) onToggle(app.packageName)
+    },
+    [onToggle, app.packageName, selected]
+  )
   const initials = app.label.slice(0, 2).toUpperCase()
+  const [iconFailed, setIconFailed] = useState(false)
+  useEffect(() => {
+    setIconFailed(false)
+  }, [app.iconUrl])
 
   return (
     <div
+      ref={rowRef}
       data-bypass-app-row={app.packageName}
-      className="bento-tile prisme-cv-app flex h-[62px] items-center justify-between gap-3 rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] px-3.5 py-2"
+      className={`bento-tile flex h-[62px] items-center justify-between gap-3 rounded-[var(--r-tile)] !bg-[var(--prisme-bg-panel)] px-3.5 py-2 ${
+        liveSwitch ? 'relative focus-within:z-20 active:z-20' : 'prisme-cv-app'
+      }`}
     >
       <div className="flex min-w-0 items-center gap-3">
-        {app.iconUrl ? (
+        {app.iconUrl && !appHidden && !iconFailed ? (
           <img
             src={app.iconUrl}
             alt=""
@@ -166,6 +234,7 @@ const BypassAppRow = memo(function BypassAppRow({
             height={36}
             loading="lazy"
             decoding="async"
+            onError={() => setIconFailed(true)}
             className="size-9 shrink-0 rounded-[var(--r-inset)] object-cover"
           />
         ) : (
@@ -184,13 +253,25 @@ const BypassAppRow = memo(function BypassAppRow({
         </div>
       </div>
 
-      <GlassSwitchControl
-        size="sm"
-        checked={selected}
-        color={accentHex}
-        ariaLabel={`${app.label} (${app.packageName})`}
-        onChange={handleToggle}
-      />
+      {liveSwitch ? (
+        <span className="shrink-0 [&_label]:sr-only">
+          <Switch
+            size="sm"
+            color={accentHex}
+            checked={selected}
+            label={`${app.label} (${app.packageName})`}
+            onChange={handleSwitchChange}
+          />
+        </span>
+      ) : (
+        <GlassSwitchControl
+          size="sm"
+          checked={selected}
+          color={accentHex}
+          ariaLabel={`${app.label} (${app.packageName})`}
+          onChange={handleToggle}
+        />
+      )}
     </div>
   )
 })
@@ -225,10 +306,13 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
   onRestartVpn,
 }: ProfilesBypassViewProps) {
   const { t, locale } = useI18n()
-  const staticGlassLive = isActive && !appHidden && !reducedEffects
+  const controlsGlassLive = Boolean(isActive && !appHidden && !reducedEffects)
+  const staticGlassLive = controlsGlassLive
   const glassLive = staticGlassLive && tabSettled
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
+  const [importExpanded, setImportExpanded] = useState(() => profiles.length === 0)
+  const prevProfilesLenRef = useRef(profiles.length)
   const [importingUrl, setImportingUrl] = useState(false)
   const [confirmClearSelected, setConfirmClearSelected] = useState(false)
   const importingUrlRef = useRef(false)
@@ -262,6 +346,16 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
       mountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    const prevLen = prevProfilesLenRef.current
+    prevProfilesLenRef.current = profiles.length
+    if (profiles.length === 0) {
+      setImportExpanded(true)
+    } else if (prevLen === 0 && profiles.length > 0) {
+      setImportExpanded(false)
+    }
+  }, [profiles.length])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
@@ -613,25 +707,40 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
       {/* Left column: Profiles & Syntax Warnings */}
       <div className="flex min-w-0 flex-col gap-4">
         <section className="bento-panel flex flex-col gap-4 rounded-[var(--r-panel)] p-5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h1 className="text-lg font-semibold tracking-tight">{t('profiles.title')}</h1>
-              <p className="text-xs leading-relaxed text-[var(--prisme-ink-muted)] [word-break:auto-phrase]">
-                {t('profiles.sub')}
-              </p>
-            </div>
-            {remoteProfileCount >= 2 && onRefreshAllProfiles && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h1 className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
+              {t('profiles.title')}
+            </h1>
+            <div className="flex shrink-0 items-center gap-2">
+              {remoteProfileCount >= 2 && onRefreshAllProfiles && (
+                <GlassPillButton
+                  size="sm"
+                  data-profiles-update-all=""
+                  disabled={refreshingAll || refreshingIds.size > 0}
+                  className="shrink-0 whitespace-nowrap"
+                  icon={<RefreshCw className={`size-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />}
+                  onClick={() => void handleRefreshAll()}
+                >
+                  {refreshingAll ? t('profiles.updatingAll') : t('profiles.updateAll')}
+                </GlassPillButton>
+              )}
               <GlassPillButton
                 size="sm"
-                data-profiles-update-all=""
-                disabled={refreshingAll || refreshingIds.size > 0}
+                data-toggle-profile-import=""
+                aria-expanded={importExpanded}
                 className="shrink-0 whitespace-nowrap"
-                icon={<RefreshCw className={`size-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />}
-                onClick={() => void handleRefreshAll()}
+                icon={
+                  importExpanded ? (
+                    <ChevronUp className="size-3.5" />
+                  ) : (
+                    <Plus className="size-3.5" />
+                  )
+                }
+                onClick={() => setImportExpanded((prev) => !prev)}
               >
-                {refreshingAll ? t('profiles.updatingAll') : t('profiles.updateAll')}
+                {importExpanded ? t('profiles.hideImport') : t('profiles.importNew')}
               </GlassPillButton>
-            )}
+            </div>
           </div>
 
           {profiles.length === 0 && (
@@ -657,168 +766,119 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             </div>
           )}
 
-          <div className="flex flex-col gap-2.5">
-            <GlassField
-              size="lg"
-              className="w-full"
-              placeholder={t('profiles.namePlaceholder')}
-              value={subName}
-              onValueChange={setSubName}
-              clearable
-            />
-            <div className="flex items-center gap-2">
-              <GlassField
-                size="lg"
-                className="min-w-0 flex-1"
-                type="url"
-                placeholder={t('profiles.urlPlaceholder')}
-                start={<Link2 className="size-4 opacity-60" />}
-                value={subUrl}
-                onValueChange={setSubUrl}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    void handleImportUrl().catch(() => {})
-                  }
-                }}
-                clearable
-              />
-              <GlassPillButton
-                size="md"
-                data-profiles-paste=""
-                className="shrink-0"
-                icon={<ClipboardPaste className="size-4" />}
-                onClick={() => void handlePasteUrl()}
-              >
-                {t('profiles.pasteUrl')}
-              </GlassPillButton>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            {glassLive && canImportUrl ? (
-              <GlassActionButton
-                size="lg"
-                material="tinted"
-                resetAfter={1800}
-                icon={<Download className="size-4" />}
-                pendingLabel={t('profiles.fetching')}
-                successLabel={t('profiles.imported')}
-                data-profiles-import-url=""
-                className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
-                onAction={handleImportUrl}
-              >
-                {t('profiles.importUrl')}
-              </GlassActionButton>
-            ) : (
-              <button
-                type="button"
-                data-profiles-import-url=""
-                disabled={!canImportUrl || importingUrl || appHidden}
-                onClick={() => void handleImportUrl().catch(() => {})}
-                className={`lg-press inline-flex h-12 cursor-pointer items-center justify-center gap-2 rounded-full px-5 text-[15px] font-semibold whitespace-nowrap transition-[transform,color,background-color,border-color,opacity] duration-150 select-none active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
-                  canImportUrl
-                    ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
-                    : 'crystal-capsule text-[var(--prisme-ink-subtle)]'
-                }`}
-              >
-                {importingUrl ? (
-                  <Loader2 className="size-4 shrink-0 animate-spin" />
-                ) : (
-                  <Download className="size-4 shrink-0" />
-                )}
-                <span>{importingUrl ? t('profiles.fetching') : t('profiles.importUrl')}</span>
-              </button>
-            )}
-
-            <GlassPillButton
-              size="lg"
-              className="!min-h-12 whitespace-nowrap !px-4"
-              icon={<FileUp className="size-4" />}
-              onClick={handleLocalYamlPick}
-            >
-              {t('profiles.localYaml')}
-            </GlassPillButton>
-
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".yaml,.yml,text/yaml,text/plain"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0]
-                if (!file) return
-                const reader = new FileReader()
-                reader.onload = () => {
-                  const text = typeof reader.result === 'string' ? reader.result : ''
-                  onImportYaml(file.name.replace(/\.(yaml|yml)$/i, ''), text)
-                }
-                reader.readAsText(file)
-                e.target.value = ''
-              }}
-            />
-          </div>
-
-          {!warningsDismissed && (
+          {importExpanded && (
             <div
-              data-warnings-banner=""
-              className="rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 text-xs"
+              data-profile-import-panel=""
+              className={`flex flex-col gap-3 ${
+                profiles.length > 0 ? 'bento-subpanel rounded-[var(--r-tile)] p-3.5' : ''
+              }`}
             >
-              <button
-                type="button"
-                data-warnings-toggle=""
-                aria-expanded={warningsExpanded}
-                onClick={() => setWarningsExpanded((v) => !v)}
-                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left"
-              >
-                <span className="flex min-w-0 items-center gap-2 font-medium text-amber-800 dark:text-amber-300">
-                  <AlertTriangle className="size-4 shrink-0" />
-                  <span className="truncate">
-                    {warnings.length} {t('profiles.warningsHint')}
-                  </span>
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-1 font-medium text-amber-800/80 dark:text-amber-300/80">
-                  <span>{warningsExpanded ? t('profiles.warningsHide') : t('profiles.warningsShow')}</span>
-                  {warningsExpanded ? (
-                    <ChevronUp className="size-3.5" />
-                  ) : (
-                    <ChevronDown className="size-3.5" />
-                  )}
-                </span>
-              </button>
-
-              {warningsExpanded && (
-                <div
-                  data-warnings-details=""
-                  className="flex flex-col gap-2.5 border-t border-amber-500/20 px-3.5 pt-2.5 pb-3"
-                >
-                  <ul className="flex flex-col gap-1.5 text-[var(--prisme-ink)]">
-                    {warnings.map((w, idx) => (
-                      <li key={`${w.path}-${idx}`} className="leading-relaxed">
-                        <code className="mr-1.5 rounded bg-black/8 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/10">
-                          {w.path}
-                        </code>
-                        {w.message}
-                      </li>
-                    ))}
-                  </ul>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      data-warnings-dismiss=""
-                      onClick={handleDismissWarnings}
-                      className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-amber-600/30 px-3 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:text-amber-200"
-                    >
-                      <EyeOff className="size-3.5 shrink-0" />
-                      <span>{t('profiles.warningsDismiss')}</span>
-                    </button>
-                  </div>
+              <div className="flex flex-col gap-2.5">
+                <GlassField
+                  size="lg"
+                  className="w-full"
+                  placeholder={t('profiles.namePlaceholder')}
+                  value={subName}
+                  onValueChange={setSubName}
+                  clearable
+                />
+                <div className="flex items-center gap-2">
+                  <GlassField
+                    size="lg"
+                    className="min-w-0 flex-1"
+                    type="url"
+                    placeholder={t('profiles.urlPlaceholder')}
+                    start={<Link2 className="size-4 opacity-60" />}
+                    value={subUrl}
+                    onValueChange={setSubUrl}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        void handleImportUrl().catch(() => {})
+                      }
+                    }}
+                    clearable
+                  />
+                  <GlassPillButton
+                    size="md"
+                    data-profiles-paste=""
+                    className="shrink-0"
+                    icon={<ClipboardPaste className="size-4" />}
+                    onClick={() => void handlePasteUrl()}
+                  >
+                    {t('profiles.pasteUrl')}
+                  </GlassPillButton>
                 </div>
-              )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {glassLive && canImportUrl ? (
+                  <GlassActionButton
+                    size="lg"
+                    material="tinted"
+                    resetAfter={1800}
+                    icon={<Download className="size-4" />}
+                    pendingLabel={t('profiles.fetching')}
+                    successLabel={t('profiles.imported')}
+                    data-profiles-import-url=""
+                    className="bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)]"
+                    onAction={handleImportUrl}
+                  >
+                    {t('profiles.importUrl')}
+                  </GlassActionButton>
+                ) : (
+                  <button
+                    type="button"
+                    data-profiles-import-url=""
+                    disabled={!canImportUrl || importingUrl || appHidden}
+                    onClick={() => void handleImportUrl().catch(() => {})}
+                    className={`lg-press inline-flex h-12 cursor-pointer items-center justify-center gap-2 rounded-full px-5 text-[15px] font-semibold whitespace-nowrap transition-[transform,color,background-color,border-color,opacity] duration-150 select-none active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
+                      canImportUrl
+                        ? 'bg-[var(--prisme-primary-fill)] text-[var(--prisme-on-primary)] shadow-sm'
+                        : 'crystal-capsule text-[var(--prisme-ink-subtle)]'
+                    }`}
+                  >
+                    {importingUrl ? (
+                      <Loader2 className="size-4 shrink-0 animate-spin" />
+                    ) : (
+                      <Download className="size-4 shrink-0" />
+                    )}
+                    <span>{importingUrl ? t('profiles.fetching') : t('profiles.importUrl')}</span>
+                  </button>
+                )}
+
+                <GlassPillButton
+                  size="lg"
+                  className="!min-h-12 whitespace-nowrap !px-4"
+                  icon={<FileUp className="size-4" />}
+                  onClick={handleLocalYamlPick}
+                >
+                  {t('profiles.localYaml')}
+                </GlassPillButton>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".yaml,.yml,text/yaml,text/plain"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (!file) return
+                    const reader = new FileReader()
+                    reader.onload = () => {
+                      const text = typeof reader.result === 'string' ? reader.result : ''
+                      onImportYaml(file.name.replace(/\.(yaml|yml)$/i, ''), text)
+                    }
+                    reader.readAsText(file)
+                    e.target.value = ''
+                  }}
+                />
+              </div>
             </div>
           )}
 
-          <div className="flex flex-col gap-2.5">
+          {profiles.length > 0 && (
+            <div data-profiles-list="" className="flex flex-col gap-2.5">
             {profiles.map((prof) => {
               const active = prof.id === activeProfileId
               const isRefreshing = refreshingIds.has(prof.id) || refreshingAll
@@ -969,6 +1029,66 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
               )
             })}
           </div>
+          )}
+
+          {!warningsDismissed && (
+            <div
+              data-warnings-banner=""
+              className="rounded-[var(--r-tile)] border border-amber-500/20 bg-amber-500/8 text-xs"
+            >
+              <button
+                type="button"
+                data-warnings-toggle=""
+                aria-expanded={warningsExpanded}
+                onClick={() => setWarningsExpanded((v) => !v)}
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left"
+              >
+                <span className="flex min-w-0 items-center gap-2 font-medium text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="size-4 shrink-0" />
+                  <span className="truncate">
+                    {warnings.length} {t('profiles.warningsHint')}
+                  </span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1 font-medium text-amber-800/80 dark:text-amber-300/80">
+                  <span>{warningsExpanded ? t('profiles.warningsHide') : t('profiles.warningsShow')}</span>
+                  {warningsExpanded ? (
+                    <ChevronUp className="size-3.5" />
+                  ) : (
+                    <ChevronDown className="size-3.5" />
+                  )}
+                </span>
+              </button>
+
+              {warningsExpanded && (
+                <div
+                  data-warnings-details=""
+                  className="flex flex-col gap-2.5 border-t border-amber-500/20 px-3.5 pt-2.5 pb-3"
+                >
+                  <ul className="flex flex-col gap-1.5 text-[var(--prisme-ink)]">
+                    {warnings.map((w, idx) => (
+                      <li key={`${w.path}-${idx}`} className="leading-relaxed">
+                        <code className="mr-1.5 rounded bg-black/8 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/10">
+                          {w.path}
+                        </code>
+                        {w.message}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      data-warnings-dismiss=""
+                      onClick={handleDismissWarnings}
+                      className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-full border border-amber-600/30 px-3 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:text-amber-200"
+                    >
+                      <EyeOff className="size-3.5 shrink-0" />
+                      <span>{t('profiles.warningsDismiss')}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
 
@@ -1178,15 +1298,35 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
             </div>
 
             <div className="min-w-[160px]">
-              <GlassToggle
-                label={t('bypass.systemApps')}
-                color={accentHex}
-                checked={showSystemApps}
-                onChange={(nextShow) => {
-                  resetAppListScroll()
-                  setShowSystemApps(nextShow)
-                }}
-              />
+              {controlsGlassLive ? (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-[var(--prisme-ink)]">
+                    {t('bypass.systemApps')}
+                  </span>
+                  <span className="shrink-0 [&_label]:sr-only">
+                    <Switch
+                      size="md"
+                      color={accentHex}
+                      checked={showSystemApps}
+                      label={t('bypass.systemApps')}
+                      onChange={(nextShow) => {
+                        resetAppListScroll()
+                        setShowSystemApps(nextShow)
+                      }}
+                    />
+                  </span>
+                </div>
+              ) : (
+                <GlassToggle
+                  label={t('bypass.systemApps')}
+                  color={accentHex}
+                  checked={showSystemApps}
+                  onChange={(nextShow) => {
+                    resetAppListScroll()
+                    setShowSystemApps(nextShow)
+                  }}
+                />
+              )}
             </div>
           </div>
         </section>
@@ -1200,7 +1340,7 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
           data-total-filtered={filteredApps.length}
           data-rendered-apps={visibleApps.length}
           aria-busy={showAppsLoading}
-          className="flex flex-col gap-2 min-[720px]:max-h-[min(62dvh,560px)] min-[720px]:overflow-y-auto min-[720px]:overscroll-y-contain min-[720px]:pr-1"
+          className="flex flex-col gap-2 min-[720px]:max-h-[min(62dvh,560px)] min-[720px]:overflow-y-auto min-[720px]:overscroll-y-contain min-[720px]:pr-2 min-[720px]:pb-7"
         >
           {showAppsLoading ? (
             <p
@@ -1223,6 +1363,8 @@ export const ProfilesBypassView = memo(function ProfilesBypassView({
                   app={app}
                   selected={bypassSet.has(app.packageName)}
                   accentHex={accentHex}
+                  glassLive={controlsGlassLive}
+                  appHidden={appHidden}
                   onToggle={onToggleBypass}
                 />
               ))}

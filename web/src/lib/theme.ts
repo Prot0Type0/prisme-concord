@@ -242,7 +242,7 @@ export function applyThemeToDocument(
       softAccent = `rgba(${r}, ${g}, ${b}, ${isDark ? 0.18 : 0.14})`
     }
   }
-  const glassSurface = isDark ? '#0B0E14' : '#EFE8DC'
+  const glassSurface = isDark ? '#141821' : '#EFE9DE'
   if (root.style.getPropertyValue('--prisme-accent') !== accentHex) {
     root.style.setProperty('--prisme-accent', accentHex)
   }

@@ -26,6 +26,7 @@ export type LocalSettingsCategory = 'general' | 'vpn' | 'core' | 'appearance'
 
 export type LocalLabSubTab =
   | 'connections'
+  | 'dns'
   | 'rules'
   | 'logs'
   | 'modules'
@@ -336,9 +337,9 @@ export function buildLocalGreeting(ctx: LocalCompanionContext): string {
 
   if (ctx.profilesCount === 0) {
     return loc(locale, {
-      en: `${namePrefix}${salutation}. No profile is imported yet — ask /diag or /tips to get started offline.`,
-      'zh-CN': `${namePrefix}${salutation}。当前还没有导入订阅配置，发一句 /diag 或 /tips 即可离线引导配置。`,
-      ja: `${namePrefix}${salutation}。プロファイルが未導入です。/diag や /tips でオフライン案内できます。`,
+      en: `${namePrefix}${salutation} · No profile imported yet.`,
+      'zh-CN': `${namePrefix}${salutation} · 尚未导入订阅配置。`,
+      ja: `${namePrefix}${salutation} · プロファイル未導入です。`,
     })
   }
 
@@ -354,16 +355,16 @@ export function buildLocalGreeting(ctx: LocalCompanionContext): string {
 
   if (snapshot.vpnState === 'CONNECTED') {
     return loc(locale, {
-      en: `${namePrefix}${salutation}. Tunnel is live via ${node}${delayStr} (${modeLabel(snapshot.mode, locale)}). Try /diag or /fastest anytime.`,
-      'zh-CN': `${namePrefix}${salutation}。当前已连接 ${node}${delayStr}（${modeLabel(snapshot.mode, locale)}模式），随时可以问我网络体检或推荐最快节点。`,
-      ja: `${namePrefix}${salutation}。現在 ${node}${delayStr}（${modeLabel(snapshot.mode, locale)}）で接続中です。/diag や /fastest で確認できます。`,
+      en: `${namePrefix}${salutation} · Connected via ${node}${delayStr} (${modeLabel(snapshot.mode, locale)}).`,
+      'zh-CN': `${namePrefix}${salutation} · 已连接 ${node}${delayStr}（${modeLabel(snapshot.mode, locale)}）。`,
+      ja: `${namePrefix}${salutation} · ${node}${delayStr}（${modeLabel(snapshot.mode, locale)}）で接続中。`,
     })
   }
 
   return loc(locale, {
-    en: `${namePrefix}${salutation}. VPN is ${vpnStateLabel(snapshot.vpnState, locale)} (${modeLabel(snapshot.mode, locale)}). Ask /diag, /vpn on, or /help — 100% offline.`,
-    'zh-CN': `${namePrefix}${salutation}。当前 VPN ${vpnStateLabel(snapshot.vpnState, locale)}（${modeLabel(snapshot.mode, locale)}模式），发 /diag、/vpn on 或 /help 即可完全离线诊断。`,
-    ja: `${namePrefix}${salutation}。現在 VPN は${vpnStateLabel(snapshot.vpnState, locale)}です（${modeLabel(snapshot.mode, locale)}）。/diag や /vpn on、/help をオフラインで使えます。`,
+    en: `${namePrefix}${salutation} · VPN ${vpnStateLabel(snapshot.vpnState, locale)} (${modeLabel(snapshot.mode, locale)}).`,
+    'zh-CN': `${namePrefix}${salutation} · VPN ${vpnStateLabel(snapshot.vpnState, locale)}（${modeLabel(snapshot.mode, locale)}）。`,
+    ja: `${namePrefix}${salutation} · VPN ${vpnStateLabel(snapshot.vpnState, locale)}（${modeLabel(snapshot.mode, locale)}）。`,
   })
 }
 

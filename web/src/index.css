@@ -35,7 +35,7 @@
   --prisme-scrim-top-wallpaper: 0.18;
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
-  --glass-surface: #efe8dc;
+  --glass-surface: #efe9de;
   --glass-tint: #fff8ee;
   /* Liquid Glass & Crystal Materiality Tokens — Champagne Pearl (Light) */
   --crystal-hi: rgba(255, 255, 255, 0.94);
@@ -99,7 +99,7 @@
   --prisme-scrim-top-wallpaper: 0.18;
   --prisme-scrim-mid: 0.13;
   --prisme-scrim-bottom: 0.22;
-  --glass-surface: #0b0e14;
+  --glass-surface: #141821;
   --glass-tint: #121721;
   /* Liquid Glass & Crystal Materiality Tokens — Obsidian Prism (Dark) */
   --crystal-hi: rgba(255, 248, 236, 0.28);
@@ -835,6 +835,40 @@ body[data-lite-mode='true'] .crystal-popover {
   --crystal-popover-bg: rgba(19, 25, 36, 0.96);
 }
 
+/* Align verbatim GlassDropdownMenu / GlassSelect fallback popups ([data-glass-off]) to Prisme light/dark tokens */
+body [data-glass-popup][data-glass-off] {
+  color: var(--prisme-ink);
+  background: rgba(255, 250, 242, 0.92);
+  border: 1px solid var(--prisme-border-strong);
+  box-shadow: var(--lg-e3);
+}
+
+:root.dark body [data-glass-popup][data-glass-off] {
+  color: var(--prisme-ink);
+  background: rgba(19, 25, 36, 0.92);
+  border-color: var(--prisme-border-strong);
+}
+
+:root.dark body [data-glass-popup][data-glass-off] [data-destructive] {
+  color: #f87171;
+}
+
+body[data-lite-mode='true'] [data-glass-popup][data-glass-off] {
+  background: rgba(255, 250, 242, 0.96);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root.dark body[data-lite-mode='true'] [data-glass-popup][data-glass-off] {
+  background: rgba(19, 25, 36, 0.96);
+}
+
+/* Scenic 2D Live stage bottom dissolve mask */
+.companion-stage-scenic-mask {
+  -webkit-mask-image: linear-gradient(to bottom, #000 76%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 76%, transparent 100%);
+}
+
 /* Single-row horizontally scrollable tab strip with right-edge fade mask */
 .prisme-scroll-tabs {
   display: flex;
@@ -919,17 +953,26 @@ body[data-lite-mode='true'] .crystal-popover {
   }
 }
 
-/* 60fps GPU Sliding Nav Indicators synced to Liquid Glass spring physics */
+/* 60fps GPU Sliding Nav Indicators synced to Liquid Glass page glide */
 .prisme-nav-indicator {
   transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
-  transition: transform 280ms var(--ease-glass-spring);
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
   will-change: transform;
 }
 
 .prisme-rail-indicator {
   transform: translate3d(0, calc(var(--active-idx, 0) * 100%), 0);
-  transition: transform 280ms var(--ease-glass-spring);
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
   will-change: transform;
+}
+
+/* Crisp inner tactile press feedback for dock/rail items (never cancelled by [data-glass-moving]) */
+.prisme-dock-inner {
+  transition: transform 140ms var(--ease-out-strong);
+}
+
+[data-dock-btn]:active .prisme-dock-inner {
+  transform: scale(0.92);
 }
 
 /* Centered Companion Jewel centerpiece (0-WebGL faceted crystal orb fully enclosed inside dock & rail pills) */
@@ -1064,10 +1107,10 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
   box-shadow: none;
 }
 
-/* Silky Harmonized Dual-Track Page & Popover Transitions — strictly ends at transform: none so fixed GlassDialog & sticky headers are never trapped */
+/* Silky Harmonized Dual-Layer Page & Popover Transitions — entering animations never use fill-mode: forwards so post-settle strictly leaves transform: none */
 @keyframes prisme-tab-shift {
   from {
-    transform: translate3d(calc(var(--tab-dir, 1) * 14px), 0, 0);
+    transform: translate3d(calc(var(--tab-dir, 1) * 24px), 0, 0);
   }
   to {
     transform: none;
@@ -1076,19 +1119,39 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
 
 @keyframes prisme-tab-in {
   from {
-    opacity: 0.18;
+    opacity: 0;
   }
   to {
     opacity: 1;
   }
 }
 
+@keyframes prisme-tab-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(calc(var(--exit-dir, 1) * -20px), 0, 0) scale(0.992);
+  }
+}
+
 @keyframes prisme-tab-fade-in {
   from {
-    opacity: 0.08;
+    opacity: 0;
   }
   to {
     opacity: 1;
+  }
+}
+
+@keyframes prisme-tab-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
   }
 }
 
@@ -1136,19 +1199,33 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
 .prisme-page-enter-right {
   --tab-dir: 1;
   animation:
-    prisme-tab-shift 280ms var(--ease-glass-spring),
-    prisme-tab-in 180ms cubic-bezier(0.2, 0, 0, 1);
+    prisme-tab-shift 460ms cubic-bezier(0.16, 1, 0.3, 1),
+    prisme-tab-in 380ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .prisme-page-enter-left {
   --tab-dir: -1;
   animation:
-    prisme-tab-shift 280ms var(--ease-glass-spring),
-    prisme-tab-in 180ms cubic-bezier(0.2, 0, 0, 1);
+    prisme-tab-shift 460ms cubic-bezier(0.16, 1, 0.3, 1),
+    prisme-tab-in 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.prisme-page-exit-left {
+  --exit-dir: 1;
+  animation: prisme-tab-exit 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.prisme-page-exit-right {
+  --exit-dir: -1;
+  animation: prisme-tab-exit 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .prisme-page-enter-fade {
-  animation: prisme-tab-fade-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: prisme-tab-fade-in 400ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prisme-page-exit-fade {
+  animation: prisme-tab-fade-out 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .prisme-hl-enter {
@@ -1170,7 +1247,10 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
 @media (prefers-reduced-motion: reduce) {
   .prisme-page-enter-right,
   .prisme-page-enter-left,
+  .prisme-page-exit-left,
+  .prisme-page-exit-right,
   .prisme-page-enter-fade,
+  .prisme-page-exit-fade,
   .prisme-hl-enter,
   .prisme-edit-badge-in,
   .prisme-popover-enter,
@@ -1180,6 +1260,7 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
 
   .prisme-nav-indicator,
   .prisme-rail-indicator,
+  .prisme-dock-inner,
   .liquid-switch-track,
   .liquid-switch-thumb,
   [data-companion-jewel],
@@ -1195,6 +1276,7 @@ body[data-lite-mode='true'] [data-companion-jewel][data-companion-active='true']
     transform: translate3d(var(--thumb-x, 0px), 0, 0) scale(1);
   }
 
+  [data-dock-btn]:active .prisme-dock-inner,
   .prisme-chip:active:not(:disabled),
   .crystal-glass-btn:active:not(:disabled),
   .lg-press:active:not(:disabled) {
